@@ -217,15 +217,15 @@ public sealed class TransportRequestSerializationRegressionTests
         var source = new IdentifierExpressionNode(new IdentifierNode("route"));
 
         renderer.VisitTemplateLiteralExpression((ValIO.Generators.TypeScript.Ast.Nodes.Expressions.TemplateLiteralExpressionNode)
-            TypeScriptRequestPath.BuildUrl(operation, source)).Should().Be("`/${route.upper}/${route.lower}/${route.upper}/{missing}`");
+            TypeScriptRequestPath.BuildUrl(operation, source)).Should().Be("`/${encodeURIComponent(String(route.upper))}/${encodeURIComponent(String(route.lower))}/${encodeURIComponent(String(route.upper))}/{missing}`");
     }
 
     /// <summary>Allows a unique casing fallback while retaining exact and ambiguous wire-name identities.</summary>
     /// <param name="path">The path containing original wire tokens.</param>
     /// <param name="wireNames">The declared original parameter names.</param>
     /// <param name="expected">The expected rendered literal or template.</param>
-    [TestCase("/{dictionaryId}/{dictionaryId}", new[] { "DictionaryId" }, "`/${route.value0}/${route.value0}`")]
-    [TestCase("/{ID}/{id}/{iD}", new[] { "ID", "id" }, "`/${route.value0}/${route.value1}/{iD}`")]
+    [TestCase("/{dictionaryId}/{dictionaryId}", new[] { "DictionaryId" }, "`/${encodeURIComponent(String(route.value0))}/${encodeURIComponent(String(route.value0))}`")]
+    [TestCase("/{ID}/{id}/{iD}", new[] { "ID", "id" }, "`/${encodeURIComponent(String(route.value0))}/${encodeURIComponent(String(route.value1))}/{iD}`")]
     [TestCase("/{iD}", new[] { "ID", "id" }, "\"/{iD}\"")]
     public void RequestPath_UsesOnlyUnambiguousCasingFallback(string path, string[] wireNames, string expected)
     {

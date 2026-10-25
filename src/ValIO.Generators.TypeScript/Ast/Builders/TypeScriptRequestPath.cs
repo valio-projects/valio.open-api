@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
@@ -13,7 +14,8 @@ namespace ValIO.Generators.TypeScript.Ast.Builders;
 /// <remarks>
 /// This is the single implementation of the path-templating that was previously copy-pasted across every
 /// transport client builder (fetch/nextjs/ky/got/ofetch/undici/angular/axios). The output is a plain string
-/// literal when the path has no parameters, or a template literal such as <c>`/api/apartments/${params.route.id}`</c>
+/// literal when the path has no parameters, or a template literal whose substituted values use
+/// <c>encodeURIComponent(String(params.route.id))</c> to preserve one path segment.
 /// otherwise. Placeholder matching uses <see cref="IrParameter.OriginalName"/> because sanitizing characters such
 /// as dots or hyphens changes the TypeScript member name, while the path template remains an OpenAPI wire value.
 /// Matching prefers exact OpenAPI parameter identity and replaces repeated occurrences. A unique case-insensitive
@@ -41,7 +43,7 @@ public static class TypeScriptRequestPath
         if (operation.PathParameters.Count == 0 || !model.HasRoute)
             return new LiteralExpressionNode(operation.Path, LiteralKind.String);
 
-        return BuildTemplate(operation, parameter => model.RouteAccess(parameter.Name));
+        return BuildUrlWithAccess(operation, parameter => model.RouteAccess(parameter.Name));
     }
 
     /// <summary>
@@ -68,15 +70,18 @@ public static class TypeScriptRequestPath
         if (operation.PathParameters.Count == 0 || routeSource == null)
             return new LiteralExpressionNode(operation.Path, LiteralKind.String);
 
-        return BuildTemplate(operation, parameter => BuildParameterAccess(routeSource, parameter.Name, mayBeUndefined: false));
+        return BuildUrlWithAccess(operation, parameter => BuildParameterAccess(routeSource, parameter.Name, mayBeUndefined: false));
     }
 
-    /// <summary>Substitutes path tokens in template order through a shared value-access strategy.</summary>
+    /// <summary>Substitutes encoded path tokens in template order through a shared value-access strategy.</summary>
     /// <param name="operation">The operation with original wire parameter names.</param>
     /// <param name="access">Creates the expression for each matching token.</param>
     /// <returns>A path literal or template that preserves unmatched text and repeated tokens.</returns>
-    private static ExpressionNode BuildTemplate(IrOperation operation, Func<IrParameter, ExpressionNode> access)
+    /// <exception cref="ArgumentNullException">The operation or value-access strategy is null.</exception>
+    public static ExpressionNode BuildUrlWithAccess(IrOperation operation, Func<IrParameter, ExpressionNode> access)
     {
+        ArgumentNullException.ThrowIfNull(operation);
+        ArgumentNullException.ThrowIfNull(access);
         var parts = new List<TemplateLiteralPart>();
         var literalStart = 0;
         var cursor = 0;
@@ -95,7 +100,7 @@ public static class TypeScriptRequestPath
                 continue;
             if (open > literalStart)
                 parts.Add(new TemplateLiteralPart(operation.Path[literalStart..open]));
-            parts.Add(new TemplateLiteralPart(access(parameter)));
+            parts.Add(new TemplateLiteralPart(EncodeSegment(access(parameter))));
             literalStart = cursor;
         }
 
@@ -105,6 +110,15 @@ public static class TypeScriptRequestPath
             parts.Add(new TemplateLiteralPart(operation.Path[literalStart..]));
         return new TemplateLiteralExpressionNode(parts);
     }
+
+    /// <summary>Encodes one raw route value without escaping literal path separators or query syntax.</summary>
+    /// <param name="value">The original caller value or validated parameter access.</param>
+    /// <returns>The standard JavaScript component encoder applied once to its string representation.</returns>
+    private static ExpressionNode EncodeSegment(ExpressionNode value) => new CallExpressionNode(
+        new IdentifierExpressionNode(new IdentifierNode("encodeURIComponent")),
+        ImmutableList.Create<ExpressionNode>(new CallExpressionNode(
+            new IdentifierExpressionNode(new IdentifierNode("String")),
+            ImmutableList.Create(value))));
 
     /// <summary>Resolves a wire token exactly before accepting an unambiguous casing-compatible declaration.</summary>
     /// <param name="parameters">The operation's path parameter declarations.</param>

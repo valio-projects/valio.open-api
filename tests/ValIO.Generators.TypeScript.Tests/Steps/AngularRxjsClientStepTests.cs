@@ -119,6 +119,8 @@ public class AngularRxjsClientStepTests
         petService.Content.Should().MatchRegex(@"\.set\(\s*""api_key""");
     }
 
+    /// <summary>Verifies Angular route interpolation uses the shared component encoder.</summary>
+    /// <returns>The generated service URL assertion.</returns>
     [Test]
     public async Task AngularService_PathParamsAreInterpolated_InTemplateUrl()
     {
@@ -128,8 +130,7 @@ public class AngularRxjsClientStepTests
         var petService = ctx.GeneratedFiles.First(f =>
             f.RelativePath.EndsWith("petService.service.ts", StringComparison.Ordinal));
 
-        // Path `/pet/{petId}` is rendered with a template literal that references params.
-        petService.Content.Should().MatchRegex(@"const url = `/pet/\$\{params\.");
+        petService.Content.Should().MatchRegex(@"const url = `/pet/\$\{encodeURIComponent\(String\(params\.");
     }
 
     [Test]

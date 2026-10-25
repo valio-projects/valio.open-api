@@ -253,12 +253,10 @@ public class AxiosAstBuilder : AstBuilderBase
             properties: properties.ToImmutableList());
     }
     
-    /// <summary>
-    /// Строит URL выражение с использованием routeParamsSource
-    /// </summary>
-    /// <summary>
-    /// Строит выражение URL (литерал или template) с подстановкой route-параметров.
-    /// </summary>
+    /// <summary>Builds a URL with component-encoded route values from the supplied parameter source.</summary>
+    /// <param name="operation">The operation whose literal path and placeholders are preserved.</param>
+    /// <param name="routeParamsSource">The original or validated route parameter object, if supplied.</param>
+    /// <returns>A literal or template URL with individually encoded substituted values.</returns>
     public ExpressionNode BuildUrlWithSource(IrOperation operation, ExpressionNode? routeParamsSource)
         // Path templating (placeholder → route access) is shared with every other transport; see
         // TypeScriptRequestPath.BuildUrl(operation, routeSource). Passing a rebound source (e.g. a validated
@@ -271,58 +269,7 @@ public class AxiosAstBuilder : AstBuilderBase
     /// </summary>
     /// <param name="operation">The operation whose path is templated.</param>
     /// <returns>A string literal or template literal URL expression.</returns>
-    private ExpressionNode BuildUrl(IrOperation operation)
-    {
-        var path = operation.Path;
-        var pathParams = operation.PathParameters;
-        
-        if (pathParams.Count == 0)
-        {
-            // No path parameters require interpolation.
-            return new LiteralExpressionNode(path, LiteralKind.String);
-        }
-        
-        // Build a template literal with path-parameter substitutions.
-        var parts = new List<TemplateLiteralPart>();
-        var currentPath = path;
-        
-        foreach (var param in pathParams)
-        {
-            // OpenAPI path parameters use {wire-name}; TypeScript reads their sanitized identifier values.
-            var paramPlaceholder = $"{{{param.OriginalName}}}";
-            // Specifications sometimes vary placeholder casing, so match without regard to case.
-            var index = currentPath.IndexOf(paramPlaceholder, StringComparison.OrdinalIgnoreCase);
-            
-            if (index >= 0)
-            {
-                // Preserve the literal path segment before the placeholder.
-                if (index > 0)
-                {
-                    parts.Add(new TemplateLiteralPart(currentPath.Substring(0, index)));
-                }
-                
-                // Insert the sanitized TypeScript value expression.
-                parts.Add(new TemplateLiteralPart(
-                    new IdentifierExpressionNode(new IdentifierNode(param.Name))));
-                
-                // Continue after the consumed wire placeholder.
-                currentPath = currentPath.Substring(index + paramPlaceholder.Length);
-            }
-        }
-        
-        // Append the remaining literal path segment.
-        if (currentPath.Length > 0)
-        {
-            parts.Add(new TemplateLiteralPart(currentPath));
-        }
-        
-        // Fall back to the original literal when no declared placeholder was matched.
-        if (parts.Count == 0)
-        {
-            return new LiteralExpressionNode(path, LiteralKind.String);
-        }
-        
-        return new TemplateLiteralExpressionNode(parts.ToImmutableList());
-    }
+    private ExpressionNode BuildUrl(IrOperation operation) => TypeScriptRequestPath.BuildUrlWithAccess(
+        operation, parameter => new IdentifierExpressionNode(new IdentifierNode(parameter.Name)));
     
 }

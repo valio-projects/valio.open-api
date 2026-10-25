@@ -19,6 +19,12 @@ can be imported in any order. This applies through arrays, dictionaries and
 composition as well as direct self references. The lazy wrapper delays schema
 lookup; it does not weaken the referenced validator or permit invalid values.
 
+Route placeholder values use `encodeURIComponent(String(value))` in the shared
+request-path builder, including the legacy Axios configuration path. Pass raw
+parameter values: a literal `%2F` is data and becomes `%252F`, while `/`, `?`, `#`,
+spaces and `%` cannot escape the substituted path component. Literal path
+separators and independently serialized query parameters are left intact.
+
 ## Layout
 
 - `TypeScriptGeneratorPlugin.cs` — plugin entry point; builds the pipeline and node-renderer chain.

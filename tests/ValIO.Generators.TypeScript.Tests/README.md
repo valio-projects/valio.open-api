@@ -24,3 +24,9 @@ the generated modules and accepts/rejects nested values using real Zod 4. Set
 `VALIO_VALIDATOR_NODE_MODULES` to an external dependency directory containing
 TypeScript (with `lib/typescript.js`) and Zod 4 to execute that case; a missing
 variable skips the runtime gate rather than claiming it passed.
+
+`Integration/PathSegmentEncodingTests.cs` checks the shared path builder across
+the HTTP transports and runs the generated Axios operation against a local HTTP
+server. The wire assertion keeps a reserved-character repository ID inside one
+path component, retains an independent branch query and verifies literal-percent
+handling without editing generated client code.
