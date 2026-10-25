@@ -3,6 +3,7 @@ using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.IR;
+using ValIO.Generators.TypeScript.Ast.Nodes;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
 
 namespace ValIO.Generators.TypeScript.Ast.Builders;
@@ -18,7 +19,8 @@ namespace ValIO.Generators.TypeScript.Ast.Builders;
 /// has query parameters — the query object as a single trailing element. TanStack invalidation then supports both
 /// prefix matching (invalidate everything under an id) and partial object matching (invalidate a filter subset),
 /// so filters intentionally stay one object rather than being spread as positional elements. Headers and the
-/// request body are deliberately excluded from cache identity.
+/// request body are excluded by default. An explicitly read-only POST includes its HTTP method and
+/// body so distinct search or graph queries cannot share cached data; headers remain excluded.
 /// </para>
 /// <para>
 /// Next.js cache tags are flat exact-match strings, so <see cref="BuildTagExpressions"/> projects the same scalar
@@ -40,12 +42,14 @@ public static class TypeScriptCacheKey
     /// When <see langword="true"/>, prepends the <c>"infinite"</c> discriminator segment used by
     /// <c>useInfiniteQuery</c> keys so they never collide with the plain <c>useQuery</c> key.
     /// </param>
+    /// <param name="includeOperationBody">Includes method and request body for explicitly read-only POST queries.</param>
     /// <returns>The ordered key elements: literal segments, inlined route values, then the query object tail.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="operation"/> or <paramref name="model"/> is <see langword="null"/>.</exception>
     public static IReadOnlyList<ExpressionNode> BuildKeyElements(
         IrOperation operation,
         TypeScriptParameterModel model,
-        bool includeInfinite)
+        bool includeInfinite,
+        bool includeOperationBody = false)
     {
         ArgumentNullException.ThrowIfNull(operation);
         ArgumentNullException.ThrowIfNull(model);
@@ -53,6 +57,8 @@ public static class TypeScriptCacheKey
         var elements = new List<ExpressionNode>();
         if (includeInfinite)
             elements.Add(StringLit("infinite"));
+        if (includeOperationBody)
+            elements.Add(StringLit(operation.HttpMethod));
 
         var segments = SplitSegments(operation, model);
         if (segments.Count == 0)
@@ -79,6 +85,13 @@ public static class TypeScriptCacheKey
                 elements.Add(queryObject);
             }
         }
+
+        // Read-only POST requests can differ entirely in their body. Keep those
+        // inputs in the cache identity without copying authorization headers.
+        if (includeOperationBody && model.BodyObject() is { } body)
+            elements.Add(new ObjectLiteralExpressionNode([
+                new PropertyAssignmentNode(new IdentifierNode("body"), body)
+            ]));
 
         return elements;
     }
@@ -169,7 +182,7 @@ public static class TypeScriptCacheKey
                 parts.Add(new TemplateLiteralPart(segment[cursor..open]));
 
             var inner = segment[(open + 1)..close];
-            var parameter = operation.PathParameters.FirstOrDefault(p => p.Name.Equals(inner, StringComparison.OrdinalIgnoreCase));
+            var parameter = TypeScriptRequestPath.ResolveParameter(operation.PathParameters, inner);
             if (parameter != null)
                 parts.Add(new TemplateLiteralPart(model.RouteAccess(parameter.Name)));
             else

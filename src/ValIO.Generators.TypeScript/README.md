@@ -25,6 +25,63 @@ parameter values: a literal `%2F` is data and becomes `%252F`, while `/`, `?`, `
 spaces and `%` cannot escape the substituted path component. Literal path
 separators and independently serialized query parameters are left intact.
 
+## Explicit TanStack React query policies
+
+Configure operation IDs from the OpenAPI document when HTTP verbs alone do not
+describe cache semantics. These policies currently require `tanstack-react`:
+
+```json
+{
+  "queryWrapper": "tanstack-react",
+  "queryTransport": "axios",
+  "readOnlyOperations": ["queryGraph"],
+  "cursorPagination": {
+    "listCredentials": {
+      "cursorParameter": "afterId",
+      "nextCursorPath": "nextAfterId"
+    },
+    "listProjects": {
+      "cursorParameter": "afterId",
+      "nextCursorPath": "paging.nextCursor",
+      "hasMorePath": "paging.hasMore"
+    }
+  },
+  "queryErrorMessages": {
+    "listCredentials": "Credential metadata could not be loaded."
+  }
+}
+```
+
+`readOnlyOperations` changes an explicitly named POST into a generated query,
+including query keys, polling and cache/refetch helpers. Its JSON body becomes
+part of the key alongside route and query parameters. Omitted and explicit-null
+bodies remain distinct. Form, binary and non-JSON bodies are rejected because
+their content does not have the same stable JSON cache identity. Unlisted POSTs
+remain mutations. Headers are not cache-key material; applications must clear
+or partition their query cache when the authenticated principal changes.
+
+`cursorPagination` requires an optional string query parameter and schema-backed
+response field paths. Flat and grouped parameter layouts are supported. Initial
+cursor comes from the parameters, and each page copies filters and scope while
+replacing only that cursor. Tokens remain opaque strings; absent, null or empty
+next cursors end pagination. Optional `hasMorePath` additionally requires `true`.
+Repeated cursors, including earlier pages in a cycle, are rejected inside the
+query function before caching the page. Observer next-page callbacks safely
+terminate on malformed/repeated tokens instead of throwing during rendering.
+Caller-provided `initialPageParam` and `getNextPageParam` overrides are honored.
+Without a configured cursor policy, the existing numeric pagination default is
+retained.
+
+`queryErrorMessages` makes configured query/infinite-query functions reject
+unsuccessful HTTP responses and transport/validation failures with only a fixed
+message and numeric `status` (HTTP status or `0`). Response bodies, request
+configuration and upstream exception details are not retained in that error.
+Observed cancellation preserves the caller's signal reason. Successful response
+unions are unchanged. Unconfigured operations keep the existing response-union
+behavior. Messages must be nonempty and at most 512 UTF-8 bytes. Unknown IDs,
+unsupported operations, invalid response paths and policies on unsupported
+wrappers fail generation before output is produced.
+
 ## Layout
 
 - `TypeScriptGeneratorPlugin.cs` — plugin entry point; builds the pipeline and node-renderer chain.

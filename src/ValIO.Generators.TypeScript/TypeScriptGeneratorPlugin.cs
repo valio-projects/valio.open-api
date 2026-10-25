@@ -32,6 +32,7 @@ public sealed class TypeScriptGeneratorPlugin : IGeneratorPlugin
             // Resolves the query-hook transport and auto-adds it to the selected transports (with a warning)
             // before any client/hook step reads the transport list.
             new TypeScriptTransportResolutionStep(),
+            new TypeScriptQueryPolicyStep(),
             new TypeScriptModelsStep(namingConverter, nodeRenderers),
             new TypeScriptEnumsStep(namingConverter, nodeRenderers),
             new TypeScriptParamsStep(namingConverter, nodeRenderers),

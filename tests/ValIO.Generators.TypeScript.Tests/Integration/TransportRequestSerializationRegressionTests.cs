@@ -244,6 +244,29 @@ public sealed class TransportRequestSerializationRegressionTests
         new TypeScriptAstRenderer().Visit(expression).Should().Be(expected);
     }
 
+    /// <summary>Matches cache scope to exact wire identities independently of sanitized identifiers and case.</summary>
+    [Test]
+    public void QueryCacheKeys_ResolveSanitizedCaseDistinctAndRepeatedWireTokens()
+    {
+        var valueType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
+        var operation = new IrOperation
+        {
+            MethodName = "find", HttpMethod = "POST", Path = "/{ID}/{id}/{project-id}/{ID}/{iD}",
+            PathParameters = [
+                new IrParameter { Name = "lower", OriginalName = "id", Type = valueType, IsRequired = true },
+                new IrParameter { Name = "upper", OriginalName = "ID", Type = valueType, IsRequired = true },
+                new IrParameter { Name = "project_id", OriginalName = "project-id", Type = valueType, IsRequired = true }
+            ],
+            QueryParameters = [], HeaderParameters = [], Responses = [],
+            RequestBody = new IrRequestBody { Type = valueType, ContentType = "application/json", IsRequired = false }
+        };
+        var elements = TypeScriptCacheKey.BuildKeyElements(operation, TypeScriptParameterModel.Create(operation), includeInfinite: false, includeOperationBody: true);
+        var key = new TypeScriptAstRenderer().Visit(new ValIO.Generators.TypeScript.Ast.Nodes.Expressions.ArrayLiteralExpressionNode(elements));
+        key.Should().Contain("params.route.upper").And.Contain("params.route.lower").And.Contain("params.route.project_id")
+            .And.Contain("\"{iD}\"").And.Contain("{ body: params.body }");
+        key.Should().NotContain("\"{ID}\"").And.NotContain("\"{id}\"").And.NotContain("\"{project-id}\"");
+    }
+
     /// <summary>Checks that model alternatives and sibling properties are represented simultaneously.</summary>
     /// <param name="kind">The union composition kind.</param>
     [TestCase(IrCompositionKind.OneOf)]

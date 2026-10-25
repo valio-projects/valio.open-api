@@ -124,7 +124,7 @@ public static class TypeScriptRequestPath
     /// <param name="parameters">The operation's path parameter declarations.</param>
     /// <param name="wireName">The original path token without braces.</param>
     /// <returns>The matching declaration, or null when no unique declaration exists.</returns>
-    private static IrParameter? ResolveParameter(IReadOnlyList<IrParameter> parameters, string wireName)
+    internal static IrParameter? ResolveParameter(IReadOnlyList<IrParameter> parameters, string wireName)
     {
         var exact = parameters.FirstOrDefault(parameter => string.Equals(parameter.OriginalName, wireName, StringComparison.Ordinal));
         if (exact != null)

@@ -77,6 +77,55 @@ Combine `transports`, `validation`, and `queryWrapper`. Most React projects in
 `transports` must be set before `queryWrapper` — the wrapper imports the
 transport function, so it can't exist without one.
 
+## Explicit read queries and opaque cursors (React)
+
+For read-only POST endpoints and cursor-based APIs, use explicit operation IDs
+instead of inferring semantics from endpoint names:
+
+```json
+{
+  "queryWrapper": "tanstack-react",
+  "queryTransport": "axios",
+  "readOnlyOperations": ["queryGraph"],
+  "cursorPagination": {
+    "listCredentials": {
+      "cursorParameter": "afterId",
+      "nextCursorPath": "nextAfterId"
+    },
+    "listProjects": {
+      "cursorParameter": "afterId",
+      "nextCursorPath": "paging.nextCursor",
+      "hasMorePath": "paging.hasMore"
+    }
+  },
+  "queryErrorMessages": {
+    "listCredentials": "Credential metadata could not be loaded."
+  }
+}
+```
+
+The configured POST gets query keys and `useQuery` behavior, including polling
+and refetch. JSON request-body content participates in its key; omitted and
+explicit-null bodies are distinct. Non-JSON, form and binary bodies are rejected.
+All other POST endpoints retain mutation semantics. Headers are excluded from
+keys; clear or partition caches when switching authenticated principals.
+
+Cursor policies generate string-or-undefined `pageParam` values, preserve filters
+and route scope, and support flat or grouped parameter objects. The first cursor
+comes from the request parameters. Empty, null or absent next cursors finish the
+list; optional `hasMorePath` also requires a successful response containing `true`.
+Repeated tokens across previous pages are rejected by the query function before
+caching; observer pagination callbacks terminate safely without throwing during
+rendering. Explicit caller
+`initialPageParam` and `getNextPageParam` options take precedence over defaults.
+
+Safe query messages replace unsuccessful HTTP and transport/validation failures
+with an error carrying only the fixed message and numeric `status` (or `0` when
+unknown). No upstream body, request or exception cause is stored in that error.
+Cancellation preserves the observed signal reason. Successful SDK response
+unions are unchanged. These policies require `tanstack-react`; invalid operation
+IDs, response paths and unsupported body contracts fail generation.
+
 ## Generated file layout
 
 For the [petstore-minimal](/_snippets/openapi/petstore-minimal/) OpenAPI input

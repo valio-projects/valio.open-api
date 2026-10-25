@@ -3,6 +3,7 @@ using ValIO.Core.Plugins;
 
 namespace ValIO.Generators.TypeScript.Options;
 
+/// <summary>Describes and parses TypeScript generator options independently from transport execution.</summary>
 public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
 {
     private static readonly OptionChoice[] TransportChoices =
@@ -71,10 +72,12 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         new("Responses", "Responses",         "ts.resultTypeSuffix.responses.desc"),
     ];
 
+    /// <inheritdoc />
     public object? ParseOptions(Dictionary<string, JsonElement> rawOptions, out IReadOnlyList<string> errors)
     {
         var errorList = new List<string>();
         var opts = new TypeScriptGenerationOptions();
+        TypeScriptQueryPolicyParser.Parse(rawOptions, opts, errorList);
 
         if (rawOptions.TryGetValue("transports", out var transports))
         {
@@ -170,11 +173,13 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         return opts;
     }
 
+    /// <inheritdoc />
     public IReadOnlyList<string> ValidateOptions(object options)
     {
         if (options is not TypeScriptGenerationOptions opts) return ["Invalid options type"];
         var errors = new List<string>();
         if (opts.Transports.Count == 0) errors.Add("At least one transport must be specified");
+        errors.AddRange(TypeScriptQueryPolicy.ShapeErrors(opts));
         return errors.AsReadOnly();
     }
 
