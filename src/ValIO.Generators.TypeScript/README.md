@@ -14,6 +14,11 @@ HTTP clients, validation schemas, query-wrapper hooks, and MSW mocks. Every file
 - **Options:** `transports`, `validation`, `queryWrapper`, `mocks`, `enumFormat`, `resultTypeSuffix`,
   `uuidFormat`, custom axios instance — see `Options/` and `docs-site/.../configuration/options-reference.md`.
 
+Zod model-to-model references use `z.lazy` so mutually recursive schema modules
+can be imported in any order. This applies through arrays, dictionaries and
+composition as well as direct self references. The lazy wrapper delays schema
+lookup; it does not weaken the referenced validator or permit invalid values.
+
 ## Layout
 
 - `TypeScriptGeneratorPlugin.cs` — plugin entry point; builds the pipeline and node-renderer chain.

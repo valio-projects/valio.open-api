@@ -17,3 +17,10 @@ UPDATE_SNAPSHOTS=1 dotnet test tests/ValIO.Generators.TypeScript.Tests --filter 
 ```
 
 See the [Developer Guide](../../docs/DEVELOPER_GUIDE.md) §9 for the full testing playbook.
+
+`Integration/MutuallyRecursiveZodTests.cs` covers generated cross-module recursion
+through nullable, array and dictionary edges. Its `NodeIntegration` case imports
+the generated modules and accepts/rejects nested values using real Zod 4. Set
+`VALIO_VALIDATOR_NODE_MODULES` to an external dependency directory containing
+TypeScript (with `lib/typescript.js`) and Zod 4 to execute that case; a missing
+variable skips the runtime gate rather than claiming it passed.

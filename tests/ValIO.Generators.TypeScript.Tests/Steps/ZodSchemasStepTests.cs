@@ -106,6 +106,7 @@ public class ZodSchemasStepTests
     }
 
     /// <summary>Verifies named schema variants use exact-one validation without assuming concrete Zod object types.</summary>
+    /// <returns>The generation check for deferred composition members.</returns>
     [Test]
     public async Task OneOfWithDiscriminator_UsesSafeExclusiveUnion()
     {
@@ -119,7 +120,7 @@ public class ZodSchemasStepTests
         var petSchema = ctx.GeneratedFiles.First(f =>
             f.RelativePath.Replace('\\', '/').EndsWith("models/pet/pet.schema.ts", StringComparison.Ordinal));
         petSchema.Content.Should().Contain("z.custom<unknown>(").And.Contain(".safeParse(value).success")
-            .And.Contain("z.union([CatSchema, DogSchema])");
+            .And.Contain("z.union([z.lazy(() => CatSchema), z.lazy(() => DogSchema)])");
         petSchema.Content.Should().NotContain("z.discriminatedUnion(");
     }
 }

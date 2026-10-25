@@ -287,14 +287,23 @@ public class ZodAstBuilder : AstBuilderBase
     }
     
     /// <summary>
-    /// Строит Zod схему из IrModelReference.
-    /// При self-reference (modelReference.ModelName == currentModelName) использует z.lazy().
+    /// Builds a named schema reference without evaluating a model import during module initialization.
     /// </summary>
+    /// <remarks>
+    /// Every model-to-model reference is deferred. This covers direct and mutual recursion,
+    /// including cycles through arrays, dictionaries, and composition, without depending on
+    /// the order in which JavaScript evaluates generated modules. Enum schemas have no model
+    /// dependencies and remain eager. References outside a model declaration remain unchanged.
+    /// </remarks>
+    /// <param name="modelReference">The referenced declaration in the finalized document.</param>
+    /// <param name="currentModelName">The model whose schema is being initialized, if any.</param>
+    /// <returns>A lazy model reference or an eager enum/operation reference.</returns>
     private ZodSchemaNode BuildZodModelReference(IrModelReference modelReference, string? currentModelName = null)
     {
         var schemaName = $"{modelReference.ModelName}Schema";
         var isLazy = !string.IsNullOrEmpty(currentModelName)
-            && string.Equals(modelReference.ModelName, currentModelName, StringComparison.OrdinalIgnoreCase);
+            && (string.Equals(modelReference.ModelName, currentModelName, StringComparison.Ordinal)
+                || ModelsByName.ContainsKey(modelReference.ModelName));
         return new ZodPrimitiveSchemaNode(ZodSchemaKind.Any, schemaReference: schemaName, isLazy: isLazy);
     }
     
