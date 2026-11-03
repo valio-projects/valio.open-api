@@ -25,6 +25,7 @@ public sealed class CSharpDependencyInjectionTests
     [TestCase("{\"generateDependencyInjection\":true,\"generateInterfaces\":true,\"dependencyInjectionName\":\"bad-name\"}")]
     [TestCase("{\"generateDependencyInjection\":true,\"generateInterfaces\":true,\"dependencyInjectionName\":\"1Invalid\"}")]
     [TestCase("{\"generateDependencyInjection\":true,\"generateInterfaces\":true,\"dependencyInjectionName\":\"@Invalid\"}")]
+    [TestCase("{\"generateDependencyInjection\":true,\"generateInterfaces\":true,\"dependencyInjectionName\":\"Invalid\\n\"}")]
     public void InvalidOptions_AreRejected(string json)
     {
         var raw = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json)!;
@@ -211,8 +212,10 @@ public sealed class CSharpDependencyInjectionTests
         internal sealed class ProbeHandler : HttpMessageHandler
         {
             /// <summary>Gets the number of calls reaching this handler.</summary>
+            /// <value>The count of observed non-canceled requests.</value>
             public int Calls { get; private set; }
             /// <summary>Gets or sets the simulated HTTP status.</summary>
+            /// <value>The response status returned by the test handler.</value>
             public HttpStatusCode Status { get; set; } = HttpStatusCode.NoContent;
             /// <summary>Validates URI, method and anonymous access for each request.</summary>
             /// <param name="request">The generated outgoing request.</param>

@@ -103,7 +103,7 @@ public sealed class CSharpGenerationOptions
             if (!GenerateInterfaces)
                 errors.Add("C# generateDependencyInjection=true requires generateInterfaces=true.");
             if (string.IsNullOrWhiteSpace(DependencyInjectionName) ||
-                !Regex.IsMatch(DependencyInjectionName, @"^[_\p{L}\p{Nl}][_\p{L}\p{Nl}\p{Nd}\p{Pc}\p{Mn}\p{Mc}\p{Cf}]*$", RegexOptions.CultureInvariant))
+                !Regex.IsMatch(DependencyInjectionName, @"\A[_\p{L}\p{Nl}][_\p{L}\p{Nl}\p{Nd}\p{Pc}\p{Mn}\p{Mc}\p{Cf}]*\z", RegexOptions.CultureInvariant))
                 errors.Add("C# generateDependencyInjection=true requires dependencyInjectionName to be a valid unescaped C# identifier.");
         }
         return errors;
