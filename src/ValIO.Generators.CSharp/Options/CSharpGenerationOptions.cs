@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using ValIO.Core.Ast.Enums;
 using ValIO.Generators.CSharp.Models;
 
@@ -50,6 +51,14 @@ public sealed class CSharpGenerationOptions
     /// <value>Whether to emit a client interface.</value>
     public bool GenerateInterfaces { get; set; }
 
+    /// <summary>Gets or sets whether typed HTTP client registrations are generated.</summary>
+    /// <value>Whether to emit a shared IServiceCollection extension; disabled by default.</value>
+    public bool GenerateDependencyInjection { get; set; }
+
+    /// <summary>Gets or sets the identifier used to distinguish generated client registrations.</summary>
+    /// <value>The suffix in AddName and NameServiceCollectionExtensions when DI generation is enabled.</value>
+    public string? DependencyInjectionName { get; set; }
+
     /// <summary>Gets or sets where generated client interfaces are placed.</summary>
     /// <value>The interface file placement strategy.</value>
     public InterfaceFileStrategy InterfaceFileStrategy { get; set; } = InterfaceFileStrategy.SameFile;
@@ -89,6 +98,14 @@ public sealed class CSharpGenerationOptions
             errors.Add("C# requires nullableActivity=true because ActivitySource.StartActivity may return null when no listener is active.");
         if (ClientAccessModifier is not (AccessModifier.Public or AccessModifier.Internal))
             errors.Add("C# top-level clients support clientAccessModifier=Public or Internal only.");
+        if (GenerateDependencyInjection)
+        {
+            if (!GenerateInterfaces)
+                errors.Add("C# generateDependencyInjection=true requires generateInterfaces=true.");
+            if (string.IsNullOrWhiteSpace(DependencyInjectionName) ||
+                !Regex.IsMatch(DependencyInjectionName, @"^[_\p{L}\p{Nl}][_\p{L}\p{Nl}\p{Nd}\p{Pc}\p{Mn}\p{Mc}\p{Cf}]*$", RegexOptions.CultureInvariant))
+                errors.Add("C# generateDependencyInjection=true requires dependencyInjectionName to be a valid unescaped C# identifier.");
+        }
         return errors;
     }
 }

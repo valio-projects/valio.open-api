@@ -105,6 +105,24 @@ public sealed class PetStoreClient(HttpClient http)
 }
 ```
 
+For a package of typed C# clients, opt into generated dependency injection in the
+project's flat `options` object:
+
+```json
+{
+  "generateInterfaces": true,
+  "generateDependencyInjection": true,
+  "dependencyInjectionName": "PetStoreApi"
+}
+```
+
+The output includes `Api/DependencyInjection.cs` with
+`services.AddPetStoreApi(http => http.BaseAddress = new Uri(serviceUrl))`.
+The client project must reference `Microsoft.Extensions.Http`. The caller configures
+the address and timeout; generation does not introduce authentication. The registration
+name must be an unescaped C# identifier. DI generation is disabled by default and emits
+no wrapper for documents without clients.
+
 ## Architecture
 
 ```
