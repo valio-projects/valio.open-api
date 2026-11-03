@@ -685,8 +685,12 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         {
             if (minimum > maximum || minimum == maximum && minimum.HasValue && (minimumExclusive || maximumExclusive))
                 throw new InvalidOperationException($"Numeric bounds for '{property.Name}' have no permitted value.");
-            minimumText = minimum?.ToString(CultureInfo.InvariantCulture) ?? double.MinValue.ToString("R", CultureInfo.InvariantCulture);
-            maximumText = maximum?.ToString(CultureInfo.InvariantCulture) ?? double.MaxValue.ToString("R", CultureInfo.InvariantCulture);
+            var isDecimal = UnwrapNullableOrOptional(property.Type) is IrPrimitiveType number &&
+                string.Equals(number.Format, "decimal", StringComparison.OrdinalIgnoreCase);
+            minimumText = minimum?.ToString(CultureInfo.InvariantCulture) ?? (isDecimal
+                ? decimal.MinValue.ToString(CultureInfo.InvariantCulture) : double.MinValue.ToString("R", CultureInfo.InvariantCulture));
+            maximumText = maximum?.ToString(CultureInfo.InvariantCulture) ?? (isDecimal
+                ? decimal.MaxValue.ToString(CultureInfo.InvariantCulture) : double.MaxValue.ToString("R", CultureInfo.InvariantCulture));
         }
         else
         {
@@ -1160,6 +1164,16 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 : $"global::{_modelNamespace}.{reference.ModelName}";
             return member is null ? null : new MemberAccessExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode(enumTypeName)), new IdentifierNode(member.Name));
+        }
+
+        if (UnwrapNullableOrOptional(property.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Number } number &&
+            string.Equals(number.Format, "decimal", StringComparison.OrdinalIgnoreCase))
+        {
+            var value = NormalizeRawValue(rawDefault);
+            return value is not bool && decimal.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture),
+                NumberStyles.Float, CultureInfo.InvariantCulture, out var decimalValue)
+                ? new LiteralExpressionNode(decimalValue.ToString(CultureInfo.InvariantCulture) + "m", LiteralKind.Number)
+                : null;
         }
 
         return BuildTypedLiteral(rawDefault, GetDefaultValueTargetKind(property.Type));

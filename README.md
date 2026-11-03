@@ -123,6 +123,12 @@ the address and timeout; generation does not introduce authentication. The regis
 name must be an unescaped C# identifier. DI generation is disabled by default and emits
 no wrapper for documents without clients.
 
+C# model generation honors `namingConvention.properties: "PascalCase"` while retaining
+the original JSON field names through `JsonPropertyName`. The default property identifiers
+remain unchanged. A `number` schema with `format: "decimal"` produces C# `decimal`,
+including nullable values, arrays and exact property defaults; other number formats
+continue to produce `double`.
+
 ## Architecture
 
 ```
