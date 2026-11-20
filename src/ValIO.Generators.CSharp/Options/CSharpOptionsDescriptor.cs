@@ -64,6 +64,8 @@ public sealed class CSharpOptionsDescriptor : IGeneratorOptionsDescriptor
             Kind: OptionKind.Bool, Group: "Validation"),
         new("generateValidationAttributes", "Generate data annotations for schema constraints.", "false", false,
             Kind: OptionKind.Bool, Group: "Validation"),
+        new("allowReadingNumbersFromString", "Accept exact numeric JSON strings when deserializing HTTP responses.", "false", false,
+            Kind: OptionKind.Bool, Group: "Clients"),
         new("queryParametersStyle", "Query argument convention; currently only IndividualParameters is implemented.", "IndividualParameters", false,
             Kind: OptionKind.String, Group: "Clients"),
         new("generateInterfaces", "Generate interfaces for HTTP clients.", "false", false,

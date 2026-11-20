@@ -19,6 +19,61 @@ namespace ValIO.Generators.CSharp.Tests;
 [TestFixture]
 public sealed class CSharpOptionsTests
 {
+    /// <summary>Uses strict defaults unless numeric strings are explicitly requested by a profile.</summary>
+    /// <param name="enabled">Whether the new read behavior is enabled.</param>
+    /// <returns>The asynchronous generation assertion.</returns>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task NumericStrings_AreOptInForResponseReads(bool enabled)
+    {
+        var raw = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
+            enabled ? """{"allowReadingNumbersFromString":true}""" : "{}")!;
+        var options = new CSharpOptionsDescriptor().ParseOptions(raw, out var errors);
+        errors.Should().BeEmpty();
+        var typed = options.Should().BeOfType<CSharpGenerationOptions>().Subject;
+        typed.AllowReadingNumbersFromString.Should().Be(enabled);
+        var context = new GenerationContext
+        {
+            PluginOptions = typed,
+            Configuration = new GenerationConfiguration { Namespace = "Generated.Contracts" },
+            IrDocument = new IrDocument
+            {
+                Metadata = new IrDocumentMetadata(), Models = [], Enums = [],
+                Clients = [new IrClient
+                {
+                    Name = "Versions", Operations = [new IrOperation
+                    {
+                        MethodName = "Read", HttpMethod = "GET", Path = "/version",
+                        PathParameters = [], QueryParameters = [], HeaderParameters = [],
+                        Responses = [new IrResponse
+                        {
+                            StatusCode = "200", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Long }
+                        }]
+                    }]
+                }],
+                TypeDependencies = new IrTypeDependencyGraph
+                {
+                    Dependencies = new Dictionary<string, IReadOnlyList<string>>(), TopologicalOrder = []
+                }
+            }
+        };
+
+        await new CSharpClientStep(new CSharpNamingConverter(), new CSharpAstRenderer()).ExecuteAsync(context);
+
+        var code = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("VersionsClient.cs", StringComparison.Ordinal)).Content;
+        if (enabled)
+        {
+            code.Should().Contain("new JsonSerializerOptions(JsonSerializerOptions.Default)");
+            code.Should().Contain("NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowReadingFromString");
+            code.Should().Contain("ReadFromJsonAsync<long>(responseJsonOptions, cancellationToken)");
+        }
+        else
+        {
+            code.Should().NotContain("NumberHandling");
+            code.Should().Contain("ReadFromJsonAsync<long>(JsonSerializerOptions.Default, cancellationToken)");
+        }
+    }
+
     /// <summary>Preserves advanced options from JSON parsing through the generation step.</summary>
     [Test]
     public async Task ParsedOptions_AreConsumedByModelsStep()
