@@ -46,6 +46,14 @@ public class CSharpIrTypeMapperTests
         t.Name.Name.Should().Be(expected);
     }
 
+    /// <summary>Maps date-time to DateTimeOffset when the profile preserves the original UTC offset.</summary>
+    [Test]
+    public void DateTimeOffsetOption_UsesOffsetPreservingClrType()
+    {
+        var type = (SimpleTypeNode)new CSharpIrTypeMapper(useDateTimeOffset: true).MapType(Prim(IrPrimitiveKind.DateTime));
+        type.Name.Name.Should().Be("DateTimeOffset");
+    }
+
     /// <summary>Represents byte arrays structurally so visitors can traverse their element type.</summary>
     /// <param name="kind">The binary schema kind.</param>
     [TestCase(IrPrimitiveKind.Binary)]

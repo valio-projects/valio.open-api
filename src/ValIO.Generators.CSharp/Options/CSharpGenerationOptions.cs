@@ -14,6 +14,14 @@ public sealed class CSharpGenerationOptions
     /// <value>True for the supported nullable-aware generation mode.</value>
     public bool NullableReferenceTypes { get; set; } = true;
 
+    /// <summary>Maps OpenAPI date-time values to a type that preserves the source UTC offset.</summary>
+    /// <value>True to generate DateTimeOffset for date-time values.</value>
+    public bool UseDateTimeOffset { get; set; }
+
+    /// <summary>Names optional HTTP headers supplied by the application's transport.</summary>
+    /// <value>Case-insensitive wire names of headers omitted from generated operation parameters.</value>
+    public IReadOnlyCollection<string> TransportManagedHeaders { get; set; } = [];
+
     /// <summary>Enables typed ASP.NET Core hub bases for declared SignalR contracts.</summary>
     /// <value>False when only models or clients are required.</value>
     public bool GenerateSignalRHubs { get; set; }

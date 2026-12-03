@@ -50,6 +50,8 @@ public sealed class CSharpOptionsDescriptor : IGeneratorOptionsDescriptor
             Kind: OptionKind.String, DescriptionKey: "csharp.namespace.desc", Group: "Project"),
         new("nullableReferenceTypes", "Preserve nullable-reference annotations required by schema nullability.", "true", false,
             Kind: OptionKind.Bool, DescriptionKey: "csharp.nullable.desc", Group: "Language features"),
+        new("useDateTimeOffset", "Preserve UTC offsets on OpenAPI date-time values.", "false", false,
+            Kind: OptionKind.Bool, Group: "Models"),
         new("propertyAccessor", "Property accessor kind: Set or Init.", "Set", false,
             Kind: OptionKind.String, Group: "Models"),
         new("useRequired", "Emit required modifiers on schema-required properties.", "false", false,

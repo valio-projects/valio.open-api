@@ -148,6 +148,7 @@ public sealed class CSharpGeneratedCompilationTests
                 UseRequired = true,
                 GenerateResponseMetadata = true,
                 ResponseMetadataOperations = new Dictionary<string, int> { ["FindReceipt"] = 256, ["ReadWins"] = 524_288 },
+                TransportManagedHeaders = ["x-request-id", "x-application-key"],
                 StrictStringEnums = true,
                 PascalCaseEnumMembers = true,
                 GenerateTraces = true,
@@ -199,6 +200,7 @@ public sealed class CSharpGeneratedCompilationTests
                 using var handler = new FixtureHandler(id);
                 using var http = new HttpClient(handler) { BaseAddress = new Uri("https://fixture.invalid/private-owner/") };
                 IReceipts client = new Receipts(http);
+                await client.ReadOrdinary("required");
 
                 var found = await client.FindReceiptWithResponse(id);
                 if (found.StatusCode != 200 || found.ContentType != "application/json" || !found.HasBody || found.IsBodyless ||
@@ -268,6 +270,14 @@ public sealed class CSharpGeneratedCompilationTests
                     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
+                        if (request.RequestUri?.AbsolutePath == "/private-owner/api/v1/receipts")
+                        {
+                            if (request.Headers.Contains("X-Request-ID") ||
+                                request.Headers.GetValues("X-Application-Key").Single() != "required")
+                                throw new InvalidOperationException("The generated signature did not distinguish optional transport headers from required headers.");
+                            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+                        }
+
                         if (request.RequestUri?.AbsolutePath == "/private-owner/api/v1/receipts/" + _id + "/wins")
                         {
                             Sends++;
