@@ -1,3 +1,4 @@
+using ValIO.Tests.Fixtures;
 using System.ComponentModel;
 using System.Diagnostics;
 using FluentAssertions;
@@ -27,20 +28,8 @@ public sealed class ClientExecutionContractTests
         var temporary = CreateDirectory(modules);
         try
         {
-            const string json = """
-            {"openapi":"3.0.3","info":{"title":"types","version":"1"},"paths":{},"components":{"schemas":{
-              "ValueModel":{"type":"object","properties":{"name":{"type":"string"}}},
-              "Base":{"type":"object","properties":{"value":{"$ref":"#/components/schemas/ValueModel"}}},
-              "Middle":{"allOf":[{"$ref":"#/components/schemas/Base"}]},
-              "Child":{"allOf":[{"$ref":"#/components/schemas/Middle"},{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}]},
-              "Nested":{"type":"object","required":["items","scalars"],"properties":{
-                "items":{"type":"array","items":{"type":"array","nullable":true,"items":{"type":"string"}}},
-                "scalars":{"type":"array","items":{"type":"string","nullable":true}}
-              }}
-            }}}
-            """;
             using var harness = new PipelineTestHarness();
-            var document = await PipelineTestHarness.LoadDocumentFromJsonAsync(json);
+            var document = await OpenApiFixture.LoadAsync("TypeScript/compile-nullable-inheritance.json");
             var context = await harness.RunAsync(document, new TypeScriptGenerationOptions { Transports = ["fetch"] });
             foreach (var file in context.GeneratedFiles.Where(f => f.RelativePath.EndsWith(".ts", StringComparison.Ordinal)))
             {
@@ -86,7 +75,7 @@ public sealed class ClientExecutionContractTests
             const override={request:async()=>{overrideCalls++; return response;}};
             let jsonCalls=0;
             const load=(file)=>{const src=fs.readFileSync(file,'utf8');const js=ts.transpileModule(src,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
-              const exports={};const ctx={exports,require:(name)=>name==='./defaults'?{apiMutator:defaults}:{},fetch:async()=>({status:response.status,json:async()=>{jsonCalls++;return response.data;}}),URLSearchParams};
+              const exports={};const ctx={exports,require:(name)=>name==='./defaults'?{apiMutator:defaults}:{},fetch:async()=>({status:response.status,ok:response.status>=200&&response.status<300,json:async()=>{jsonCalls++;return response.data;}}),URLSearchParams};
               vm.runInNewContext(js,ctx); return Object.values(exports).find(v=>typeof v==='function');};
             (async()=>{const f=load('axios.ts'); let x=await f(undefined,undefined);assert.equal(x.status,200);assert.equal(x.body,'hello-intercepted');assert.equal(defaultsCalls,1);assert.equal(intercepted,1);
               response={status:204,data:undefined};x=await f(undefined,undefined,override);assert.equal(x.status,204);assert.equal(x.body,undefined);assert.equal(overrideCalls,1);assert.equal(defaultsCalls,1);
@@ -115,13 +104,8 @@ public sealed class ClientExecutionContractTests
     [TestCase("angular-rxjs")]
     public async Task TransportClientsPreserveOriginalQueryNames(string transport)
     {
-        const string json = """
-        {"openapi":"3.0.3","info":{"title":"wire","version":"1"},"paths":{"/items":{"get":{
-          "operationId":"listItems","parameters":[{"name":"Paging.Page","in":"query","required":false,"schema":{"type":"integer"}}],
-          "responses":{"204":{"description":"empty"}}}}}}
-        """;
         using var harness = new PipelineTestHarness();
-        var document = await PipelineTestHarness.LoadDocumentFromJsonAsync(json);
+        var document = await OpenApiFixture.LoadAsync("Transport/original-query-name.json");
         var context = await harness.RunAsync(document, new TypeScriptGenerationOptions { Transports = [transport] });
         var suffix = transport.StartsWith("angular-", StringComparison.Ordinal) ? ".service.ts" : $".{transport}.ts";
         var client = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith(suffix, StringComparison.Ordinal));
@@ -129,8 +113,8 @@ public sealed class ClientExecutionContractTests
         client.Content.Should().MatchRegex(@"\?*\.Paging_Page\b");
     }
 
-    /// <summary>Выполняет сгенерированные клиенты Axios и fetch с нормализованными именами свойств и именами передачи с точками.</summary>
-    /// <returns>Задача, завершающаяся после проверки сохранения имён параметров OpenAPI обоими клиентами.</returns>
+    /// <summary>Runs the generated Axios and Fetch clients with normalized property names and dotted wire names.</summary>
+    /// <returns>A task that completes after both clients preserve the OpenAPI parameter names.</returns>
     [Test]
     public async Task QueryParametersUseOriginalWireNamesAtRuntime()
     {
@@ -140,7 +124,7 @@ public sealed class ClientExecutionContractTests
         {
             var parameter = new IrParameter { Name = "Paging_Page", OriginalName = "Paging.Page", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer }, IsRequired = false };
             var other = new IrParameter { Name = "Status", OriginalName = "Status", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String }, IsRequired = false };
-            var operation = Operation([new IrResponse { StatusCode = "204", Type = null }]) with { QueryParameters = [parameter, other] };
+            var operation = new IrOperation(Operation([new IrResponse { StatusCode = "204", Type = null }])) { QueryParameters = [parameter, other] };
             var builder = new TypeScriptAstBuilder(IrDocumentContexts.Create(), new NamingConverter());
             var renderer = new TypeScriptAstRenderer([new AxiosNodeRenderer()]);
             await File.WriteAllTextAsync(Path.Combine(temporary, "axios.ts"), renderer.Render(builder.BuildSourceFileForOperation(operation, transport: "axios")));
@@ -150,7 +134,7 @@ public sealed class ClientExecutionContractTests
             let config, url;
             const client={request:async value=>{config=value;return {status:204,data:undefined}}};
             const load=file=>{const js=ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
-              const exports={};vm.runInNewContext(js,{exports,require:()=>({default:client}),URLSearchParams,fetch:async value=>{url=value;return {status:204}}});return Object.values(exports).find(v=>typeof v==='function');};
+              const exports={};vm.runInNewContext(js,{exports,require:()=>({default:client}),URLSearchParams,fetch:async value=>{url=value;return {status:204,ok:true}}});return Object.values(exports).find(v=>typeof v==='function');};
             (async()=>{await load('axios.ts')({Paging_Page:3,Status:'active'},undefined,undefined,client);
               assert.equal(config.params['Paging.Page'],3);assert.equal(config.params.Status,'active');assert.equal(Object.hasOwn(config.params,'Paging_Page'),false);
               await load('fetch.ts')({Paging_Page:3,Status:'active'});const parsed=new URL(url,'http://example.test');

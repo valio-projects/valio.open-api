@@ -8,6 +8,7 @@ namespace ValIO.Generators.Cpp.Steps;
 /// <summary>
 /// Enum'ы UE-профиля: Public/Enums/{Enum}.h (UENUM) для каждого IrEnum.
 /// </summary>
+/// <param name="renderer">The C++ syntax renderer.</param>
 public sealed class CppUeEnumsStep(ICppAstRenderer renderer) : CppUeStepBase(renderer)
 {
     public override string Name => "cpp-ue-enums";

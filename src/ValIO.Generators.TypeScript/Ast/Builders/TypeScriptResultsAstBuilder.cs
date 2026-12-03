@@ -24,6 +24,13 @@ public sealed class TypeScriptResultsAstBuilder : AstBuilderBase
     private readonly string _resultSuffix;
     private readonly string _resultPrefix;
 
+    /// <summary>Whether the shared result shape describes response headers.</summary>
+    /// <value>True when at least one generated transport exposes headers.</value>
+    internal bool IncludeResponseHeaders { get; init; }
+
+    /// <summary>Whether the generated transport hands raw binary success bodies to its caller.</summary>
+    /// <value>True for a Next.js stream result contract.</value>
+    internal bool StreamBinaryResponses { get; init; }
 
     /// <summary>Creates a TypeScriptResultsAstBuilder for one finalized IR document.</summary>
     /// <param name="documentContext">The shared immutable indexes of the finalized IR document.</param>
@@ -126,13 +133,21 @@ public sealed class TypeScriptResultsAstBuilder : AstBuilderBase
         else
         {
             var variantTypes = new List<TypeNode>();
+            var includeHeaders = IncludeResponseHeaders || StreamBinaryResponses
+                && operation.Responses.Any(response => TypeScriptBinaryResponse.IsBinarySuccess(operation, response));
 
             foreach (var response in operation.Responses)
             {
                 var statusLiteral = ParseStatusCodeLiteral(response.StatusCode);
-                var bodyType = response.Type == null
-                    ? new SimpleTypeNode(new IdentifierNode("undefined"), isPrimitive: true)
-                    : _typeBuilder(response.Type);
+                var alternatives = TypeScriptResponseMedia.Alternatives(operation, response);
+                var isStream = StreamBinaryResponses && TypeScriptBinaryResponse.IsBinarySuccess(operation, response);
+                var bodyType = isStream
+                    ? new GenericTypeNode(new IdentifierNode("ReadableStream"), [new SimpleTypeNode(new IdentifierNode("Uint8Array"))])
+                    : TypeScriptResponseMedia.HasDistinctSchemas(alternatives)
+                    ? new UnionTypeNode(alternatives.Select(media => _typeBuilder(media.Type!)).ToArray())
+                    : response.Type == null
+                        ? new SimpleTypeNode(new IdentifierNode("undefined"), isPrimitive: true)
+                        : _typeBuilder(response.Type);
                 var isSuccess = IsSuccessStatusCode(response.StatusCode);
 
                 var variantInterfaceName = ResultVariantInterfaceName(currentOperationName, response.StatusCode);
@@ -147,7 +162,9 @@ public sealed class TypeScriptResultsAstBuilder : AstBuilderBase
                         new IdentifierNode("body"),
                         bodyType,
                         isRequired: true,
-                        documentation: new CommentNode(response.Description ?? $"Response body for {response.StatusCode}")),
+                        documentation: new CommentNode(isStream
+                            ? "Unread response stream. The caller must consume or cancel it."
+                            : response.Description ?? $"Response body for {response.StatusCode}")),
                     new PropertySignatureNode(
                         new IdentifierNode("isSuccessful"),
                         new SimpleTypeNode(new IdentifierNode("boolean"), isPrimitive: true, literalValue: isSuccess),
@@ -159,6 +176,9 @@ public sealed class TypeScriptResultsAstBuilder : AstBuilderBase
                         isRequired: true,
                         documentation: new CommentNode(isSuccess ? "False — response is 2xx" : "True — response is not 2xx"))
                 };
+                if (includeHeaders)
+                    members.Add(TypeScriptResponseHeaders.Signature(response.Headers));
+
                 var variantInterface = new InterfaceDeclarationNode(
                     name: new IdentifierNode(variantInterfaceName),
                     accessModifier: AccessModifier.Public,
@@ -172,35 +192,38 @@ public sealed class TypeScriptResultsAstBuilder : AstBuilderBase
 
             // Catch-all variant для неизвестных status codes: { status: number; body: unknown }
             var otherVariantName = $"{_namingConverter.ToPascalCase(currentOperationName)}ResultOther";
+            var otherMembers = new List<DeclarationNode>
+            {
+                new PropertySignatureNode(
+                    new IdentifierNode("status"),
+                    new SimpleTypeNode(new IdentifierNode("number"), isPrimitive: true),
+                    isRequired: true,
+                    documentation: new CommentNode("HTTP status code not in schema (e.g. 204, 301, 503)")),
+                new PropertySignatureNode(
+                    new IdentifierNode("body"),
+                    new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true),
+                    isRequired: true,
+                    documentation: new CommentNode("Response body for unhandled status")),
+                new PropertySignatureNode(
+                    new IdentifierNode("isSuccessful"),
+                    // A literal false excludes this catch-all when narrowing to successful typed variants.
+                    new SimpleTypeNode(new IdentifierNode("boolean"), isPrimitive: true, literalValue: false),
+                    isRequired: true,
+                    documentation: new CommentNode("Always false — undocumented status codes are treated as non-success")),
+                new PropertySignatureNode(
+                    new IdentifierNode("isFailed"),
+                    new SimpleTypeNode(new IdentifierNode("boolean"), isPrimitive: true, literalValue: true),
+                    isRequired: true,
+                    documentation: new CommentNode("Always true — undocumented status codes are treated as failures"))
+            };
+            if (includeHeaders)
+                otherMembers.Add(TypeScriptResponseHeaders.Signature());
+
             var otherVariantInterface = new InterfaceDeclarationNode(
                 name: new IdentifierNode(otherVariantName),
                 accessModifier: AccessModifier.Public,
                 baseTypes: ImmutableList<TypeNode>.Empty,
-                members: new List<DeclarationNode>
-                {
-                    new PropertySignatureNode(
-                        new IdentifierNode("status"),
-                        new SimpleTypeNode(new IdentifierNode("number"), isPrimitive: true),
-                        isRequired: true,
-                        documentation: new CommentNode("HTTP status code not in schema (e.g. 204, 301, 503)")),
-                    new PropertySignatureNode(
-                        new IdentifierNode("body"),
-                        new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true),
-                        isRequired: true,
-                        documentation: new CommentNode("Response body for unhandled status")),
-                    new PropertySignatureNode(
-                        new IdentifierNode("isSuccessful"),
-                        // Literal `false` (not `boolean`) so this catch-all is a discriminable failure
-                        // member: `if (r.isSuccessful)` excludes it and narrows to the typed variant(s).
-                        new SimpleTypeNode(new IdentifierNode("boolean"), isPrimitive: true, literalValue: false),
-                        isRequired: true,
-                        documentation: new CommentNode("Always false — undocumented status codes are treated as non-success")),
-                    new PropertySignatureNode(
-                        new IdentifierNode("isFailed"),
-                        new SimpleTypeNode(new IdentifierNode("boolean"), isPrimitive: true, literalValue: true),
-                        isRequired: true,
-                        documentation: new CommentNode("Always true — undocumented status codes are treated as failures"))
-                }.ToImmutableList(),
+                members: otherMembers.ToImmutableList(),
                 documentation: new CommentNode("Response for status codes not explicitly defined in OpenAPI schema. " +
                     "Treated as a failure (isSuccessful: false) so the union stays discriminable; an undocumented 2xx (e.g. 204) lands here."));
             declarations.Add(otherVariantInterface);
@@ -217,8 +240,12 @@ public sealed class TypeScriptResultsAstBuilder : AstBuilderBase
             var modelRefs = new HashSet<string>(StringComparer.Ordinal);
             foreach (var response in responsesWithType)
             {
-                if (response.Type != null)
-                    ExtractModelReferences(response.Type, modelRefs);
+                var alternatives = TypeScriptResponseMedia.Alternatives(operation, response);
+                if (alternatives.Count == 0)
+                    ExtractModelReferences(response.Type!, modelRefs);
+                else
+                    foreach (var media in alternatives)
+                        ExtractModelReferences(media.Type!, modelRefs);
             }
 
             var modelsPath = fileOrganization?.ModelsPath ?? "models";

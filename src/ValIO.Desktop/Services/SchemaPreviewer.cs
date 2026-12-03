@@ -3,9 +3,14 @@ using ValIO.Parsers.Interfaces;
 
 namespace ValIO.Desktop.Services;
 
-public sealed class SchemaPreviewer(IOpenApiDocumentParser parser, ILogger<SchemaPreviewer> logger)
-    : ISchemaPreviewer
+/// <summary>Reads OpenAPI metadata for the desktop schema preview.</summary>
+/// <param name="parser">The parser for local and remote OpenAPI sources.</param>
+/// <param name="logger">The logger for preview failures.</param>
+public sealed class SchemaPreviewer(IOpenApiDocumentParser parser, ILogger<SchemaPreviewer> logger) : ISchemaPreviewer
 {
+
+
+    /// <inheritdoc />
     public async Task<SchemaPreview?> PreviewAsync(string path, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(path)) return null;

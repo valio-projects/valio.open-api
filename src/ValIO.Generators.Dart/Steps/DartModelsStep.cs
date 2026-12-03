@@ -1,4 +1,5 @@
 using ValIO.Core.Interfaces;
+using ValIO.Core.IR;
 using ValIO.Core.IR.Utilities;
 using ValIO.Core.Plugins;
 using ValIO.Generators.Dart.Ast.Builders;
@@ -60,8 +61,8 @@ public sealed class DartModelsStep : ICodeGenerationStep
         var modelLookup = context.DocumentContext.ModelsByName;
         foreach (var model in context.IrDocument.Models)
         {
-            var effectiveModel = model with { Properties = IrInheritancePlan.FlattenProperties(model, modelLookup) };
-            var file = builder.BuildFile(effectiveModel);
+            var effectiveModel = new IrModel(model) { Properties = IrInheritancePlan.FlattenProperties(model, modelLookup) };
+            var file = builder.BuildFile(effectiveModel, context.DocumentContext);
             var content = _renderer.Render(file);
             var fileBase = _namingConverter.ToSnakeCase(model.OriginalName);
             context.GeneratedFiles.Add(new GeneratedFile($"models/{fileBase}.dart", content));

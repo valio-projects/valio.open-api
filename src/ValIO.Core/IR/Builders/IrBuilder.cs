@@ -9,6 +9,7 @@ using ValIO.Core.IR.Constraints;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Core.IR.Utilities;
+using ValIO.Core.Utilities;
 
 namespace ValIO.Core.IR.Builders;
 
@@ -39,6 +40,15 @@ public class IrBuilder
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
     }
     
+    /// <summary>Checks the semantic contract of an optional SignalR extension using normal IR lowering.</summary>
+    /// <param name="document">The parsed OpenAPI source.</param>
+    /// <exception cref="InvalidOperationException">The SignalR contract cannot be resolved.</exception>
+    public void ValidateSignalR(OpenApiDocument document)
+    {
+        if (document.Extensions?.ContainsKey(SignalRContractReader.ExtensionName) == true)
+            BuildFromOpenApi(document);
+    }
+
     /// <summary>
     /// Builds a language-independent IR and its dependency graph from an OpenAPI document.
     /// </summary>
@@ -64,7 +74,15 @@ public class IrBuilder
 
         var models = ExtractModels(document);
         var enums = ExtractEnums(document);
-        var clients = ExtractClients(document, warnings);
+        var completeMediaTypes = new List<Action>();
+        var clients = ExtractClients(document, completeMediaTypes, warnings);
+        // Allocate additional inline models after the existing declarations to preserve their generated names.
+        foreach (var complete in completeMediaTypes)
+            complete();
+
+        var signalRHubs = SignalRContractReader.Read(document, (schema, member) =>
+            WithContext(new SchemaBuildContext { ExtensionMember = $"{SignalRContractReader.ExtensionName}.{member}" },
+                () => BuildType(schema, document)));
 
         // Inline models are declarations and participate in dependency ordering.
         IReadOnlyList<IrModel> allModels = models.Concat(_inlineModels.Values).ToList();
@@ -73,10 +91,15 @@ public class IrBuilder
 
         // Rename declarations and references before building their dependency graph.
         if (affixOptions is { IsNoOp: false })
+        {
             (allModels, allEnums, allClients) =
                 IrNameAffixer.Apply(allModels, allEnums, allClients, affixOptions, _namingConverter);
+            signalRHubs = IrNameAffixer.ApplyToSignalRHubs(signalRHubs, allModels, allEnums);
+        }
 
-        var typeDependencies = new IrTypeDependencyGraphBuilder().Build(allModels, allEnums);
+        var dependencyBuilder = new IrTypeDependencyGraphBuilder();
+        SignalRContractReader.ValidateReferences(signalRHubs, allModels, allEnums, dependencyBuilder);
+        var typeDependencies = dependencyBuilder.Build(allModels, allEnums);
 
         return new IrDocument
         {
@@ -84,6 +107,7 @@ public class IrBuilder
             Models = allModels,
             Enums = allEnums,
             Clients = allClients,
+            SignalRHubs = signalRHubs,
             TypeDependencies = typeDependencies
         };
     }
@@ -161,9 +185,13 @@ public class IrBuilder
         return models;
     }
     
-    /// <summary>
-    /// Строит модель из схемы
-    /// </summary>
+    /// <summary>Builds the owned properties, scalar value, or composition of a named model.</summary>
+    /// <param name="name">The allocated IR identifier.</param>
+    /// <param name="schema">The source definition or component reference.</param>
+    /// <param name="document">The document used to resolve referenced schemas.</param>
+    /// <param name="parentModelName">The optional containing model for inline declarations.</param>
+    /// <param name="propertyContext">The optional inline naming context.</param>
+    /// <returns>The named model and its declared value shape.</returns>
     private IrModel BuildModel(string name, IOpenApiSchema schema, OpenApiDocument document, string? parentModelName = null, PropertyContext? propertyContext = null)
     {
         var resolvedSchema = _schemaResolver.ResolveSchema(schema);
@@ -202,6 +230,11 @@ public class IrBuilder
         }
         
         var composition = ExtractComposition(schema, document, propertyContext);
+        var scalarType = composition is null && resolvedSchema.Type is { } type &&
+            (type & (JsonSchemaType.Object | JsonSchemaType.Array)) == 0 &&
+            resolvedSchema.Enum?.Count is not > 0
+            ? BuildType(resolvedSchema, document, propertyContext)
+            : null;
         
         return new IrModel
         {
@@ -209,14 +242,19 @@ public class IrBuilder
             Description = schema.Description,
             Properties = properties,
             Composition = composition,
+            ScalarType = scalarType,
             OriginalSchema = schema
         };
     }
     
-    /// <summary>
-    /// Извлекает свойства из схемы
-    /// </summary>
-    private IReadOnlyList<IrProperty> ExtractProperties(IOpenApiSchema schema, OpenApiDocument document, string? parentModelName = null)
+    /// <summary>Builds properties in schema order using the representation appropriate to their enclosing body.</summary>
+    /// <param name="schema">The schema declaring the properties.</param>
+    /// <param name="document">The source document used when resolving member types.</param>
+    /// <param name="parentModelName">The optional declaring model used in inline type names.</param>
+    /// <param name="multipart">Whether these properties are named multipart parts.</param>
+    /// <returns>Member declarations preserving their original wire names and validation metadata.</returns>
+    private IReadOnlyList<IrProperty> ExtractProperties(IOpenApiSchema schema, OpenApiDocument document, string? parentModelName = null,
+        bool multipart = false)
     {
         var properties = new List<IrProperty>();
         
@@ -227,13 +265,17 @@ public class IrBuilder
         {
             var sanitizedName = _namingConverter.SanitizeIdentifier(propertyName);
             var safeName = _namingConverter.SanitizeReservedKeyword(sanitizedName);
+            var isFilePart = multipart && ContainsMultipartFile(propertySchema);
+            var typeSchema = isFilePart ? _schemaResolver.ResolveSchema(propertySchema) : propertySchema;
             var propertyType = WithContext(
-                _ctx with { PropertyPath = AppendPath(_ctx.PropertyPath, propertyName) },
-                () => BuildType(propertySchema, document, propertyContext: new PropertyContext
+                new SchemaBuildContext(_ctx) { PropertyPath = AppendPath(_ctx.PropertyPath, propertyName) },
+                () => BuildType(typeSchema, document, propertyContext: new PropertyContext
                 {
                     PropertyName = propertyName,
                     ParentModelName = parentModelName
                 }));
+            if (isFilePart)
+                propertyType = LowerMultipartFile(propertyType, typeSchema, document);
             var isRequired = schema.Required?.Contains(propertyName) ?? false;
             var constraints = ExtractConstraints(propertySchema);
             
@@ -271,23 +313,68 @@ public class IrBuilder
     /// Используется только для информативных сообщений об ошибках построения типа
     /// (см. <see cref="BuildType"/>). Сохраняется/восстанавливается через <see cref="WithContext{T}"/>.
     /// </summary>
-    private sealed record SchemaBuildContext
+    private sealed class SchemaBuildContext
     {
+        /// <summary>Creates a diagnostic location before assigning its source coordinates.</summary>
+        public SchemaBuildContext()
+        {
+        }
+
+        /// <summary>Copies the current diagnostic location before applying narrower coordinates.</summary>
+        /// <param name="source">The existing location to copy.</param>
+        public SchemaBuildContext(SchemaBuildContext source)
+        {
+            HttpMethod = source.HttpMethod;
+            Path = source.Path;
+            OperationId = source.OperationId;
+            Role = source.Role;
+            StatusCode = source.StatusCode;
+            ContentType = source.ContentType;
+            ParameterName = source.ParameterName;
+            RootModelName = source.RootModelName;
+            ExtensionMember = source.ExtensionMember;
+            PropertyPath = source.PropertyPath;
+        }
+
+        /// <summary>Gets the verb of the enclosing OpenAPI operation.</summary>
+        /// <value>The HTTP verb, when building an operation.</value>
         public string? HttpMethod { get; init; }
+        /// <summary>Gets the route of the enclosing operation.</summary>
+        /// <value>The OpenAPI path template, when applicable.</value>
         public string? Path { get; init; }
+        /// <summary>Gets the identifier of the enclosing operation.</summary>
+        /// <value>The OpenAPI operation identifier, when specified.</value>
         public string? OperationId { get; init; }
+        /// <summary>Gets how the current schema participates in the operation.</summary>
+        /// <value>The role governing diagnostic labels.</value>
         public SchemaRole Role { get; init; }
+        /// <summary>Gets the enclosing response status.</summary>
+        /// <value>The declared HTTP status or range, when applicable.</value>
         public string? StatusCode { get; init; }
+        /// <summary>Gets the current representation's media type.</summary>
+        /// <value>The declared OpenAPI content key, when applicable.</value>
         public string? ContentType { get; init; }
+        /// <summary>Gets the current request parameter's wire name.</summary>
+        /// <value>The parameter name, when building a parameter.</value>
         public string? ParameterName { get; init; }
+        /// <summary>Gets the name of the enclosing top-level schema model.</summary>
+        /// <value>The model name, when building a component.</value>
         public string? RootModelName { get; init; }
+        /// <summary>Gets the member of an extension whose schema is being lowered.</summary>
+        /// <value>The extension and member path for diagnostics.</value>
+        public string? ExtensionMember { get; init; }
+        /// <summary>Gets the nested coordinates relative to the enclosing schema.</summary>
+        /// <value>The property path segments in traversal order.</value>
         public IReadOnlyList<string> PropertyPath { get; init; } = Array.Empty<string>();
 
         /// <summary>Человекочитаемое описание места, где строится тип — например
         /// «response 200 (application/json) of operation 'getApartments' [GET /api/apartments], property 'result.data[].error'».</summary>
+        /// <returns>The source location with the schema role and property path.</returns>
         public string Describe()
         {
             var parts = new List<string>(2);
+            if (ExtensionMember is not null)
+                parts.Add(ExtensionMember);
 
             switch (Role)
             {
@@ -384,31 +471,39 @@ public class IrBuilder
         if (!hasConstraints)
             return null;
         
-        decimal? min = null;
-        decimal? max = null;
-        if (decimal.TryParse(schema.Minimum, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedMin))
-            min = parsedMin;
-        if (decimal.TryParse(schema.Maximum, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedMax))
-            max = parsedMax;
-        
-        decimal? exclusiveMin = null;
-        decimal? exclusiveMax = null;
-        if (decimal.TryParse(schema.ExclusiveMinimum, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedExclusiveMin))
-            exclusiveMin = parsedExclusiveMin;
-        if (decimal.TryParse(schema.ExclusiveMaximum, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedExclusiveMax))
-            exclusiveMax = parsedExclusiveMax;
-        
         return new IrPropertyConstraints
         {
-            Min = min,
-            Max = max,
-            ExclusiveMin = exclusiveMin,
-            ExclusiveMax = exclusiveMax,
+            Min = ReadNumericBound(schema.Minimum, schema.Format),
+            Max = ReadNumericBound(schema.Maximum, schema.Format),
+            ExclusiveMin = ReadNumericBound(schema.ExclusiveMinimum, schema.Format),
+            ExclusiveMax = ReadNumericBound(schema.ExclusiveMaximum, schema.Format),
             MinLength = schema.MinLength,
             MaxLength = schema.MaxLength,
             Pattern = schema.Pattern,
             DefaultValue = includeDefault ? ExtractDefaultValue(schema.Default) : null
         };
+    }
+
+    /// <summary>Preserves decimal bounds without rounding and retains legacy handling for other formats.</summary>
+    /// <param name="text">The original OpenAPI numeric bound, if declared.</param>
+    /// <param name="format">The format of the schema containing the bound.</param>
+    /// <returns>The parsed bound, or null if none was declared or the legacy format is out of range.</returns>
+    /// <exception cref="InvalidOperationException">A declared decimal bound cannot be represented exactly.</exception>
+    private static decimal? ReadNumericBound(string? text, string? format)
+    {
+        if (string.IsNullOrEmpty(text))
+            return null;
+
+        if (string.Equals(format?.Trim(), "decimal", StringComparison.OrdinalIgnoreCase))
+        {
+            return ExactDecimal.TryParse(text, out var exact)
+                ? exact
+                : throw new InvalidOperationException($"OpenAPI decimal bound '{text}' is not exactly representable.");
+        }
+
+        return decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number)
+            ? number
+            : null;
     }
     
     /// <summary>
@@ -468,7 +563,7 @@ public class IrBuilder
         
         if (schema.OneOf?.Count > 0)
         {
-            var types = schema.OneOf.Select(s => BuildType(s, document, propertyContext)).ToList();
+            var types = schema.OneOf.Select(member => BuildAlternativeType(member, document, propertyContext, schema.Format)).ToList();
             return new IrComposition
             {
                 Kind = IrCompositionKind.OneOf,
@@ -484,7 +579,7 @@ public class IrBuilder
         
         if (schema.AnyOf?.Count > 0)
         {
-            var types = schema.AnyOf.Select(s => BuildType(s, document, propertyContext)).ToList();
+            var types = schema.AnyOf.Select(member => BuildAlternativeType(member, document, propertyContext, schema.Format)).ToList();
             return new IrComposition
             {
                 Kind = IrCompositionKind.AnyOf,
@@ -493,6 +588,27 @@ public class IrBuilder
         }
         
         return null;
+    }
+
+    /// <summary>Applies a parent numeric format to an inline numeric alternative that has no format of its own.</summary>
+    /// <param name="schema">The alternative's source schema.</param>
+    /// <param name="document">The document containing referenced schemas.</param>
+    /// <param name="propertyContext">The optional inline naming context.</param>
+    /// <param name="parentFormat">The format on the enclosing anyOf or oneOf schema.</param>
+    /// <returns>The formatted numeric alternative or the original translated alternative.</returns>
+    private IrType BuildAlternativeType(IOpenApiSchema schema, OpenApiDocument document, PropertyContext? propertyContext,
+        string? parentFormat)
+    {
+        var type = BuildType(schema, document, propertyContext);
+        var nullable = type as IrNullableType;
+        if ((nullable?.InnerType ?? type) is not IrPrimitiveType
+                { Format: null, PrimitiveKind: IrPrimitiveKind.Integer or IrPrimitiveKind.Number } primitive
+            || !IsNumericOrIntegerWidthFormat(parentFormat))
+            return type;
+
+        var jsonType = primitive.PrimitiveKind == IrPrimitiveKind.Integer ? JsonSchemaType.Integer : JsonSchemaType.Number;
+        var formatted = BuildPrimitiveType(jsonType, parentFormat).WithConstraints(primitive.Constraints);
+        return nullable is null ? formatted : new IrNullableType(nullable) { InnerType = formatted };
     }
     
     /// <summary>
@@ -523,7 +639,7 @@ public class IrBuilder
         if (constraints == null)
             return type;
 
-        var constrained = type with { Constraints = constraints };
+        var constrained = type.WithConstraints(constraints);
         if (type.Constraints == null || type.Constraints == constraints)
             return constrained;
 
@@ -576,7 +692,7 @@ public class IrBuilder
                     continue;
                 }
 
-                members.Add(BuildType(variant, document, propertyContext));
+                members.Add(BuildAlternativeType(variant, document, propertyContext, resolvedSchema.Format));
             }
 
             // An all-null inclusive union (or a single exclusive null branch) accepts only null.
@@ -665,7 +781,7 @@ public class IrBuilder
 
             var items = resolvedSchema.Items!;
             var elementType = WithContext(
-                _ctx with { PropertyPath = SuffixLastSegment(_ctx.PropertyPath, "[]") },
+                new SchemaBuildContext(_ctx) { PropertyPath = SuffixLastSegment(_ctx.PropertyPath, "[]") },
                 () => BuildType(items, document, propertyContext));
             return new IrArrayType { ElementType = elementType };
         }
@@ -788,7 +904,13 @@ public class IrBuilder
         if (IsStringCoercionPrimitiveUnion(flags))
         {
             var kind = ResolveStringCoercionUnionPrimitiveKind(schema, flags);
-            IrType inner = new IrPrimitiveType { PrimitiveKind = kind, Format = NormalizePrimitiveFormat(schema.Format) };
+            IrType inner = new IrPrimitiveType
+            {
+                PrimitiveKind = kind,
+                Format = NormalizePrimitiveFormat(schema.Format),
+                AcceptsNumericString = flags.Count == 2 &&
+                    kind is IrPrimitiveKind.Integer or IrPrimitiveKind.Long or IrPrimitiveKind.Number
+            };
             return hasNull ? new IrNullableType { InnerType = inner } : inner;
         }
         
@@ -946,10 +1068,10 @@ public class IrBuilder
         return IrPrimitiveKind.String;
     }
     
-    /// <summary>
-    /// Format задаёт ширину/вид числа — для ветки <c>string</c> в union с integer/number не наследуем его (иначе string ведёт себя как число).
-    /// </summary>
-    private static bool IsNumericOrIntegerWidthFormat(string format)
+    /// <summary>Recognizes formats that annotate a numeric branch of a mixed type.</summary>
+    /// <param name="format">The optional format from the enclosing schema.</param>
+    /// <returns>Whether the format describes numeric width or representation.</returns>
+    private static bool IsNumericOrIntegerWidthFormat(string? format)
     {
         return TryMapSchemaFormatToPrimitiveKind(format, out var k) &&
                k is IrPrimitiveKind.Long or IrPrimitiveKind.Integer or IrPrimitiveKind.Number;
@@ -1085,9 +1207,10 @@ public class IrBuilder
         return enums;
     }
     
-    /// <summary>
-    /// Строит enum из схемы
-    /// </summary>
+    /// <summary>Builds the enum and associates optional member descriptions with their declared wire values.</summary>
+    /// <param name="name">The normalized enum type name.</param>
+    /// <param name="schema">The source enum schema and its optional x-enum-descriptions extension.</param>
+    /// <returns>The language-independent enum declaration.</returns>
     private IrEnum BuildEnum(string name, IOpenApiSchema schema)
     {
         var values = new List<IrEnumValue>();
@@ -1097,13 +1220,22 @@ public class IrBuilder
         
         if (schema.Enum != null)
         {
+            var descriptions = schema.Extensions?.TryGetValue("x-enum-descriptions", out var extension) == true
+                && extension is JsonNodeExtension json ? json.Node : null;
             foreach (var enumValue in schema.Enum)
             {
-                var valueName = _namingConverter.SanitizeIdentifier(enumValue.ToString() ?? "Unknown");
+                var wireName = enumValue.ToString() ?? "Unknown";
+                var description = descriptions switch
+                {
+                    JsonObject byValue => byValue[wireName],
+                    JsonArray ordered when ordered.Count == schema.Enum.Count => ordered[values.Count],
+                    _ => null
+                };
                 values.Add(new IrEnumValue
                 {
-                    Name = valueName,
-                    Value = enumValue
+                    Name = _namingConverter.SanitizeIdentifier(wireName),
+                    Value = enumValue,
+                    Description = description is JsonValue text && text.TryGetValue<string>(out var summary) ? summary : null
                 });
             }
         }
@@ -1118,10 +1250,12 @@ public class IrBuilder
         };
     }
     
-    /// <summary>
-    /// Извлекает клиенты из путей
-    /// </summary>
-    private IReadOnlyList<IrClient> ExtractClients(OpenApiDocument document, ICollection<string>? warnings = null)
+    /// <summary>Builds clients from the documented paths.</summary>
+    /// <param name="document">The OpenAPI document being translated.</param>
+    /// <param name="completeMediaTypes">Deferred translations of additional response schemas.</param>
+    /// <param name="warnings">An optional diagnostic sink.</param>
+    /// <returns>The operations grouped into clients.</returns>
+    private IReadOnlyList<IrClient> ExtractClients(OpenApiDocument document, List<Action> completeMediaTypes, ICollection<string>? warnings = null)
     {
         var operations = new List<IrOperation>();
         
@@ -1144,7 +1278,7 @@ public class IrBuilder
                 if (openApiOperation == null)
                     continue;
                 
-                var operation = BuildOperation(path, httpMethod, pathItem, openApiOperation, document, warnings);
+                var operation = BuildOperation(path, httpMethod, pathItem, openApiOperation, document, completeMediaTypes, warnings);
                 operations.Add(operation);
             }
         }
@@ -1206,6 +1340,7 @@ public class IrBuilder
     /// <param name="pathItem">The path item declaring shared parameters.</param>
     /// <param name="openApiOperation">The operation-specific declarations.</param>
     /// <param name="document">The document used to resolve referenced schemas.</param>
+    /// <param name="completeMediaTypes">Deferred translations of additional response schemas.</param>
     /// <param name="warnings">An optional diagnostic sink.</param>
     /// <returns>The operation and its generated parameter identifiers.</returns>
     private IrOperation BuildOperation(
@@ -1214,6 +1349,7 @@ public class IrBuilder
         IOpenApiPathItem pathItem,
         OpenApiOperation openApiOperation,
         OpenApiDocument document,
+        List<Action> completeMediaTypes,
         ICollection<string>? warnings = null)
     {
         var operationId = openApiOperation.OperationId ?? 
@@ -1243,7 +1379,7 @@ public class IrBuilder
                     _ => SchemaRole.QueryParameter
                 };
                 var irParameter = WithContext(
-                    _ctx with { Role = role, ParameterName = parameter.Name },
+                    new SchemaBuildContext(_ctx) { Role = role, ParameterName = parameter.Name },
                     () => BuildParameter(parameter, document));
 
                 switch (parameter.In)
@@ -1287,6 +1423,9 @@ public class IrBuilder
                 {
                     StatusCode = statusCode,
                     Type = responseType,
+                    ContentTypes = response.Content?.Keys.ToArray() ?? [],
+                    MediaTypes = ExtractResponseMediaTypes(response, statusCode, responseType, document, completeMediaTypes),
+                    Headers = ExtractResponseHeaders(response),
                     Description = response.Description
                 });
             }
@@ -1438,7 +1577,7 @@ public class IrBuilder
 
                 if (name != parameter.Name)
                 {
-                    parameters[index] = parameter with { Name = name };
+                    parameters[index] = new IrParameter(parameter) { Name = name };
                     warnings?.Add($"Operation {methodName}: parameter '{parameter.OriginalName}' uses identifier '{name}' to avoid a generated name collision.");
                 }
             }
@@ -1526,7 +1665,7 @@ public class IrBuilder
     /// <returns>The body contract whose required flag is independent of its model's required properties.</returns>
     private IrRequestBody BuildRequestBody(IOpenApiRequestBody requestBody, OpenApiDocument document, string? operationId = null)
     {
-        // Берем первый content type (обычно application/json)
+        // Keep the selected representation consistent with existing request-body consumers.
         var contentType = requestBody.Content?.Keys.FirstOrDefault();
         var content = contentType != null && requestBody.Content != null
             ? requestBody.Content[contentType]
@@ -1534,19 +1673,17 @@ public class IrBuilder
         
         var schema = content?.Schema;
         
-        // Определяем, является ли это формой (multipart/form-data или application/x-www-form-urlencoded)
         var isForm = contentType == "multipart/form-data" || contentType == "application/x-www-form-urlencoded";
-        
+        var propertyContext = isForm && !string.IsNullOrEmpty(operationId)
+            ? new PropertyContext { IsForm = true, OperationId = operationId }
+            : null;
+
         var type = schema != null
             ? WithContext(
-                _ctx with { Role = SchemaRole.RequestBody, ContentType = contentType },
-                () => BuildType(schema!, document, propertyContext: isForm && !string.IsNullOrEmpty(operationId)
-                    ? new PropertyContext
-                    {
-                        IsForm = true,
-                        OperationId = operationId
-                    }
-                    : null))
+                new SchemaBuildContext(_ctx) { Role = SchemaRole.RequestBody, ContentType = contentType },
+                () => contentType == "multipart/form-data"
+                    ? BuildMultipartRequestType(schema, document, propertyContext)
+                    : BuildType(schema, document, propertyContext))
             : new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
         
         return new IrRequestBody
@@ -1557,13 +1694,98 @@ public class IrBuilder
             Description = requestBody.Description
         };
     }
+
+    /// <summary>Builds a form-specific model when top-level parts contain files.</summary>
+    /// <param name="schema">The inline or referenced multipart request schema.</param>
+    /// <param name="document">The document declaring referenced form members.</param>
+    /// <param name="propertyContext">The operation naming context for the form model.</param>
+    /// <returns>A reference to the form-specific model, or the ordinary type for a form without file parts.</returns>
+    /// <exception cref="InvalidOperationException">A composed form redeclares a field or has cyclic inheritance.</exception>
+    private IrType BuildMultipartRequestType(IOpenApiSchema schema, OpenApiDocument document, PropertyContext? propertyContext)
+    {
+        var declarations = MultipartDeclarations(schema, new HashSet<IOpenApiSchema>(ReferenceEqualityComparer.Instance)).ToArray();
+        if (!declarations.Any(declaration => declaration.Properties?.Values.Any(ContainsMultipartFile) == true))
+            return BuildType(schema, document, propertyContext);
+
+        var name = GenerateInlineModelNameFromContext(propertyContext);
+        var fields = declarations.SelectMany(declaration => ExtractProperties(declaration, document, name, multipart: true)).ToArray();
+        var duplicate = fields.GroupBy(field => field.OriginalName, StringComparer.Ordinal).FirstOrDefault(group => group.Count() > 1);
+        if (duplicate is not null)
+            throw new InvalidOperationException($"Multipart field '{duplicate.Key}' is declared more than once — at {_ctx.Describe()}");
+
+        _inlineModels.Add(name, new IrModel
+        {
+            Name = name,
+            Description = schema.Description ?? _schemaResolver.ResolveSchema(schema).Description,
+            Properties = fields,
+            OriginalSchema = schema
+        });
+        var type = new IrModelReference { ModelName = name };
+        return SchemaAllowsJsonNull(_schemaResolver.ResolveSchema(schema)) ? IrCompositionNormalizer.WrapNullable(type) : type;
+    }
+
+    /// <summary>Enumerates top-level field declarations before flattening the multipart form.</summary>
+    /// <param name="schema">The current structural declaration or reference.</param>
+    /// <param name="ancestors">The resolved schemas along the current inheritance path.</param>
+    /// <returns>The declarations in composition order, ending with the current declaration.</returns>
+    /// <exception cref="InvalidOperationException">The same resolved schema recurs within its inheritance path.</exception>
+    private IEnumerable<IOpenApiSchema> MultipartDeclarations(IOpenApiSchema schema, HashSet<IOpenApiSchema> ancestors)
+    {
+        var declaration = _schemaResolver.ResolveSchema(schema);
+        if (!ancestors.Add(declaration))
+            throw new InvalidOperationException($"Cyclic multipart form inheritance — at {_ctx.Describe()}");
+
+        foreach (var parent in declaration.AllOf ?? [])
+        {
+            foreach (var inherited in MultipartDeclarations(parent, ancestors))
+                yield return inherited;
+        }
+
+        ancestors.Remove(declaration);
+        yield return declaration;
+    }
+
+    /// <summary>Detects a binary file part or an array of binary file parts, including schema references.</summary>
+    /// <param name="schema">The OpenAPI schema for a named multipart field.</param>
+    /// <returns>Whether this field carries files rather than ordinary JSON or scalar values.</returns>
+    private bool ContainsMultipartFile(IOpenApiSchema schema)
+    {
+        var part = _schemaResolver.ResolveSchema(schema);
+        var type = part.Type & ~JsonSchemaType.Null;
+        if (type == JsonSchemaType.Array && part.Items is { } item)
+        {
+            part = _schemaResolver.ResolveSchema(item);
+            type = part.Type & ~JsonSchemaType.Null;
+        }
+
+        return type == JsonSchemaType.String && NormalizePrimitiveFormat(part.Format) == "binary";
+    }
+
+    /// <summary>Changes binary multipart values into file values while retaining array and nullability metadata.</summary>
+    /// <param name="type">The preexisting structural type of the field.</param>
+    /// <param name="schema">The resolved part schema used to resolve array item aliases.</param>
+    /// <param name="document">The source document for array item schemas.</param>
+    /// <returns>The file type, or the equivalent array or nullable wrapper around it.</returns>
+    private IrType LowerMultipartFile(IrType type, IOpenApiSchema schema, OpenApiDocument document) => type switch
+    {
+        IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary } binary => new IrPrimitiveType(binary) { PrimitiveKind = IrPrimitiveKind.File },
+        IrArrayType array when schema.Items is { } item => new IrArrayType(array)
+        {
+            ElementType = LowerMultipartFile(
+                array.ElementType is IrModelReference ? BuildType(_schemaResolver.ResolveSchema(item), document) : array.ElementType,
+                _schemaResolver.ResolveSchema(item), document)
+        },
+        IrNullableType nullable => new IrNullableType(nullable) { InnerType = LowerMultipartFile(nullable.InnerType, schema, document) },
+        _ => type
+    };
     
-    /// <summary>
-    /// Извлекает тип ответа из OpenAPI response
-    /// </summary>
+    /// <summary>Extracts the existing payload type without changing the response representation selected by earlier generators.</summary>
+    /// <param name="response">The OpenAPI response for the current status.</param>
+    /// <param name="statusCode">The declared response status.</param>
+    /// <param name="document">The OpenAPI document used to resolve the payload schema.</param>
+    /// <returns>The type of the first representation, if it has a schema.</returns>
     private IrType? ExtractResponseType(IOpenApiResponse response, string statusCode, OpenApiDocument document)
     {
-        // Берем первый content type
         var content = response.Content?.FirstOrDefault();
         var schema = content.HasValue ? content.Value.Value?.Schema : null;
 
@@ -1571,9 +1793,55 @@ public class IrBuilder
             return null;
 
         return WithContext(
-            _ctx with { Role = SchemaRole.Response, StatusCode = statusCode, ContentType = content?.Key },
+            new SchemaBuildContext(_ctx) { Role = SchemaRole.Response, StatusCode = statusCode, ContentType = content?.Key },
             () => BuildType(schema, document));
     }
+
+    /// <summary>Retains each response representation without changing the primary body selected by existing generators.</summary>
+    /// <param name="response">The response supplying the media declarations.</param>
+    /// <param name="statusCode">The status used for diagnostics.</param>
+    /// <param name="primaryType">The body type already translated from the first media declaration.</param>
+    /// <param name="document">The document used to resolve schemas.</param>
+    /// <param name="completeMediaTypes">The actions run after existing inline model names have been allocated.</param>
+    /// <returns>The representations in document order, populated before the IR is returned.</returns>
+    private IReadOnlyList<IrResponseMediaType> ExtractResponseMediaTypes(IOpenApiResponse response, string statusCode,
+        IrType? primaryType, OpenApiDocument document, List<Action> completeMediaTypes)
+    {
+        if (response.Content is not { Count: > 0 } content)
+            return [];
+
+        var primary = content.First();
+        var media = new List<IrResponseMediaType>(content.Count) { new() { Name = primary.Key, Type = primaryType } };
+        if (content.Count > 1)
+        {
+            var responseContext = new SchemaBuildContext(_ctx) { Role = SchemaRole.Response, StatusCode = statusCode };
+            completeMediaTypes.Add(() =>
+            {
+                foreach (var (name, representation) in content.Skip(1))
+                {
+                    var schema = representation?.Schema;
+                    var type = schema is null ? null : ReferenceEquals(primary.Value?.Schema, schema)
+                        ? primaryType
+                        : WithContext(new SchemaBuildContext(responseContext) { ContentType = name }, () => BuildType(schema, document));
+                    media.Add(new IrResponseMediaType { Name = name, Type = type });
+                }
+            });
+        }
+
+        return media;
+    }
+
+    /// <summary>Extracts status-specific response headers while retaining their wire spelling.</summary>
+    /// <param name="response">The OpenAPI response supplying the header declarations.</param>
+    /// <returns>The declared headers, excluding Content-Type which is defined by the response content keys.</returns>
+    private static IReadOnlyList<IrResponseHeader> ExtractResponseHeaders(IOpenApiResponse response) =>
+        response.Headers?.Where(header => !string.Equals(header.Key, "Content-Type", StringComparison.OrdinalIgnoreCase))
+            .Select(header => new IrResponseHeader
+            {
+                Name = header.Key,
+                Description = header.Value.Description ?? header.Value.Schema?.Description,
+                IsRequired = header.Value.Required,
+            }).ToArray() ?? [];
     
     /// <summary>
     /// Reserves an inline model name without overwriting another inline or declared type.

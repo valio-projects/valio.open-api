@@ -15,6 +15,7 @@ using ValIO.Core.IR.Constraints;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Core.IR.Utilities;
+using ValIO.Core.Utilities;
 using ValIO.Generators.CSharp.Ast.Nodes;
 using ValIO.Generators.CSharp.Models;
 using ValIO.Generators.CSharp.Options;
@@ -24,7 +25,7 @@ namespace ValIO.Generators.CSharp.Ast.Builders;
 /// <summary>
 /// Builds C# declarations using one required, immutable document context.
 /// </summary>
-public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
+public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
 {
     /// <summary>Converts external names to valid C# identifiers.</summary>
     private readonly INamingConverter _namingConverter;
@@ -34,6 +35,10 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     private readonly CSharpIrTypeMapper _typeMapper = new();
     /// <summary>Identifies the namespace used to qualify enum defaults that can shadow property names.</summary>
     private string? _modelNamespace;
+
+    /// <summary>Gets whether model properties use PascalCase and carry explicit JSON names.</summary>
+    /// <value>True when the C# profile opts into PascalCase property naming.</value>
+    internal bool UsePascalCaseProperties { get; init; }
 
     /// <summary>Initializes a builder with validated language options and shared naming rules.</summary>
     /// <param name="namingConverter">The C# identifier converter.</param>
@@ -118,8 +123,17 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             : null;
         
         var inheritance = IrInheritancePlan.Resolve(model, ModelsByName);
-        var effectiveModel = model with { Properties = inheritance.EffectiveProperties };
-        var properties = inheritance.EffectiveProperties
+        var effectiveProperties = inheritance.EffectiveProperties;
+        if (UsePascalCaseProperties)
+        {
+            ValidatePascalCasePropertyNames(model);
+            effectiveProperties = effectiveProperties
+                .Select(property => new IrProperty(property) { Name = GetPascalCasePropertyName(property) })
+                .ToArray();
+        }
+
+        var effectiveModel = new IrModel(model) { Properties = effectiveProperties };
+        var properties = effectiveProperties
             .Select(property => BuildProperty(property, effectiveModel))
             .ToList<DeclarationNode>();
         var baseTypes = new List<TypeNode>();
@@ -166,6 +180,50 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             documentation: comment);
     }
     
+    /// <summary>Converts an OpenAPI property to a valid PascalCase C# identifier.</summary>
+    /// <param name="property">The property carrying its exact wire name.</param>
+    /// <returns>The language identifier used for the property.</returns>
+    private string GetPascalCasePropertyName(IrProperty property)
+    {
+        var identifier = _namingConverter.SanitizeIdentifier(_namingConverter.ToPascalCase(property.OriginalName));
+        return identifier switch
+        {
+            "Equals" or "GetHashCode" or "GetType" or "ToString" or "ReferenceEquals" or "MemberwiseClone" or "Finalize"
+                => identifier + "Value",
+            _ => identifier
+        };
+    }
+
+    /// <summary>Validates names across all properties visible on the generated model.</summary>
+    /// <param name="model">The model whose inherited and own properties must be distinguishable.</param>
+    /// <exception cref="InvalidOperationException">A property conflicts with the class or another member name.</exception>
+    private void ValidatePascalCasePropertyNames(IrModel model)
+    {
+        var names = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var property in IrInheritancePlan.FlattenProperties(model, ModelsByName))
+        {
+            var identifier = GetPascalCasePropertyName(property);
+            if (identifier == model.Name)
+                throw new InvalidOperationException(
+                    $"C# PascalCase property '{property.OriginalName}' conflicts with model '{model.Name}'.");
+            if (!names.TryAdd(identifier, property.OriginalName))
+                throw new InvalidOperationException(
+                    $"C# PascalCase properties '{names[identifier]}' and '{property.OriginalName}' in model '{model.Name}' both map to '{identifier}'.");
+        }
+    }
+
+    /// <summary>Determines whether the property needs explicit protection from serializer naming policies.</summary>
+    /// <param name="property">The generated property to annotate.</param>
+    /// <returns>True when the source and wire names differ or the C# profile pins all JSON names.</returns>
+    private bool RequiresJsonPropertyName(IrProperty property) =>
+        UsePascalCaseProperties || property.Name != property.OriginalName;
+
+    /// <summary>Identifies numeric model properties whose schema declares an alternate quoted wire value.</summary>
+    /// <param name="property">The emitted model property.</param>
+    /// <returns>True when the property should deserialize numeric strings using its numeric type.</returns>
+    private static bool AcceptsNumericString(IrProperty property) =>
+        UnwrapNullableOrOptional(property.Type) is IrPrimitiveType { AcceptsNumericString: true };
+
     /// <summary>Builds a typed property with wire metadata, validation, and safe initialization.</summary>
     /// <param name="property">The normalized schema property.</param>
     /// <param name="model">The containing model used for validation metadata.</param>
@@ -192,18 +250,33 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         // Собираем атрибуты
         var attributes = new List<AttributeNode>();
         
-        // Добавляем JsonPropertyName атрибут с оригинальным именем, если имя изменилось
-        if (property.Name != property.OriginalName)
+        if (RequiresJsonPropertyName(property))
         {
             var jsonPropertyNameAttr = new AttributeNode(
                 name: new IdentifierNode("JsonPropertyName"),
                 arguments: new[] { new LiteralExpressionNode(property.OriginalName, LiteralKind.String) }.ToImmutableList());
             attributes.Add(jsonPropertyNameAttr);
         }
+
+        if (AcceptsNumericString(property))
+        {
+            attributes.Add(new AttributeNode(new IdentifierNode("JsonNumberHandling"),
+                [new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("JsonNumberHandling")),
+                    new IdentifierNode("AllowReadingFromString"))]));
+        }
         
         // Добавляем атрибуты валидации, если включено
         if (_options.GenerateValidationAttributes && model != null)
         {
+            if (property.IsRequired && type is not NullableTypeNode)
+            {
+                var required = UnwrapNullableOrOptional(property.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String }
+                    ? new AttributeNode(new IdentifierNode("Required"),
+                        [new BinaryExpressionNode(new IdentifierExpressionNode(new IdentifierNode("AllowEmptyStrings")),
+                            BinaryOperator.Assign, new LiteralExpressionNode(true, LiteralKind.Boolean), isNamedArgument: true)])
+                    : new AttributeNode(new IdentifierNode("Required"));
+                attributes.Add(required);
+            }
             AddValidationAttributes(property, model, attributes);
         }
         
@@ -251,12 +324,6 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         {
             var propertyNamePascalCase = _namingConverter.ToPascalCase(property.OriginalName);
             constantsClassName = $"{propertyNamePascalCase}Constants";
-        }
-
-        // Required атрибут для обязательных свойств
-        if (property.IsRequired)
-        {
-            attributes.Add(new AttributeNode(new IdentifierNode("Required")));
         }
 
         // MinLength / MaxLength для строк
@@ -357,9 +424,11 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 ? new TypeNode[] { BuildSimpleType(name) }
                 : Array.Empty<TypeNode>();
             foreach (var property in GetAllPropertiesIncludingInherited(
-                baseModel with { Properties = plan.EffectiveProperties }, inheritedBases))
+                new IrModel(baseModel) { Properties = plan.EffectiveProperties }, inheritedBases))
             {
-                properties[property.OriginalName] = property;
+                properties[property.OriginalName] = UsePascalCaseProperties
+                    ? new IrProperty(property) { Name = GetPascalCasePropertyName(property) }
+                    : property;
             }
         }
 
@@ -658,14 +727,18 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             (!maximum.HasValue || exclusiveMax <= maximum.Value);
         if (minimumExclusive) minimum = constraints.ExclusiveMin;
         if (maximumExclusive) maximum = constraints.ExclusiveMax;
-        var kind = UnwrapNullableOrOptional(property.Type) is IrPrimitiveType primitive
-            ? primitive.PrimitiveKind : IrPrimitiveKind.Any;
+        var primitive = UnwrapNullableOrOptional(property.Type) as IrPrimitiveType;
+        var kind = primitive?.PrimitiveKind ?? IrPrimitiveKind.Any;
         string minimumText;
         string maximumText;
         if (kind is IrPrimitiveKind.Integer or IrPrimitiveKind.Long)
         {
-            var typeMinimum = kind == IrPrimitiveKind.Integer ? (decimal)int.MinValue : long.MinValue;
-            var typeMaximum = kind == IrPrimitiveKind.Integer ? (decimal)int.MaxValue : long.MaxValue;
+            var (typeMinimum, typeMaximum) = (kind, primitive?.Format) switch
+            {
+                (IrPrimitiveKind.Integer, _) => ((decimal)int.MinValue, (decimal)int.MaxValue),
+                (_, "uint64") => (0m, (decimal)ulong.MaxValue),
+                _ => ((decimal)long.MinValue, (decimal)long.MaxValue)
+            };
             if (minimum > typeMaximum || maximum < typeMinimum)
                 throw new InvalidOperationException($"Numeric bounds for '{property.Name}' exclude every value of its C# type.");
             var lower = minimum.HasValue && minimum.Value >= typeMinimum
@@ -683,6 +756,12 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         }
         else if (kind == IrPrimitiveKind.Number)
         {
+            if (primitive?.Format == "decimal")
+            {
+                minimum ??= decimal.MinValue;
+                maximum ??= decimal.MaxValue;
+            }
+
             if (minimum > maximum || minimum == maximum && minimum.HasValue && (minimumExclusive || maximumExclusive))
                 throw new InvalidOperationException($"Numeric bounds for '{property.Name}' have no permitted value.");
             minimumText = minimum?.ToString(CultureInfo.InvariantCulture) ?? double.MinValue.ToString("R", CultureInfo.InvariantCulture);
@@ -844,6 +923,8 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         {
             dependencies.Add("System.Runtime.Serialization");
             dependencies.Add("System.Text.Json.Serialization");
+            if (_options.GenerateXmlEnumAttributes)
+                dependencies.Add("System.Xml.Serialization");
         }
 
         var usings = BuildUsingDirectives(dependencies.ToList());
@@ -854,6 +935,7 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <param name="enumModel">The normalized enum declaration.</param>
     /// <returns>The enum with a sufficient underlying integer type.</returns>
     /// <exception cref="NotSupportedException">A numeric value is fractional or outside signed 64-bit range.</exception>
+    /// <exception cref="InvalidOperationException">Distinct enum literals would generate the same PascalCase member.</exception>
     public EnumDeclarationNode BuildEnum(IrEnum enumModel)
     {
         var name = new IdentifierNode(enumModel.Name);
@@ -873,9 +955,14 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             : null;
         
         var isStringEnum = enumModel.BaseType == IrEnumBaseType.String;
+        var pascalNames = _options.PascalCaseEnumMembers ? new Dictionary<string, object>(StringComparer.Ordinal) : null;
 
         var members = enumModel.Values.Select(v =>
         {
+            var memberName = GetEnumMemberName(v);
+            if (pascalNames is not null && !pascalNames.TryAdd(memberName, v.Value))
+                throw new InvalidOperationException(
+                    $"C# enum '{enumModel.Name}' values '{pascalNames[memberName]}' and '{v.Value}' both map to '{memberName}'.");
             ExpressionNode? value = null;
             IReadOnlyList<AttributeNode>? attributes = null;
 
@@ -902,6 +989,10 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                     new IdentifierNode("JsonStringEnumMemberName"),
                     new[] { (ExpressionNode)new LiteralExpressionNode(originalValue, LiteralKind.String) }.ToImmutableList()));
 
+                if (_options.GenerateXmlEnumAttributes)
+                    memberAttributes.Add(new AttributeNode(new IdentifierNode("XmlEnum"),
+                        [new LiteralExpressionNode(originalValue, LiteralKind.String)]));
+
                 attributes = memberAttributes.ToImmutableList();
             }
             else
@@ -912,7 +1003,7 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             }
 
             return new EnumMemberDeclarationNode(
-                name: new IdentifierNode(v.Name),
+                name: new IdentifierNode(memberName),
                 value: value,
                 documentation: !string.IsNullOrEmpty(v.Description)
                     ? new CommentNode(v.Description, CommentKind.Xml)
@@ -926,10 +1017,16 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         IReadOnlyList<AttributeNode>? enumAttributes = null;
         if (isStringEnum)
         {
+            var converterType = _options.StrictStringEnums
+                ? (TypeNode)new GenericTypeNode(new IdentifierNode("ValioStrictStringEnumConverter"),
+                    [BuildSimpleType(enumModel.Name)])
+                : BuildSimpleType("JsonStringEnumConverter");
             var jsonConverterAttribute = new AttributeNode(
                 new IdentifierNode("JsonConverter"),
-                new ExpressionNode[] { new TypeOfExpressionNode(BuildSimpleType("JsonStringEnumConverter")) }.ToImmutableList());
-            enumAttributes = new[] { jsonConverterAttribute }.ToImmutableList();
+                new ExpressionNode[] { new TypeOfExpressionNode(converterType) }.ToImmutableList());
+            enumAttributes = _options.GenerateDataContractAttributes
+                ? [jsonConverterAttribute, new AttributeNode(new IdentifierNode("DataContract"))]
+                : [jsonConverterAttribute];
         }
 
         return new EnumDeclarationNode(
@@ -940,6 +1037,13 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             documentation: comment,
             attributes: enumAttributes);
     }
+
+    /// <summary>Formats an enum identifier consistently for declarations and model default expressions.</summary>
+    /// <param name="member">The source member with its language-independent identifier.</param>
+    /// <returns>The C# member identifier for the active profile.</returns>
+    private string GetEnumMemberName(IrEnumValue member) => _options.PascalCaseEnumMembers
+        ? _namingConverter.SanitizeIdentifier(_namingConverter.ToPascalCase(member.Name))
+        : member.Name;
     
     // Приватные вспомогательные методы для IR
     
@@ -992,20 +1096,13 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <returns>The distinct namespace names required by the generated source.</returns>
     private IReadOnlyList<string> ExtractDependencies(IrModel model)
     {
-        model = model with { Properties = IrInheritancePlan.Resolve(model, ModelsByName).EffectiveProperties };
+        model = new IrModel(model) { Properties = IrInheritancePlan.Resolve(model, ModelsByName).EffectiveProperties };
         // Не добавляем зависимости для типов моделей, так как они генерируются в том же namespace
         // Используем только системные типы и типы из других namespace'ов, если они нужны
         var dependencies = new HashSet<string>();
         
-        // Проверяем, используется ли JsonPropertyName атрибут
-        foreach (var property in model.Properties)
-        {
-            if (property.Name != property.OriginalName)
-            {
-                dependencies.Add("System.Text.Json.Serialization");
-                break; // Достаточно одного использования
-            }
-        }
+        if (model.Properties.Any(property => RequiresJsonPropertyName(property) || AcceptsNumericString(property)))
+            dependencies.Add("System.Text.Json.Serialization");
         
         // Добавляем using для атрибутов валидации, если они используются
         if (_options.GenerateValidationAttributes)
@@ -1042,9 +1139,6 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     {
         switch (type)
         {
-            case IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.File }:
-                dependencies.Add("System.IO");
-                break;
             case IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Date or IrPrimitiveKind.DateTime or IrPrimitiveKind.Time or IrPrimitiveKind.Uuid }:
                 dependencies.Add("System");
                 break;
@@ -1112,6 +1206,31 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             arguments: new[] { text }.ToImmutableList());
     }
 
+    /// <summary>Joins a collection using invariant HTTP scalars with optional per-item URL encoding.</summary>
+    /// <param name="value">The generated collection expression.</param>
+    /// <param name="delimiter">The separator placed between the formatted values.</param>
+    /// <param name="escape">Whether to percent-encode each item before inserting separators.</param>
+    /// <returns>The generated collection formatting call.</returns>
+    private static ExpressionNode BuildJoinedParameterExpression(ExpressionNode value, string delimiter, bool escape) =>
+        new CallExpressionNode(
+            new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("HttpWireValueFormatter")),
+                new IdentifierNode("JoinValues")),
+            [value, new LiteralExpressionNode(delimiter, LiteralKind.String), new LiteralExpressionNode(escape, LiteralKind.Boolean)]);
+
+    /// <summary>Resolves supported query-array separators and distinguishes expanded form arrays.</summary>
+    /// <param name="parameter">The query parameter with optional OpenAPI serialization metadata.</param>
+    /// <returns>Null for repeated form entries, otherwise the separator for one query value.</returns>
+    /// <exception cref="NotSupportedException">The array uses a style that cannot be sent as a flat query string.</exception>
+    private static string? GetQueryArrayDelimiter(IrParameter parameter) =>
+        (parameter.Style ?? IrParameterStyle.Form, parameter.Explode) switch
+        {
+            (IrParameterStyle.Form, false) => ",",
+            (IrParameterStyle.Form, _) => null,
+            (IrParameterStyle.SpaceDelimited, not true) => "%20",
+            (IrParameterStyle.PipeDelimited, not true) => "%7C",
+            _ => throw new NotSupportedException($"C# query array '{parameter.OriginalName}' uses an unsupported style or explode value.")
+        };
+
     /// <summary>Executes statements only when an optional input or activity is present.</summary>
     /// <param name="paramName">The identifier tested for null.</param>
     /// <param name="statements">The guarded statements.</param>
@@ -1128,16 +1247,6 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             thenBlock: new BlockNode(statements.ToImmutableList()));
     }
     
-    /// <summary>
-    /// Определяет примитивный тип, под который нужно типизировать default-значение свойства
-    /// (<see cref="BuildTypedLiteral"/>) — по ДЕКЛАРИРОВАННОМУ типу схемы (после снятия
-    /// Nullable/Optional), а не по CLR-типу самого значения.
-    /// </summary>
-    private static IrPrimitiveKind GetDefaultValueTargetKind(IrType type)
-    {
-        return UnwrapNullableOrOptional(type) is IrPrimitiveType primitive ? primitive.PrimitiveKind : IrPrimitiveKind.Any;
-    }
-
     /// <summary>Resolves a schema default to a typed primitive literal or a declared enum member.</summary>
     /// <param name="property">The property whose schema declares the default.</param>
     /// <returns>The typed default expression, or null when no valid default exists.</returns>
@@ -1159,17 +1268,20 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 ? $"global::{reference.ModelName}"
                 : $"global::{_modelNamespace}.{reference.ModelName}";
             return member is null ? null : new MemberAccessExpressionNode(
-                new IdentifierExpressionNode(new IdentifierNode(enumTypeName)), new IdentifierNode(member.Name));
+                new IdentifierExpressionNode(new IdentifierNode(enumTypeName)), new IdentifierNode(GetEnumMemberName(member)));
         }
 
-        return BuildTypedLiteral(rawDefault, GetDefaultValueTargetKind(property.Type));
+        return UnwrapNullableOrOptional(property.Type) is IrPrimitiveType primitive
+            ? BuildTypedLiteral(rawDefault, primitive.PrimitiveKind, primitive.Format)
+            : null;
     }
 
     /// <summary>Builds a schema-typed literal only when its value fits the emitted C# type.</summary>
     /// <param name="value">The boxed primitive or JSON value extracted from the schema.</param>
     /// <param name="targetKind">The declared schema primitive kind.</param>
+    /// <param name="format">The explicit schema format, if it distinguishes C# numeric types.</param>
     /// <returns>A valid C# literal, or null when the value cannot be represented faithfully.</returns>
-    private static LiteralExpressionNode? BuildTypedLiteral(object? value, IrPrimitiveKind targetKind)
+    private static LiteralExpressionNode? BuildTypedLiteral(object? value, IrPrimitiveKind targetKind, string? format = null)
     {
         value = NormalizeRawValue(value);
         if (value == null)
@@ -1184,10 +1296,23 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                     ? new LiteralExpressionNode(text, LiteralKind.Number)
                     : null;
             }
+            case IrPrimitiveKind.Long when format == "uint64":
+            {
+                return ExactDecimal.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), out var number)
+                    && number >= 0 && number <= ulong.MaxValue && decimal.Truncate(number) == number
+                    ? new LiteralExpressionNode(((ulong)number).ToString(CultureInfo.InvariantCulture) + "UL", LiteralKind.Number)
+                    : null;
+            }
             case IrPrimitiveKind.Long:
             {
                 var text = ToInvariantIntegerText(value);
                 return text != null ? new LiteralExpressionNode(text + "L", LiteralKind.Number) : null;
+            }
+            case IrPrimitiveKind.Number when format == "decimal":
+            {
+                return ExactDecimal.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), out var number)
+                    ? new LiteralExpressionNode(number.ToString(CultureInfo.InvariantCulture) + "m", LiteralKind.Number)
+                    : null;
             }
             case IrPrimitiveKind.Number:
             {
@@ -1310,58 +1435,67 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <returns>A method declaration containing documentation and an executable body.</returns>
     public MethodDeclarationNode BuildMethod(IrOperation operation)
     {
-        return BuildMethod(operation, includeBody: true, includeDocumentation: true);
+        return BuildMethod(operation, includeBody: true, useInheritDoc: false);
     }
-    
-    /// <summary>
-    /// Builds a client method while allowing interface and implementation projections to share one path.
-    /// </summary>
+
+    /// <summary>Builds a client method while allowing interface and implementation projections to share one path.</summary>
     /// <param name="operation">The normalized operation contract.</param>
     /// <param name="includeBody">Whether to emit the executable HTTP body.</param>
-    /// <param name="includeDocumentation">Whether to emit operation documentation.</param>
+    /// <param name="useInheritDoc">Whether the interface supplies the method documentation.</param>
+    /// <param name="withResponse">Whether to emit the response-aware overload.</param>
     /// <returns>The projected method declaration.</returns>
-    private MethodDeclarationNode BuildMethod(IrOperation operation, bool includeBody, bool includeDocumentation)
+    private MethodDeclarationNode BuildMethod(IrOperation operation, bool includeBody, bool useInheritDoc, bool withResponse = false)
     {
         operation = ResolveMethodParameterCollisions(operation);
-        var name = new IdentifierNode(operation.MethodName);
-        
-        // Определяем тип возвращаемого значения из responses
-        var returnType = ExtractReturnType(operation.Responses);
-        
-        CommentNode? comment = null;
-        if (includeDocumentation)
-        {
-            comment = !string.IsNullOrEmpty(operation.Description)
-                ? new CommentNode(operation.Description, CommentKind.Xml)
-                : !string.IsNullOrEmpty(operation.Summary)
-                    ? new CommentNode(operation.Summary, CommentKind.Xml)
-                    : null;
-        }
-        
-        var parameters = BuildMethodParameters(operation);
-        var body = includeBody ? BuildMethodBody(operation) : null;
-        
+        var response = SelectSuccessResponse(GetSuccessResponses(operation));
         return new MethodDeclarationNode(
-            name: name,
-            returnType: returnType,
-            parameters: parameters,
-            body: body,
+            name: new IdentifierNode(withResponse ? MetadataMethodName(operation) : operation.MethodName),
+            returnType: withResponse ? BuildMetadataReturnType(response) : BuildOperationReturnType(response),
+            parameters: BuildMethodParameters(operation),
+            body: includeBody ? BuildMethodBody(operation, withResponse) : null,
             accessModifier: AccessModifier.Public,
             isAsync: true,
-            documentation: comment,
-            metadata: null,
+            documentation: useInheritDoc ? null : BuildOperationSummary(operation),
             isInterfaceMethod: !includeBody,
-            useInheritDoc: false);
+            useInheritDoc: useInheritDoc)
+        {
+            RemarksDocumentation = useInheritDoc ? null : GetOperationRemarks(operation),
+            ReturnsDocumentation = useInheritDoc ? null : withResponse ? MetadataReturnDocumentation : GetOperationReturns(response)
+        };
     }
-    
-    /// <summary>
-    /// Строит MethodDeclarationNode для интерфейса (без тела)
-    /// </summary>
-    private MethodDeclarationNode BuildInterfaceMethod(IrOperation operation)
+
+    /// <summary>Builds the summary from the operation summary or its most specific available description.</summary>
+    /// <param name="operation">The operation documented by the generated method.</param>
+    /// <returns>OpenAPI documentation, falling back to the verb and route.</returns>
+    private static CommentNode BuildOperationSummary(IrOperation operation)
     {
-        return BuildMethod(operation, includeBody: false, includeDocumentation: true);
+        var text = !string.IsNullOrWhiteSpace(operation.Summary) ? operation.Summary
+            : !string.IsNullOrWhiteSpace(operation.Description) ? operation.Description
+            : $"Sends {operation.HttpMethod} {operation.Path}.";
+        return new CommentNode(text, CommentKind.Xml);
     }
-    
+
+    /// <summary>Preserves the description when the operation supplies a distinct summary.</summary>
+    /// <param name="operation">The operation carrying the source documentation.</param>
+    /// <returns>The supplementary description, if present and distinct.</returns>
+    private static string? GetOperationRemarks(IrOperation operation) =>
+        !string.IsNullOrWhiteSpace(operation.Summary) && operation.Description != operation.Summary
+            ? operation.Description : null;
+
+    /// <summary>Documents the successful response selected for the generated return type.</summary>
+    /// <param name="response">The selected success response, if available.</param>
+    /// <returns>The schema's response description or the result's transport meaning.</returns>
+    private static string GetOperationReturns(IrResponse? response) => IsStreamingResponse(response)
+        ? "The HTTP response, including error statuses, with an unread body. The caller owns and must dispose the response. Pass a cancellation token to content reads."
+        : !string.IsNullOrWhiteSpace(response?.Description) ? response.Description
+        : response?.Type is null ? "A task that completes when the request succeeds." : "The successful response body.";
+
+    /// <summary>Builds a documented interface method without an implementation body.</summary>
+    /// <param name="operation">The normalized operation contract.</param>
+    /// <returns>The interface declaration for the HTTP operation.</returns>
+    private MethodDeclarationNode BuildInterfaceMethod(IrOperation operation) =>
+        BuildMethod(operation, includeBody: false, useInheritDoc: false);
+
     /// <summary>Builds source for the document whose indexes were supplied at construction.</summary>
     /// <param name="document">The normalized document to generate.</param>
     /// <param name="namespace">The optional generated namespace.</param>
@@ -1446,11 +1580,12 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
 
         var operations = client.Operations
             .Select(operation => string.Equals(operation.MethodName, client.Name, StringComparison.Ordinal)
-                ? operation with { MethodName = ToPascalCase(operation.HttpMethod) + operation.MethodName }
+                ? new IrOperation(operation) { MethodName = ToPascalCase(operation.HttpMethod) + operation.MethodName,
+                    OriginalMethodName = operation.OriginalMethodName }
                 : operation)
             .ToList();
 
-        return client with { Operations = operations };
+        return new IrClient(client) { Operations = operations };
     }
 
     /// <summary>Приводит слово к PascalCase: <c>post</c> -> <c>Post</c>.</summary>
@@ -1649,6 +1784,7 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var decoratorMethods = client.Operations
             .Select(op => BuildDecoratorMethod(op, client.Name))
             .ToList<DeclarationNode>();
+        decoratorMethods.AddRange(MetadataOperations(client).Select(op => BuildDecoratorMethod(op, client.Name, withResponse: true)));
         members.AddRange(decoratorMethods);
         
         return new ClassDeclarationNode(
@@ -1664,12 +1800,14 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <summary>Wraps an operation with optional tracing and metrics for typed or bodyless tasks.</summary>
     /// <param name="operation">The operation with the original HTTP contract.</param>
     /// <param name="clientName">The client identity used by telemetry tags.</param>
+    /// <param name="withResponse">Whether the decorated method preserves response metadata.</param>
     /// <returns>A decorator method matching the generated client signature.</returns>
-    private MethodDeclarationNode BuildDecoratorMethod(IrOperation operation, string clientName)
+    private MethodDeclarationNode BuildDecoratorMethod(IrOperation operation, string clientName, bool withResponse = false)
     {
         operation = ResolveMethodParameterCollisions(operation);
-        var name = new IdentifierNode(operation.MethodName);
-        var returnType = ExtractReturnType(operation.Responses);
+        var name = new IdentifierNode(withResponse ? MetadataMethodName(operation) : operation.MethodName);
+        var response = SelectSuccessResponse(GetSuccessResponses(operation));
+        var returnType = withResponse ? BuildMetadataReturnType(response) : BuildOperationReturnType(response);
         var resultType = ExtractReturnTypeGenericArgument(returnType);
         var parameters = BuildMethodParameters(operation);
         var usedNames = parameters.Select(parameter => parameter.Name.Name).ToHashSet(StringComparer.Ordinal);
@@ -1732,7 +1870,13 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 _options.GenerateTraces ? new IdentifierNode(exceptionName) : null) }.ToImmutableList(),
             new BlockNode(finallyStatements.ToImmutableList())));
         return new MethodDeclarationNode(name, returnType, parameters, new BlockNode(statements.ToImmutableList()),
-            isAsync: true, accessModifier: AccessModifier.Public);
+            isAsync: true, accessModifier: AccessModifier.Public,
+            documentation: _options.GenerateInterfaces ? null : BuildOperationSummary(operation),
+            useInheritDoc: _options.GenerateInterfaces)
+        {
+            RemarksDocumentation = _options.GenerateInterfaces ? null : GetOperationRemarks(operation),
+            ReturnsDocumentation = _options.GenerateInterfaces ? null : withResponse ? MetadataReturnDocumentation : GetOperationReturns(response)
+        };
     }
 
     // Приватные вспомогательные методы для IR операций
@@ -1748,10 +1892,10 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             var name = parameter.Name;
             while (!usedNames.Add(name))
                 name += "_";
-            return parameter with { Name = name, OriginalName = parameter.OriginalName };
+            return new IrParameter(parameter) { Name = name, OriginalName = parameter.OriginalName };
         }
 
-        return operation with
+        return new IrOperation(operation)
         {
             PathParameters = operation.PathParameters.Select(Resolve).ToArray(),
             QueryParameters = operation.QueryParameters.Select(Resolve).ToArray(),
@@ -1773,9 +1917,10 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             parameters.Add(new ParameterDeclarationNode(
                 name: new IdentifierNode(param.Name),
                 type: type,
-                isRequired: true));
+                isRequired: true,
+                documentation: BuildParameterDocumentation(param.Description, $"Path parameter {param.OriginalName}.")));
         }
-        
+
         // Query parameters
         foreach (var param in operation.QueryParameters)
         {
@@ -1785,9 +1930,10 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             parameters.Add(new ParameterDeclarationNode(
                 name: new IdentifierNode(param.Name),
                 type: nullableType,
-                isRequired: param.IsRequired));
+                isRequired: param.IsRequired,
+                documentation: BuildParameterDocumentation(param.Description, $"Query parameter {param.OriginalName}.")));
         }
-        
+
         // Header parameters
         foreach (var param in operation.HeaderParameters)
         {
@@ -1796,9 +1942,10 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             parameters.Add(new ParameterDeclarationNode(
                 name: new IdentifierNode(param.Name),
                 type: nullableType,
-                isRequired: param.IsRequired));
+                isRequired: param.IsRequired,
+                documentation: BuildParameterDocumentation(param.Description, $"HTTP header {param.OriginalName}.")));
         }
-        
+
         // Request body
         if (operation.RequestBody != null)
         {
@@ -1811,7 +1958,8 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             parameters.Add(new ParameterDeclarationNode(
                 name: new IdentifierNode("request"),
                 type: nullableType,
-                isRequired: operation.RequestBody.IsRequired));
+                isRequired: operation.RequestBody.IsRequired,
+                documentation: BuildParameterDocumentation(operation.RequestBody.Description, "The request body.")));
         }
         
         // CancellationToken с default value
@@ -1821,15 +1969,24 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             name: new IdentifierNode("cancellationToken"),
             type: cancellationTokenType,
             isRequired: false,
-            defaultValue: defaultCancellationToken));
-        
+            defaultValue: defaultCancellationToken,
+            documentation: new CommentNode("A token to cancel the HTTP request.", CommentKind.Xml)));
+
         return parameters.ToImmutableList();
     }
+
+    /// <summary>Documents a parameter using its description or its role on the wire.</summary>
+    /// <param name="description">The OpenAPI description.</param>
+    /// <param name="fallback">The parameter role if the schema omits its description.</param>
+    /// <returns>Documentation for the actual emitted argument.</returns>
+    private static CommentNode BuildParameterDocumentation(string? description, string fallback) =>
+        new(string.IsNullOrWhiteSpace(description) ? fallback : description, CommentKind.Xml);
     
     /// <summary>Builds an HTTP implementation with allocated locals and typed transport boundaries.</summary>
     /// <param name="operation">The operation with unique C# parameter names.</param>
+    /// <param name="withResponse">Whether to keep the actual status and response headers.</param>
     /// <returns>The complete asynchronous request implementation.</returns>
-    private BlockNode? BuildMethodBody(IrOperation operation)
+    private BlockNode? BuildMethodBody(IrOperation operation, bool withResponse)
     {
         // Служебные переменные тела запроса именуются генератором, а параметры приходят из схемы,
         // и они сталкиваются: операция с параметром url давала "string url = urlBuilder.ToString()"
@@ -1861,7 +2018,9 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                     member: new IdentifierNode("ThrowIfCancellationRequested"))))
         };
 
-        var successResponse = SelectSuccessResponse(operation.Responses);
+        var successResponses = GetSuccessResponses(operation);
+        var successResponse = SelectSuccessResponse(successResponses);
+        var streamResponse = !withResponse && IsStreamingResponse(successResponse);
         var successType = successResponse?.Type is { } responseType ? BuildType(responseType) : null;
 
         // Подсчитываем capacity для StringBuilder
@@ -1879,7 +2038,8 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         statements.Add(urlBuilderVar);
         
         // Строим URL по частям, заменяя {param} на значения
-        var basePath = operation.Path;
+        // A relative path retains the gateway prefix for streaming and metadata methods.
+        var basePath = withResponse || streamResponse ? operation.Path.TrimStart('/') : operation.Path;
         var appendMethod = new MemberAccessExpressionNode(
             @object: new IdentifierExpressionNode(new IdentifierNode(Local("urlBuilder"))),
             member: new IdentifierNode("Append"));
@@ -1951,9 +2111,7 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             }
         }
         
-        // Добавляем query parameters — только непустые (null-safe: опциональные параметры не должны
-        // попадать в URL как "null"/бросать NRE), массивы разворачиваются в повторяющиеся пары
-        // key=v1&key=v2 (form/explode=true style, как ждёт ASP.NET model binding).
+        // Preserve original query names and the declared array expansion.
         if (operation.QueryParameters.Count > 0)
         {
             var queryPartsType = new GenericTypeNode(
@@ -1976,8 +2134,9 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             foreach (var queryParam in operation.QueryParameters)
             {
                 var unwrappedType = UnwrapNullableOrOptional(queryParam.Type);
+                var arrayDelimiter = unwrappedType is IrArrayType ? GetQueryArrayDelimiter(queryParam) : null;
 
-                if (unwrappedType is IrArrayType arrayType)
+                if (unwrappedType is IrArrayType && arrayDelimiter is null)
                 {
                     var itemVar = new IdentifierNode(Local("item"));
                     var itemExpr = new IdentifierExpressionNode(itemVar);
@@ -2011,7 +2170,9 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                         // идентификатор метода (Paging_Offset): иначе ASP.NET model binding не находит его.
                         left: new LiteralExpressionNode($"{Uri.EscapeDataString(queryParam.OriginalName)}=", LiteralKind.String),
                         @operator: BinaryOperator.Add,
-                        right: BuildQueryValueExpression(paramExpr));
+                        right: arrayDelimiter is null
+                            ? BuildQueryValueExpression(paramExpr)
+                            : BuildJoinedParameterExpression(paramExpr, arrayDelimiter, escape: true));
 
                     var addStatement = new ExpressionStatementNode(new CallExpressionNode(
                         target: queryPartsAdd,
@@ -2088,7 +2249,7 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         // Создаем блок для using statement requestMessage
         var requestMessageUsingBodyStatements = new List<StatementNode>();
         
-        // 3. Устанавливаем Headers (Accept: application/json)
+        // Advertise the selected response representations and documented JSON errors for streaming calls.
         var requestMessageHeaders = new MemberAccessExpressionNode(
             @object: new IdentifierExpressionNode(new IdentifierNode(Local("requestMessage"))),
             member: new IdentifierNode("Headers"));
@@ -2098,26 +2259,45 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var acceptAdd = new MemberAccessExpressionNode(
             @object: acceptHeader,
             member: new IdentifierNode("Add"));
-        var mediaTypeJson = new IdentifierExpressionNode(new IdentifierNode("MediaTypeWithQualityHeaderValue"));
-        var mediaTypeJsonCtor = new CallExpressionNode(
-            target: mediaTypeJson,
-            arguments: new ExpressionNode[] { new LiteralExpressionNode("application/json", LiteralKind.String) }.ToImmutableList(),
-            isNewExpression: true);
-        var acceptAddCall = new CallExpressionNode(
-            target: acceptAdd,
-            arguments: new[] { mediaTypeJsonCtor }.ToImmutableList());
-        requestMessageUsingBodyStatements.Add(new ExpressionStatementNode(acceptAddCall));
+        var successMedia = successResponses.Where(response => response.Type is not null)
+            .SelectMany(response => response.ContentTypes.DefaultIfEmpty("application/json"));
+        var metadataMedia = withResponse || streamResponse ? MetadataRepresentations(operation)
+            .Where(representation => representation.Type is not null)
+            .Select(representation => representation.MediaType!)
+            : [];
+        var responseMedia = withResponse
+            ? metadataMedia.Concat(successResponses.Where(IsStreamingResponse).SelectMany(response => response.ContentTypes))
+            : successMedia.Concat(metadataMedia);
+        responseMedia = responseMedia.Distinct(StringComparer.OrdinalIgnoreCase).DefaultIfEmpty("application/json");
+        foreach (var media in responseMedia)
+        {
+            var acceptMedia = new CallExpressionNode(
+                target: new IdentifierExpressionNode(new IdentifierNode("MediaTypeWithQualityHeaderValue")),
+                arguments: new ExpressionNode[] { new LiteralExpressionNode(media, LiteralKind.String) }.ToImmutableList(),
+                isNewExpression: true);
+            requestMessageUsingBodyStatements.Add(new ExpressionStatementNode(new CallExpressionNode(
+                target: acceptAdd,
+                arguments: new[] { acceptMedia }.ToImmutableList())));
+        }
 
         foreach (var parameter in operation.HeaderParameters)
         {
             var addHeader = new MemberAccessExpressionNode(
                 @object: requestMessageHeaders,
                 member: new IdentifierNode("TryAddWithoutValidation"));
-            var value = new CallExpressionNode(
+            var headerParameter = new IdentifierExpressionNode(new IdentifierNode(parameter.Name));
+            ExpressionNode value = new CallExpressionNode(
                 target: new MemberAccessExpressionNode(
                     @object: new IdentifierExpressionNode(new IdentifierNode("HttpWireValueFormatter")),
                     member: new IdentifierNode("Format")),
-                arguments: new ExpressionNode[] { new IdentifierExpressionNode(new IdentifierNode(parameter.Name)) }.ToImmutableList());
+                arguments: new ExpressionNode[] { headerParameter }.ToImmutableList());
+            if (UnwrapNullableOrOptional(parameter.Type) is IrArrayType)
+            {
+                if (parameter.Style is not (null or IrParameterStyle.Simple))
+                    throw new NotSupportedException($"C# header array '{parameter.OriginalName}' requires simple style.");
+
+                value = BuildJoinedParameterExpression(headerParameter, ",", escape: false);
+            }
             var add = new ExpressionStatementNode(new CallExpressionNode(
                 target: addHeader,
                 arguments: new ExpressionNode[] { new LiteralExpressionNode(parameter.OriginalName, LiteralKind.String), value }.ToImmutableList()));
@@ -2149,6 +2329,20 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             }
             else
             {
+                var contentType = operation.RequestBody.ContentType;
+                if (contentType is not null && !IsJsonMediaType(contentType))
+                    throw new NotSupportedException($"C# operation '{operation.MethodName}' has unsupported request media type '{contentType}'.");
+
+                ExpressionNode mediaType = string.IsNullOrEmpty(contentType) ||
+                    contentType.Equals("application/json", StringComparison.OrdinalIgnoreCase)
+                    ? new CastExpressionNode(
+                        new NullableTypeNode(new SimpleTypeNode(new IdentifierNode("MediaTypeHeaderValue"), isPrimitive: false)),
+                        new LiteralExpressionNode(null, LiteralKind.Null))
+                    : new CallExpressionNode(
+                        new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("MediaTypeHeaderValue")),
+                            new IdentifierNode("Parse")),
+                        [new LiteralExpressionNode(contentType, LiteralKind.String)]);
+
                 // JsonContent defers serialization until the token-aware HTTP content write.
                 var jsonContent = new CallExpressionNode(
                     target: new MemberAccessExpressionNode(
@@ -2157,9 +2351,7 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                     arguments: new ExpressionNode[]
                     {
                         requestBodyParam,
-                        new CastExpressionNode(
-                            new NullableTypeNode(new SimpleTypeNode(new IdentifierNode("MediaTypeHeaderValue"), isPrimitive: false)),
-                            new LiteralExpressionNode(null, LiteralKind.Null)),
+                        mediaType,
                         new MemberAccessExpressionNode(
                             new IdentifierExpressionNode(new IdentifierNode("JsonSerializerOptions")),
                             new IdentifierNode("Default"))
@@ -2176,6 +2368,25 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 requestMessageUsingBodyStatements.Add(new IfStatementNode(
                     new BinaryExpressionNode(requestBodyParam, BinaryOperator.NotEqual, new LiteralExpressionNode(null, LiteralKind.Null)),
                     new BlockNode(requestContentStatements.ToImmutableList())));
+        }
+
+        if (withResponse)
+        {
+            requestMessageUsingBodyStatements.Add(BuildMetadataSend(operation, successResponse, Local("requestMessage")));
+            return BuildRequestBlock(statements, requestMessageVar, requestMessageUsingBodyStatements);
+        }
+
+        if (streamResponse)
+        {
+            var send = new CallExpressionNode(
+                new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("this._httpClient")), new IdentifierNode("SendAsync")),
+                [
+                    new IdentifierExpressionNode(new IdentifierNode(Local("requestMessage"))),
+                    new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("HttpCompletionOption")), new IdentifierNode("ResponseHeadersRead")),
+                    new IdentifierExpressionNode(new IdentifierNode("cancellationToken")),
+                ]);
+            requestMessageUsingBodyStatements.Add(new ReturnStatementNode(new AwaitExpressionNode(send)));
+            return BuildRequestBlock(statements, requestMessageVar, requestMessageUsingBodyStatements);
         }
 
         // Извлекаем данные из requestMessage для ApiException (до отправки запроса, чтобы были доступны в блоках обработки ошибок)
@@ -2298,15 +2509,33 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         // Success branch: десериализуем в success type и помещаем в промежуточную переменную response
         if (successType != null)
         {
-            // Пустое тело на успешном статусе (напр. 204 No Content или 200 без body) — не пытаемся
-            // десериализовать (иначе JsonException «input does not contain any JSON tokens»); возвращаем
-            // null. Возвращаемый тип метода — nullable success type, поэтому default! корректен.
+            var acceptedResponse = successResponses.FirstOrDefault(response => response.StatusCode == "202")
+                ?? successResponses.FirstOrDefault(response => response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
+            var emptySuccessStatements = new List<StatementNode>();
+            if (acceptedResponse?.Type is not null)
+            {
+                // A typed acceptance carries the receipt that callers need to continue the operation.
+                emptySuccessStatements.Add(new IfStatementNode(
+                    condition: new BinaryExpressionNode(
+                        new IdentifierExpressionNode(new IdentifierNode(Local("statusCodeInt"))),
+                        BinaryOperator.Equal, new LiteralExpressionNode("202", LiteralKind.Number)),
+                    thenBlock: new BlockNode([new ThrowStatementNode(BuildApiExceptionCall(
+                        requestUri: new IdentifierExpressionNode(new IdentifierNode(Local("requestUri"))),
+                        httpMethod: new IdentifierExpressionNode(new IdentifierNode(Local("httpMethod"))),
+                        statusCode: new IdentifierExpressionNode(new IdentifierNode(Local("statusCode"))),
+                        reasonPhrase: new IdentifierExpressionNode(new IdentifierNode(Local("reasonPhrase"))),
+                        version: new IdentifierExpressionNode(new IdentifierNode(Local("version"))),
+                        content: new IdentifierExpressionNode(new IdentifierNode(Local("responseContent"))),
+                        message: new LiteralExpressionNode("Accepted response body is required", LiteralKind.String),
+                        innerException: null))]),
+                    elseBlock: null));
+            }
+
+            // Preserve the existing empty-success behavior for other response statuses.
+            emptySuccessStatements.Add(new ReturnStatementNode(new DefaultExpressionNode(suppressNullableWarning: true)));
             ifStatements.Add(new IfStatementNode(
                 condition: BuildResponseContentIsEmptyExpression(Local("responseContent")),
-                thenBlock: new BlockNode(new StatementNode[]
-                {
-                    new ReturnStatementNode(new DefaultExpressionNode(suppressNullableWarning: true))
-                }.ToImmutableList()),
+                thenBlock: new BlockNode(emptySuccessStatements.ToImmutableList()),
                 elseBlock: null));
 
             var deserializeAccess = new MemberAccessExpressionNode(
@@ -2441,10 +2670,20 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         // Добавляем using для responseMessage в requestMessageUsingBodyStatements (который уже содержит объявления requestUri и httpMethod)
         requestMessageUsingBodyStatements.Add(responseMessageUsing);
         
-        // Создаем using statement для requestMessage, который содержит объявления переменных и using для responseMessage
+        return BuildRequestBlock(statements, requestMessageVar, requestMessageUsingBodyStatements);
+    }
+
+    /// <summary>Completes request generation with a scope that disposes request content for both response modes.</summary>
+    /// <param name="statements">The statements that construct the request URL.</param>
+    /// <param name="requestMessageVar">The generated request message declaration.</param>
+    /// <param name="requestMessageUsingBodyStatements">Statements that configure the request and await its response.</param>
+    /// <returns>The complete method body.</returns>
+    private static BlockNode BuildRequestBlock(List<StatementNode> statements,
+        VariableDeclarationStatementNode requestMessageVar, List<StatementNode> requestMessageUsingBodyStatements)
+    {
         var requestMessageUsingBlock = new BlockNode(requestMessageUsingBodyStatements.ToImmutableList());
         var requestMessageUsingResource = new CallExpressionNode(
-            target: new IdentifierExpressionNode(new IdentifierNode(Local("requestMessage"))),
+            target: new IdentifierExpressionNode(requestMessageVar.Name),
             arguments: ImmutableList<ExpressionNode>.Empty,
             isUsingVariable: true,
             variableDeclaration: requestMessageVar);
@@ -2560,27 +2799,110 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             }.ToImmutableList());
     }
 
+    /// <summary>Resolves the JSON or streaming representations that share the generated C# response signature.</summary>
+    /// <param name="operation">The operation whose successful responses are exposed by the client.</param>
+    /// <returns>Successful statuses with their selected body types and media names.</returns>
+    /// <exception cref="NotSupportedException">A typed status has no supported representation or has incompatible body types.</exception>
+    private static IReadOnlyList<IrResponse> GetSuccessResponses(IrOperation operation)
+    {
+        var result = new List<IrResponse>();
+        foreach (var response in operation.Responses)
+        {
+            if (!response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase) &&
+                !(int.TryParse(response.StatusCode, out var code) && code is >= 200 and < 300))
+            {
+                continue;
+            }
+
+            if (operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase) || response.StatusCode is "204" or "205")
+            {
+                result.Add(new IrResponse(response) { Type = null, ContentTypes = [] });
+                continue;
+            }
+
+            if (response.MediaTypes.Count == 0 || response.MediaTypes.All(media => media.Type is null))
+            {
+                result.Add(response);
+                continue;
+            }
+
+            var typed = response.MediaTypes.Where(media => media.Type is not null).ToArray();
+            var json = typed.Where(media => IsJsonMediaType(media.Name)).ToArray();
+            if (json.Length == 0)
+            {
+                if (typed.Any(media => !IsBinaryResponseType(media.Type)))
+                    throw new NotSupportedException($"C# operation '{operation.MethodName}' has no supported JSON or binary response for HTTP {response.StatusCode}.");
+
+                result.Add(new IrResponse(response)
+                {
+                    Type = typed[0].Type,
+                    ContentTypes = typed.Select(media => media.Name.Split(';', 2)[0].Trim()).ToArray()
+                });
+                continue;
+            }
+
+            var type = json[0].Type!;
+            if (typed.Any(media => !IrTypeComparer.AreSemanticallyEqual(type, media.Type, ignorePresence: false)))
+            {
+                throw new NotSupportedException(
+                    $"C# operation '{operation.MethodName}' has incompatible media schemas for HTTP {response.StatusCode}. An explicit result union is required.");
+            }
+
+            result.Add(new IrResponse(response)
+            {
+                Type = type,
+                ContentTypes = json.Select(media => media.Name.Split(';', 2)[0].Trim()).ToArray()
+            });
+        }
+
+        return result;
+    }
+
+    /// <summary>Recognizes unencoded binary data, distinct from a JSON byte-array representation.</summary>
+    /// <param name="type">The response representation's schema type.</param>
+    /// <returns>Whether the schema describes raw bytes.</returns>
+    private static bool IsBinaryResponseType(IrType? type) => type is not null && UnwrapNullableOrOptional(type) is
+        IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.File };
+
+    /// <summary>Identifies a projected response that hands the unread HTTP body to the caller.</summary>
+    /// <param name="response">The resolved response with its supported media names.</param>
+    /// <returns>Whether the selected representation is raw binary over a non-JSON media type.</returns>
+    private static bool IsStreamingResponse(IrResponse? response) => response is { ContentTypes.Count: > 0 }
+        && IsBinaryResponseType(response.Type) && !response.ContentTypes.Any(IsJsonMediaType);
+
+    /// <summary>Recognizes a concrete JSON media type understood by the generated serializer.</summary>
+    /// <param name="value">The declared media name, optionally followed by parameters.</param>
+    /// <returns>Whether the media type can be used to read or send JSON.</returns>
+    private static bool IsJsonMediaType(string value)
+    {
+        var name = value.Split(';', 2)[0].Trim();
+        return !name.Contains('*') && (name.Equals("application/json", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("text/json", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith("+json", StringComparison.OrdinalIgnoreCase));
+    }
+
     /// <summary>Selects the shared body type from successful responses independently of schema order.</summary>
     /// <param name="responses">The operation's declared responses.</param>
     /// <returns>The first typed success response, or a bodyless success when no body is declared.</returns>
     /// <exception cref="NotSupportedException">Successful responses have incompatible result types.</exception>
     private static IrResponse? SelectSuccessResponse(IReadOnlyList<IrResponse> responses)
     {
-        var successes = responses.Where(response =>
-            string.Equals(response.StatusCode, "2XX", StringComparison.OrdinalIgnoreCase) ||
-            int.TryParse(response.StatusCode, out var code) && code is >= 200 and < 300).ToArray();
-        var typed = successes.Where(response => response.Type is not null).ToArray();
-        if (typed.Skip(1).Any(response => !IrTypeComparer.AreSemanticallyEqual(typed[0].Type, response.Type, ignorePresence: false)))
+        var typed = responses.Where(response => response.Type is not null).ToArray();
+        var selected = typed.FirstOrDefault();
+        var streaming = IsStreamingResponse(selected);
+        if (typed.Skip(1).Any(response => IsStreamingResponse(response) != streaming ||
+            (!streaming && !IrTypeComparer.AreSemanticallyEqual(selected?.Type, response.Type, ignorePresence: false))))
             throw new NotSupportedException("C# operations with different success body types require an explicit result union, which is not implemented.");
-        return typed.FirstOrDefault() ?? successes.FirstOrDefault();
+        return selected ?? responses.FirstOrDefault();
     }
 
     /// <summary>Wraps the selected operation result in the appropriate asynchronous C# return type.</summary>
-    /// <param name="responses">The declared operation responses.</param>
+    /// <param name="successResponse">The selected successful response, if available.</param>
     /// <returns>Task or Task of the selected body type.</returns>
-    private TypeNode ExtractReturnType(IReadOnlyList<IrResponse> responses)
+    private TypeNode BuildOperationReturnType(IrResponse? successResponse)
     {
-        var successResponse = SelectSuccessResponse(responses);
+        if (IsStreamingResponse(successResponse))
+            return new GenericTypeNode(new IdentifierNode("Task"), [BuildSimpleType("HttpResponseMessage")]);
 
         if (successResponse?.Type != null)
         {
@@ -2613,6 +2935,8 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var interfaceMethods = client.Operations
             .Select(BuildInterfaceMethod)
             .ToList<DeclarationNode>();
+        interfaceMethods.AddRange(MetadataOperations(client).Select(operation =>
+            BuildMethod(operation, includeBody: false, useInheritDoc: false, withResponse: true)));
         
         return new InterfaceDeclarationNode(
             name: interfaceName,
@@ -2622,6 +2946,9 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             documentation: comment);
     }
     
+    /// <summary>Builds the HTTP implementation of the generated client.</summary>
+    /// <param name="client">The normalized client and its operations.</param>
+    /// <returns>A client with full method documentation when no interface is generated.</returns>
     private ClassDeclarationNode BuildClientClass(IrClient client)
     {
         var name = new IdentifierNode(client.Name);
@@ -2671,28 +2998,12 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             accessModifier: AccessModifier.Public);
         members.Add(constructor);
         
-        // Добавляем методы (без документации, будет inheritdoc)
         var methods = client.Operations
-            .Select(op =>
-            {
-                var method = BuildMethod(op, includeBody: true, includeDocumentation: false);
-                
-                // Создаем новый метод с UseInheritDoc = true
-                return new MethodDeclarationNode(
-                    name: method.Name,
-                    returnType: method.ReturnType,
-                    parameters: method.Parameters,
-                    body: method.Body,
-                    isAsync: method.IsAsync,
-                    accessModifier: method.AccessModifier,
-                    documentation: method.Documentation,
-                    attributes: method.Attributes,
-                    metadata: method.Metadata,
-                    isInterfaceMethod: method.IsInterfaceMethod,
-                    useInheritDoc: true);
-            })
+            .Select(operation => BuildMethod(operation, includeBody: true, useInheritDoc: _options.GenerateInterfaces))
             .ToList<DeclarationNode>();
-        
+        methods.AddRange(MetadataOperations(client).Select(operation =>
+            BuildMethod(operation, includeBody: true, useInheritDoc: _options.GenerateInterfaces, withResponse: true)));
+
         members.AddRange(methods);
         
         return new ClassDeclarationNode(
@@ -2971,6 +3282,14 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             {
                 if (response.Type is { } type)
                     ExtractDependenciesFromType(type, dependencies);
+                if (_options.GenerateResponseMetadata)
+                {
+                    foreach (var media in response.MediaTypes)
+                    {
+                        if (media.Type is { } representation)
+                            ExtractDependenciesFromType(representation, dependencies);
+                    }
+                }
             }
         }
 
@@ -3287,7 +3606,11 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 new IdentifierExpressionNode(new IdentifierNode("clientName"))
             }.ToImmutableList<ExpressionNode>(),
             isNewExpression: true,
-            genericTypeName: "KeyValuePair<string, object?>");
+            typeArguments:
+            [
+                new SimpleTypeNode(new IdentifierNode("string"), isPrimitive: true),
+                new NullableTypeNode(new SimpleTypeNode(new IdentifierNode("object"), isPrimitive: true)),
+            ]);
         
         var methodTag = new CallExpressionNode(
             target: new IdentifierExpressionNode(new IdentifierNode("KeyValuePair")),
@@ -3297,7 +3620,11 @@ public class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 new IdentifierExpressionNode(new IdentifierNode("methodName"))
             }.ToImmutableList<ExpressionNode>(),
             isNewExpression: true,
-            genericTypeName: "KeyValuePair<string, object?>");
+            typeArguments:
+            [
+                new SimpleTypeNode(new IdentifierNode("string"), isPrimitive: true),
+                new NullableTypeNode(new SimpleTypeNode(new IdentifierNode("object"), isPrimitive: true)),
+            ]);
         
         // _durationHistogram.Record(duration, clientTag, methodTag);
         var recordCall = new CallExpressionNode(

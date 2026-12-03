@@ -24,6 +24,9 @@ public sealed class TypeScriptResultsSchemasAstBuilder : AstBuilderBase
     /// <summary>Используют ли генерируемые схемы общее регулярное выражение UUID.</summary>
     private readonly bool _usesUuidRegex;
 
+    /// <summary>Whether binary success bodies bypass schema decoding in the generated transport.</summary>
+    /// <value>True for a Next.js stream result contract.</value>
+    internal bool StreamBinaryResponses { get; init; }
 
     /// <summary>Создаёт построитель схем ответов для окончательного документа.</summary>
     /// <param name="documentContext">Общие индексы документа.</param>
@@ -57,10 +60,9 @@ public sealed class TypeScriptResultsSchemasAstBuilder : AstBuilderBase
             return null;
 
 
-        var constructed = operation.Responses
-            .Where(r => r.Type != null
-                && int.TryParse(r.StatusCode, out _)
-                && ValidationTypes.NeedsConstructedSchema(r.Type!))
+        var constructed = TypeScriptResponseMedia.SchemaInputs(operation, includeAlternatives: true, preservePrimary: true)
+            .Where(r => r.Type != null && ValidationTypes.NeedsConstructedSchema(r.Type))
+            .Where(response => !StreamBinaryResponses || !TypeScriptBinaryResponse.IsBinarySuccess(operation, response))
             .ToList();
 
         if (constructed.Count == 0)
@@ -89,14 +91,14 @@ public sealed class TypeScriptResultsSchemasAstBuilder : AstBuilderBase
                 $"Response body validation schemas for {operation.MethodName}."));
     }
 
-    /// <summary>Создаёт импорты времени выполнения для схем, объявленных в файле ответов.</summary>
-    /// <param name="definedTypes">Типы ответов, для которых требуются схемы.</param>
-    /// <param name="fileOrganization">Структура генерируемых файлов.</param>
-    /// <returns>Импорты для валидации, констант UUID и схем моделей, на которые есть ссылки.</returns>
+    /// <summary>Imports the runtime builders and referenced schemas used by the inferred result declarations.</summary>
+    /// <param name="definedTypes">Response types with a local schema declaration.</param>
+    /// <param name="fileOrganization">The configured paths of generated model and client files.</param>
+    /// <returns>The result schema file imports.</returns>
     private IReadOnlyList<ImportNode> BuildImports(IReadOnlyList<ValIO.Core.IR.Types.IrType> definedTypes, FileOrganization? fileOrganization)
     {
         var imports = new List<ImportNode>();
-        imports.AddRange(_validation.SchemaDefinitionImports(definedTypes));
+        imports.AddRange(_validation.SchemaDefinitionImports(definedTypes).Where(import => !import.IsTypeOnly));
 
         // Model schemas are co-located under modelsPath; this results-schema file sits at
         // {clientsPath}/{op}/ → two levels up to the output root, then into modelsPath.

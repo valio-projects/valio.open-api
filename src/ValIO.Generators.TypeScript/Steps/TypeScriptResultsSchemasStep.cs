@@ -45,7 +45,10 @@ public sealed class TypeScriptResultsSchemasStep : ICodeGenerationStep
     {
         var opts = context.PluginOptions as TypeScriptGenerationOptions;
         var validation = ClientValidationStrategyFactory.Create(opts);
-        var builder = new TypeScriptResultsSchemasAstBuilder(context.DocumentContext, _namingConverter, validation, opts?.UuidFormat);
+        var builder = new TypeScriptResultsSchemasAstBuilder(context.DocumentContext, _namingConverter, validation, opts?.UuidFormat)
+        {
+            StreamBinaryResponses = TypeScriptBinaryResponse.UsesNextJsStreams(opts)
+        };
 
         var fileOrg = context.Configuration.FileOrganization;
         var clientsPath = fileOrg.ClientsPath ?? "api";
@@ -61,9 +64,8 @@ public sealed class TypeScriptResultsSchemasStep : ICodeGenerationStep
                     continue;
 
                 var fileName = _namingConverter.ToCamelCase(operation.OriginalMethodName);
-                var content = _renderer.Render(sourceFile);
                 var relativePath = $"{clientsPath}/{fileName}/{fileName}.results.schemas.ts";
-                context.GeneratedFiles.Add(new GeneratedFile(relativePath, content));
+                TypeScriptModuleFiles.Emit(context, relativePath, sourceFile, _renderer.Render);
             }
         }
 

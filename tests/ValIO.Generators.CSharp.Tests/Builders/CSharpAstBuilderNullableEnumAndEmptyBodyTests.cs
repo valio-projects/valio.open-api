@@ -113,6 +113,37 @@ public class CSharpAstBuilderNullableEnumAndEmptyBodyTests
         code.Should().Contain("return default!;");
     }
 
+    /// <summary>Emits an API exception for an empty acceptance receipt while allowing the documented bodyless 204.</summary>
+    /// <param name="status">The typed contract is declared directly as 202 or applies to 202 through the 2XX range.</param>
+    [TestCase("202")]
+    [TestCase("2XX")]
+    public void TypedAcceptedResponse_RejectsEmptyReceipt(string status)
+    {
+        var operation = OperationWith(
+            new IrResponse { StatusCode = status, Type = new IrModelReference { ModelName = "GetItemResponse" } },
+            new IrResponse { StatusCode = "204" });
+
+        var code = _renderer.Render(_builder.BuildMethod(operation));
+
+        code.Should().Contain("if (string.IsNullOrWhiteSpace(responseContent))")
+            .And.Contain("statusCodeInt == 202")
+            .And.Contain("throw new ApiException(requestUri, httpMethod, statusCode, reasonPhrase, version, responseContent, \"Accepted response body is required\", null)")
+            .And.Contain("return default!;");
+    }
+
+    /// <summary>Returns the default value for a declared bodyless 202 even when the 2XX range has a typed body.</summary>
+    [Test]
+    public void BodylessAcceptedResponse_OverridesTypedWildcard()
+    {
+        var operation = OperationWith(
+            new IrResponse { StatusCode = "2XX", Type = new IrModelReference { ModelName = "GetItemResponse" } },
+            new IrResponse { StatusCode = "202" });
+
+        var code = _renderer.Render(_builder.BuildMethod(operation));
+
+        code.Should().NotContain("Accepted response body is required").And.Contain("return default!;");
+    }
+
     [Test]
     public void ErrorBranch_GuardsEmptyBody_ThrowsApiExceptionInsteadOfDeserializing()
     {
@@ -137,7 +168,7 @@ public class CSharpAstBuilderNullableEnumAndEmptyBodyTests
     [Test]
     public void MultipartBody_UsesMultipartFactoryInsteadOfJsonSerialization()
     {
-        var operation = OperationWith(new IrResponse { StatusCode = "204" }) with
+        var operation = new IrOperation(OperationWith(new IrResponse { StatusCode = "204" }))
         {
             HttpMethod = "POST",
             RequestBody = new IrRequestBody

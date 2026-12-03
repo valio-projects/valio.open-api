@@ -13,6 +13,18 @@ namespace ValIO.Core.Tests.IR;
 [TestFixture]
 public sealed class IrBuilderDeclarationRegressionTests
 {
+    /// <summary>Associates positional enum descriptions only when the extension covers the full declaration.</summary>
+    /// <returns>The parsed numeric enum and its descriptions in declaration order.</returns>
+    [Test]
+    public async Task EnumDescriptions_AlignWithNumericDeclarations()
+    {
+        var ir = await IrTestHarness.BuildIrAsync(OpenApiFixture.Read("CoreIR/enum-descriptions.json"));
+
+        ir.Enums.Single(item => item.Name == "Priority").Values.Select(member => member.Description)
+            .Should().Equal("Regular", "Urgent");
+        ir.Enums.Single(item => item.Name == "Partial").Values.Should().OnlyContain(member => member.Description == null);
+    }
+
     /// <summary>Ensures nested alternatives inside model allOf remain semantic type members and dependency edges.</summary>
     /// <returns>The asynchronous assertion operation.</returns>
     [Test]
@@ -121,7 +133,8 @@ public sealed class IrBuilderDeclarationRegressionTests
         var ir = await IrTestHarness.BuildIrAsync(json, new NameAffixOptions { ModelSuffix = "Model", EnumSuffix = "Enum" });
         var extracted = new IrTypeDependencyGraphBuilder().Build(ir.Models, ir.Enums);
 
-        ir.TypeDependencies.Should().BeEquivalentTo(extracted);
+        ir.TypeDependencies.Dependencies.Should().BeEquivalentTo(extracted.Dependencies);
+        ir.TypeDependencies.TopologicalOrder.Should().Equal(extracted.TopologicalOrder);
         ir.TypeDependencies.TopologicalOrder.Should().OnlyHaveUniqueItems();
         ir.TypeDependencies.Dependencies["BaseModel"].Should().Contain("ModeEnum");
         ir.TypeDependencies.Dependencies["ChildModel"].Should().Contain("BaseModel").And.Contain("ChildModel");

@@ -14,6 +14,10 @@ public sealed class CSharpGenerationOptions
     /// <value>True for the supported nullable-aware generation mode.</value>
     public bool NullableReferenceTypes { get; set; } = true;
 
+    /// <summary>Enables typed ASP.NET Core hub bases for declared SignalR contracts.</summary>
+    /// <value>False when only models or clients are required.</value>
+    public bool GenerateSignalRHubs { get; set; }
+
     /// <summary>Gets or sets whether generated properties use setters or init accessors.</summary>
     /// <value>The emitted property accessor kind.</value>
     public PropertyAccessorType PropertyAccessor { get; set; } = PropertyAccessorType.Set;
@@ -25,6 +29,22 @@ public sealed class CSharpGenerationOptions
     /// <summary>Gets or sets whether terminal model classes are sealed.</summary>
     /// <value>Whether to prevent inheritance from models with no generated descendants.</value>
     public bool UseSealed { get; set; }
+
+    /// <summary>Gets or sets whether string enum JSON is restricted to the declared OpenAPI wire strings.</summary>
+    /// <value>True to require ordinal matching and reject undeclared values.</value>
+    public bool StrictStringEnums { get; set; }
+
+    /// <summary>Gets or sets whether C# enum member identifiers follow PascalCase.</summary>
+    /// <value>True to format member declarations and references while retaining their wire values.</value>
+    public bool PascalCaseEnumMembers { get; set; }
+
+    /// <summary>Gets or sets whether string enum members expose their wire literals to XmlSerializer.</summary>
+    /// <value>True to generate an XmlEnum attribute on each string enum member.</value>
+    public bool GenerateXmlEnumAttributes { get; set; }
+
+    /// <summary>Gets or sets whether string enums opt in to the DataContractSerializer contract.</summary>
+    /// <value>True to mark the enum type with DataContract so its existing EnumMember values are used.</value>
+    public bool GenerateDataContractAttributes { get; set; }
 
     /// <summary>Gets or sets the requested model declaration kind.</summary>
     /// <value>The model kind; unsupported kinds are rejected before generation.</value>
@@ -53,6 +73,18 @@ public sealed class CSharpGenerationOptions
     /// <summary>Gets or sets whether HTTP clients expose generated interfaces.</summary>
     /// <value>Whether to emit a client interface.</value>
     public bool GenerateInterfaces { get; set; }
+
+    /// <summary>Gets or sets whether clients also expose response metadata methods for each operation.</summary>
+    /// <value>True to emit additional WithResponse methods beside the existing body-only methods.</value>
+    public bool GenerateResponseMetadata { get; set; }
+
+    /// <summary>Gets or sets the largest JSON response that a metadata method can confirm.</summary>
+    /// <value>The response body limit in bytes, excluding HTTP headers.</value>
+    public int ResponseMetadataMaxBodyBytes { get; set; } = 64 * 1024;
+
+    /// <summary>Gets or sets the operation map for profiles that expose a subset of response metadata methods.</summary>
+    /// <value>Exact operation names and per-operation byte limits, or null to use the profile-wide limit for all operations.</value>
+    public IReadOnlyDictionary<string, int>? ResponseMetadataOperations { get; set; }
 
     /// <summary>Gets or sets where generated client interfaces are placed.</summary>
     /// <value>The interface file placement strategy.</value>
@@ -93,6 +125,10 @@ public sealed class CSharpGenerationOptions
             errors.Add("C# requires nullableActivity=true because ActivitySource.StartActivity may return null when no listener is active.");
         if (ClientAccessModifier is not (AccessModifier.Public or AccessModifier.Internal))
             errors.Add("C# top-level clients support clientAccessModifier=Public or Internal only.");
+        if (GenerateResponseMetadata && ResponseMetadataMaxBodyBytes is <= 0 or int.MaxValue)
+            errors.Add("C# responseMetadataMaxBodyBytes must be positive and leave room for one overflow byte.");
+        if (GenerateResponseMetadata && ResponseMetadataOperations?.Values.Any(limit => limit is <= 0 or int.MaxValue) == true)
+            errors.Add("C# responseMetadataOperations values must be positive byte limits and leave room for one overflow byte.");
         return errors;
     }
 }

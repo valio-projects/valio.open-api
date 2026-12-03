@@ -25,7 +25,7 @@ public class CSharpIrTypeMapperTests
     /// <returns>The normalized type.</returns>
     private static IrPrimitiveType Prim(IrPrimitiveKind k) => new() { PrimitiveKind = k };
 
-    /// <summary>Maps each semantic primitive to the same type emitted by C# models and clients.</summary>
+    /// <summary>Maps semantic primitives to CLR types shared by generated models and clients, including MultipartFile for form data.</summary>
     /// <param name="kind">The semantic primitive kind.</param>
     /// <param name="expected">The C# type name expected in generated source.</param>
     [TestCase(IrPrimitiveKind.String,    "string")]
@@ -37,7 +37,7 @@ public class CSharpIrTypeMapperTests
     [TestCase(IrPrimitiveKind.DateTime,  "DateTime")]
     [TestCase(IrPrimitiveKind.Time,      "TimeOnly")]
     [TestCase(IrPrimitiveKind.Uuid,      "Guid")]
-    [TestCase(IrPrimitiveKind.File,      "Stream")]
+    [TestCase(IrPrimitiveKind.File,      "MultipartFile")]
     [TestCase(IrPrimitiveKind.Any,       "object")]
     [TestCase(IrPrimitiveKind.Void,      "void")]
     public void Primitives_MapToExpectedCSharpType(IrPrimitiveKind kind, string expected)

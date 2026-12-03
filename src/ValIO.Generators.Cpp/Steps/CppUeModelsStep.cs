@@ -7,6 +7,7 @@ namespace ValIO.Generators.Cpp.Steps;
 /// <summary>
 /// Модели UE-профиля: Public/Models/{Model}.h (USTRUCT) для каждой IrModel.
 /// </summary>
+/// <param name="renderer">The C++ syntax renderer.</param>
 public sealed class CppUeModelsStep(ICppAstRenderer renderer) : CppUeStepBase(renderer)
 {
     /// <inheritdoc />

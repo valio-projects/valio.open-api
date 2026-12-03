@@ -1,5 +1,6 @@
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
+using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
 using ValIO.Generators.Ruby.Ast.Nodes;
@@ -11,14 +12,8 @@ namespace ValIO.Generators.Ruby.Ast.Builders;
 /// IR enum value. Ruby has no <c>enum</c> keyword; this is the canonical
 /// representation in idiomatic Ruby gem code.
 /// </summary>
-public sealed class RubyEnumAstBuilder
+public sealed class RubyEnumAstBuilder(INamingConverter namingConverter)
 {
-    private readonly INamingConverter _namingConverter;
-
-    public RubyEnumAstBuilder(INamingConverter namingConverter)
-    {
-        _namingConverter = namingConverter;
-    }
 
     public RubyFileNode BuildFile(IrEnum irEnum)
     {
@@ -28,7 +23,8 @@ public sealed class RubyEnumAstBuilder
         foreach (var v in irEnum.Values)
         {
             var constName = ToScreamingSnakeCase(v.Name);
-            var literal = RenderEnumLiteral(v.Value, isString);
+            var literal = isString ? new LiteralExpressionNode(v.Value?.ToString() ?? "", LiteralKind.String) :
+                new LiteralExpressionNode(v.Value ?? 0, LiteralKind.Number);
             members.Add(new RubyConstantNode(
                 new IdentifierNode(constName),
                 literal,
@@ -37,7 +33,7 @@ public sealed class RubyEnumAstBuilder
                     : null));
         }
 
-        var className = _namingConverter.ToPascalCase(irEnum.Name);
+        var className = namingConverter.ToPascalCase(irEnum.Name);
         var classNode = new RubyClassNode(
             new IdentifierNode(className),
             parentClass: null,
@@ -51,21 +47,7 @@ public sealed class RubyEnumAstBuilder
 
     private string ToScreamingSnakeCase(string name)
     {
-        var snake = _namingConverter.ToSnakeCase(name);
+        var snake = namingConverter.ToSnakeCase(name);
         return string.IsNullOrEmpty(snake) ? "_" : snake.ToUpperInvariant();
     }
-
-    private static string RenderEnumLiteral(object value, bool isString)
-    {
-        if (isString)
-        {
-            var s = value?.ToString() ?? "";
-            return $"'{EscapeSingleQuoted(s)}'";
-        }
-        return value?.ToString() ?? "0";
-    }
-
-    private static string EscapeSingleQuoted(string s) =>
-        s.Replace("\\", "\\\\", StringComparison.Ordinal)
-         .Replace("'", "\\'", StringComparison.Ordinal);
 }

@@ -7,6 +7,7 @@ namespace ValIO.Generators.Cpp.Steps;
 /// <summary>
 /// Модели std-профиля: Models/{N}.h — чистые header-only struct'ы без JSON-зависимостей.
 /// </summary>
+/// <param name="renderer">The C++ syntax renderer.</param>
 public sealed class CppStdModelsStep(ICppAstRenderer renderer) : CppStdStepBase(renderer)
 {
     /// <inheritdoc />

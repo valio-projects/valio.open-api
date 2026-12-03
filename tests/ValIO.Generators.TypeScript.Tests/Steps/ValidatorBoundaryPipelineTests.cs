@@ -17,7 +17,7 @@ public sealed class ValidatorBoundaryPipelineTests
     public async Task DictionaryResponse_RetainsKeyAndValueSchemas(string validation)
     {
         using var harness = new PipelineTestHarness();
-        var document = await PipelineTestHarness.LoadDocumentFromJsonAsync(OpenApiFixture.Read("Validators/dictionary-response.json"));
+        var document = await OpenApiFixture.LoadAsync("Validators/dictionary-response.json");
 
         var context = await harness.RunAsync(document, new TypeScriptGenerationOptions { Transports = ["fetch"], ValidationLibrary = validation });
         var schema = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("getValues.results.schemas.ts", StringComparison.Ordinal)).Content;
@@ -33,12 +33,31 @@ public sealed class ValidatorBoundaryPipelineTests
     public async Task DateArrayResponse_RetainsDateFormatValidation(string validation)
     {
         using var harness = new PipelineTestHarness();
-        var document = await PipelineTestHarness.LoadDocumentFromJsonAsync(OpenApiFixture.Read("Validators/date-array-response.json"));
+        var document = await OpenApiFixture.LoadAsync("Validators/date-array-response.json");
 
         var context = await harness.RunAsync(document, new TypeScriptGenerationOptions { Transports = ["fetch"], ValidationLibrary = validation });
         var schema = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("getDates.results.schemas.ts", StringComparison.Ordinal)).Content;
 
         schema.Should().Contain("z.array(z.string().refine(");
+        schema.Should().NotContain("import type { ZodSchema }");
+    }
+
+    /// <summary>Verifies that optional nullable model requests use the named validator with no Zod namespace import.</summary>
+    [Test]
+    public async Task NullableNamedRequest_DoesNotImportUnusedZodNamespace()
+    {
+        using var harness = new PipelineTestHarness();
+        var document = await OpenApiFixture.LoadAsync("Validators/nullable-named-request.json");
+
+        var context = await harness.RunAsync(document, new TypeScriptGenerationOptions
+        {
+            Transports = ["nextjs"],
+            ValidationLibrary = "zod4",
+        });
+        var client = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("changeItem.nextjs.ts", StringComparison.Ordinal)).Content;
+
+        client.Should().Contain("ItemSchema.nullable().parse(");
+        client.Should().NotContain("import { z }");
     }
 
     /// <summary>Verifies nullable parameter constraints are applied before the nullable wrapper.</summary>
@@ -51,7 +70,7 @@ public sealed class ValidatorBoundaryPipelineTests
     public async Task NullableParameter_RetainsConstraints(string validation, string expectedConstraint)
     {
         using var harness = new PipelineTestHarness();
-        var document = await PipelineTestHarness.LoadDocumentFromJsonAsync(OpenApiFixture.Read("Validators/nullable-parameter.json"));
+        var document = await OpenApiFixture.LoadAsync("Validators/nullable-parameter.json");
 
         var context = await harness.RunAsync(document, new TypeScriptGenerationOptions { Transports = ["fetch"], ValidationLibrary = validation });
         var schema = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("findValues.params.schema.ts", StringComparison.Ordinal)).Content;

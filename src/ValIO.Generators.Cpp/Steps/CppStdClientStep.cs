@@ -9,6 +9,7 @@ namespace ValIO.Generators.Cpp.Steps;
 /// apiStyle = sync | async | both. Тела операций — с именованными локальными
 /// переменными (path/httpRequest/body/sendResult/response).
 /// </summary>
+/// <param name="renderer">The C++ syntax renderer.</param>
 public sealed class CppStdClientStep(ICppAstRenderer renderer) : CppStdStepBase(renderer)
 {
     /// <inheritdoc />

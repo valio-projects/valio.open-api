@@ -1,4 +1,5 @@
 using ValIO.Core.Interfaces;
+using ValIO.Core.IR;
 using ValIO.Core.IR.Utilities;
 using ValIO.Core.Plugins;
 using ValIO.Generators.Ruby.Ast.Builders;
@@ -65,7 +66,7 @@ public sealed class RubyModelsStep : ICodeGenerationStep
         var modelLookup = context.DocumentContext.ModelsByName;
         foreach (var model in context.IrDocument.Models)
         {
-            var effectiveModel = model with { Properties = IrInheritancePlan.FlattenProperties(model, modelLookup) };
+            var effectiveModel = new IrModel(model) { Properties = IrInheritancePlan.FlattenProperties(model, modelLookup) };
             var file = builder.BuildFile(effectiveModel);
             var content = _renderer.Render(file);
             // File name uses the PRE-affix name so generated file paths (and any

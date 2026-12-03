@@ -1,5 +1,6 @@
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
+using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
@@ -10,18 +11,12 @@ namespace ValIO.Generators.Dart.Ast.Builders;
 /// <summary>
 /// Builds a Dart enum for one <see cref="IrEnum"/>.
 /// </summary>
-public sealed class DartEnumAstBuilder
+public sealed class DartEnumAstBuilder(INamingConverter namingConverter)
 {
-    private readonly INamingConverter _namingConverter;
-
-    public DartEnumAstBuilder(INamingConverter namingConverter)
-    {
-        _namingConverter = namingConverter;
-    }
 
     public DartFileNode BuildFile(IrEnum enumModel)
     {
-        var enumName = _namingConverter.ToPascalCase(enumModel.Name);
+        var enumName = namingConverter.ToPascalCase(enumModel.Name);
         var isStringBacked = enumModel.BaseType == IrEnumBaseType.String;
         var backing = isStringBacked
             ? (TypeNode)new SimpleTypeNode(new IdentifierNode("String"), isPrimitive: true)
@@ -30,16 +25,17 @@ public sealed class DartEnumAstBuilder
         var members = new List<DartEnumMemberNode>(enumModel.Values.Count);
         foreach (var v in enumModel.Values)
         {
-            var memberName = _namingConverter.ToCamelCase(v.Name);
+            var memberName = namingConverter.ToCamelCase(v.Name);
             var safe = DartReservedNames.Avoid(memberName);
-            var lit = v.Value switch
+            var kind = v.Value switch
             {
-                string s => $"'{s.Replace("'", "\\'", StringComparison.Ordinal)}'",
-                bool b => b ? "true" : "false",
-                null => "null",
-                _ => v.Value!.ToString()!,
+                string => LiteralKind.String,
+                bool => LiteralKind.Boolean,
+                null => LiteralKind.Null,
+                _ => LiteralKind.Number,
             };
-            members.Add(new DartEnumMemberNode(new IdentifierNode(safe), lit));
+            var value = new LiteralExpressionNode(v.Value, kind);
+            members.Add(new DartEnumMemberNode(new IdentifierNode(safe), value));
         }
 
         var en = new DartEnumDeclarationNode(

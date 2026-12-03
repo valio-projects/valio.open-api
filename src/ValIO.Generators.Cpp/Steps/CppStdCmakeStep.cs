@@ -7,6 +7,7 @@ namespace ValIO.Generators.Cpp.Steps;
 /// <summary>
 /// Emits independent model, serializer, and HTTP client build targets for standalone output.
 /// </summary>
+/// <param name="renderer">The C++ syntax renderer.</param>
 public sealed class CppStdCmakeStep(ICppAstRenderer renderer) : CppStdStepBase(renderer)
 {
     public override string Name => "cpp-std-cmake";

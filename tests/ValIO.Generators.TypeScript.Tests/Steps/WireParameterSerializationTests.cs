@@ -1,3 +1,4 @@
+using ValIO.Tests.Fixtures;
 using FluentAssertions;
 using NUnit.Framework;
 using ValIO.Generators.TypeScript.Options;
@@ -28,7 +29,7 @@ public sealed class WireParameterSerializationTests
     public async Task TransportUsesOriginalNamesOnWireAndSanitizedNamesForAccess(string transport, string validationLibrary)
     {
         using var harness = new PipelineTestHarness();
-        var document = await PipelineTestHarness.LoadDocumentFromJsonAsync(CreateWireNamesDocument());
+        var document = await OpenApiFixture.LoadAsync("Transport/wire-parameter-names.json");
         var context = await harness.RunAsync(document, new TypeScriptGenerationOptions
         {
             Transports = [transport],
@@ -75,89 +76,13 @@ public sealed class WireParameterSerializationTests
             endpoint.Content.Should().Contain("\"Filter.By\",");
             endpoint.Content.Should().Contain("\"UserId\",");
             endpoint.Content.Should().Contain("String(parsedQuery.UserId)");
-            if (transport == "nextjs")
-            {
-                endpoint.Content.Should().MatchRegex("requestHeaders\\.set\\(\\s+\"X-Request-ID\",\\s+String\\(params\\.headers\\.X_Request_ID\\)\\s+\\)");
-                endpoint.Content.Should().MatchRegex("requestHeaders\\.set\\(\\s+\"X-Trace-ID\",\\s+String\\(params\\.headers\\.X_Trace_ID\\)\\s+\\)");
-                endpoint.Content.Should().NotContain("as Record<string, string>) ?? {}");
-            }
-            else
-            {
-                endpoint.Content.Should().Contain("'X-Request-ID': params.headers.X_Request_ID");
-                endpoint.Content.Should().Contain("'X-Trace-ID': params.headers.X_Trace_ID");
-            }
+            endpoint.Content.Should().MatchRegex("requestHeaders\\.set\\(\\s+\"X-Request-ID\",\\s+String\\(params\\.headers\\.X_Request_ID\\)\\s+\\)");
+            endpoint.Content.Should().MatchRegex("requestHeaders\\.set\\(\\s+\"X-Trace-ID\",\\s+String\\(params\\.headers\\.X_Trace_ID\\)\\s+\\)");
+            endpoint.Content.Should().NotContain("as Record<string, string>) ?? {}");
         }
 
         if (validationLibrary == "zod4")
             parameterSchema.Content.Should().Contain("from \"zod/v4\"");
     }
 
-    /// <summary>Creates a minimal OpenAPI document containing three parameter names that require sanitization.</summary>
-    /// <returns>The OpenAPI document as JSON.</returns>
-    private static string CreateWireNamesDocument() =>
-        """
-        {
-          "openapi": "3.0.3",
-          "info": {
-            "title": "Wire parameter names",
-            "version": "1.0.0"
-          },
-          "paths": {
-            "/widgets/{item-id}": {
-              "get": {
-                "operationId": "getWidget",
-                "tags": ["Wire"],
-                "parameters": [
-                  {
-                    "name": "item-id",
-                    "in": "path",
-                    "required": true,
-                    "schema": { "type": "string" }
-                  },
-                  {
-                    "name": "Paging.Offset",
-                    "in": "query",
-                    "required": true,
-                    "schema": { "type": "integer", "format": "int32" }
-                  },
-                  {
-                    "name": "UserId",
-                    "in": "query",
-                    "required": true,
-                    "schema": { "type": "string", "format": "uuid" }
-                  },
-                  {
-                    "name": "Filter.By",
-                    "in": "query",
-                    "required": false,
-                    "schema": { "type": "string" }
-                  },
-                  {
-                    "name": "X-Request-ID",
-                    "in": "header",
-                    "required": true,
-                    "schema": { "type": "string" }
-                  },
-                  {
-                    "name": "X-Trace-ID",
-                    "in": "header",
-                    "required": false,
-                    "schema": { "type": "string" }
-                  }
-                ],
-                "responses": {
-                  "200": {
-                    "description": "Success",
-                    "content": {
-                      "application/json": {
-                        "schema": { "type": "string" }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-        """;
 }

@@ -1,7 +1,9 @@
+using ValIO.Tests.Fixtures;
 using System.Text.Json;
 using FluentAssertions;
 using NUnit.Framework;
 using ValIO.Core.IR;
+using ValIO.Core.IR.Constraints;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Core.Models;
@@ -80,7 +82,7 @@ public sealed class CSharpOptionsTests
     {
         var descriptor = new CSharpOptionsDescriptor();
         var raw = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
-            """{"propertyAccessor":"Init","useRequired":true,"generateEqualityMembers":false,"useSealed":true}""")!;
+            FixtureFile.ReadJsonCase("Configuration/csharp-options-tests.json", "model-generation"))!;
         var options = descriptor.ParseOptions(raw, out var errors);
         errors.Should().BeEmpty();
         var typed = options.Should().BeOfType<CSharpGenerationOptions>().Subject;
@@ -118,23 +120,61 @@ public sealed class CSharpOptionsTests
     }
 
     /// <summary>Rejects unsupported and malformed options instead of silently ignoring them.</summary>
-    /// <param name="json">The invalid or unimplemented option payload.</param>
-    [TestCase("{\"modelType\":\"Record\"}")]
-    [TestCase("{\"queryParametersStyle\":\"ModelClass\"}")]
-    [TestCase("{\"nullableReferenceTypes\":false}")]
-    [TestCase("{\"nullableActivity\":false}")]
-    [TestCase("{\"clientAccessModifier\":\"Private\"}")]
-    [TestCase("{\"generateEqualityMembers\":\"false\"}")]
-    [TestCase("{\"propertyAccessor\":\"Unknown\"}")]
-    [TestCase("{\"misspelledOption\":true}")]
-    public void UnsupportedOptions_ProduceActionableErrors(string json)
+    /// <param name="caseName">The name of the invalid option fixture.</param>
+    [TestCase("unsupported-model-type")]
+    [TestCase("unsupported-query-style")]
+    [TestCase("unsupported-nullable-references")]
+    [TestCase("unsupported-nullable-activity")]
+    [TestCase("unsupported-access-modifier")]
+    [TestCase("invalid-equality-flag")]
+    [TestCase("invalid-property-accessor")]
+    [TestCase("unknown-option")]
+    public void UnsupportedOptions_ProduceActionableErrors(string caseName)
     {
-        var raw = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json)!;
+        var raw = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(FixtureFile.ReadJsonCase("Configuration/csharp-options-tests.json", caseName))!;
 
         var options = new CSharpOptionsDescriptor().ParseOptions(raw, out var errors);
 
         options.Should().BeNull();
         errors.Should().NotBeEmpty();
+    }
+
+    /// <summary>Checks independent XML settings from profile parsing to attributes on string enums.</summary>
+    /// <param name="xmlEnum">Whether XmlSerializer uses the enum's declared literals.</param>
+    /// <param name="dataContract">Whether DataContractSerializer uses the enum's declared literals.</param>
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void EnumAttributeOptions_AffectOnlyTheirSerializer(bool xmlEnum, bool dataContract)
+    {
+        var raw = new Dictionary<string, JsonElement>
+        {
+            ["generateXmlEnumAttributes"] = JsonSerializer.SerializeToElement(xmlEnum),
+            ["generateDataContractAttributes"] = JsonSerializer.SerializeToElement(dataContract)
+        };
+        var parsed = new CSharpOptionsDescriptor().ParseOptions(raw, out var errors);
+        errors.Should().BeEmpty();
+        var builder = new CSharpAstBuilder(new CSharpNamingConverter(), CSharpDocumentFixture.Context([], []),
+            parsed.Should().BeOfType<CSharpGenerationOptions>().Subject);
+        var renderer = new CSharpAstRenderer();
+        var state = new IrEnum
+        {
+            Name = "State", BaseType = IrEnumBaseType.String,
+            Values = [new IrEnumValue { Name = "InProgress", Value = "in-progress" }]
+        };
+        var code = renderer.Render(builder.BuildCompilationUnit(state));
+        code.Contains("[XmlEnum(\"in-progress\")]", StringComparison.Ordinal).Should().Be(xmlEnum);
+        code.Contains("[DataContract]", StringComparison.Ordinal).Should().Be(dataContract);
+        code.Should().Contain("[EnumMember(Value = \"in-progress\")]").And.Contain("[JsonStringEnumMemberName(\"in-progress\")]");
+
+        var numeric = new IrEnum(state)
+        {
+            BaseType = IrEnumBaseType.Integer,
+            Values = [new IrEnumValue { Name = "Started", Value = 7 }]
+        };
+        renderer.Render(builder.BuildCompilationUnit(numeric)).Should().Contain("Started = 7")
+            .And.NotContain("XmlEnum").And.NotContain("DataContract").And.NotContain("JsonStringEnumMemberName");
     }
 
     /// <summary>Enforces the same unsupported-mode contract for direct AST builder consumers.</summary>
@@ -145,5 +185,37 @@ public sealed class CSharpOptionsTests
             new CSharpGenerationOptions { ModelType = ModelType.Record });
 
         construct.Should().Throw<ArgumentException>().WithMessage("*modelType=Class*");
+    }
+
+    /// <summary>Uses the generated PascalCase member for a schema default and throws when two wire values map to the same CLR name.</summary>
+    [Test]
+    public void PascalCaseEnumMembers_UseTheSameNameForDefaultsAndDetectCollisions()
+    {
+        var raw = new Dictionary<string, JsonElement> { ["pascalCaseEnumMembers"] = JsonSerializer.SerializeToElement(true) };
+        var parsed = new CSharpOptionsDescriptor().ParseOptions(raw, out var errors);
+        errors.Should().BeEmpty();
+        var state = new IrEnum
+        {
+            Name = "State", BaseType = IrEnumBaseType.String,
+            Values = [new IrEnumValue { Name = "player", Value = "player" }]
+        };
+        var model = new IrModel
+        {
+            Name = "Session",
+            Properties = [new IrProperty
+            {
+                Name = "state", OriginalName = "state", IsRequired = false, Type = new IrModelReference { ModelName = "State" },
+                Constraints = new IrPropertyConstraints { DefaultValue = "player" }
+            }]
+        };
+        var builder = new CSharpAstBuilder(new CSharpNamingConverter(), CSharpDocumentFixture.Context([model], [state]),
+            parsed.Should().BeOfType<CSharpGenerationOptions>().Subject);
+        var renderer = new CSharpAstRenderer();
+        renderer.Render(builder.BuildCompilationUnit(model, "Example")).Should().Contain("global::Example.State.Player");
+        renderer.Render(builder.BuildCompilationUnit(state, "Example")).Should().Contain("[JsonStringEnumMemberName(\"player\")]")
+            .And.Contain("    Player");
+        var collision = new IrEnum(state) { Values = [.. state.Values, new IrEnumValue { Name = "Player", Value = "Player" }] };
+        var generate = () => builder.BuildCompilationUnit(collision);
+        generate.Should().Throw<InvalidOperationException>().WithMessage("*'State'*'player'*'Player'*");
     }
 }

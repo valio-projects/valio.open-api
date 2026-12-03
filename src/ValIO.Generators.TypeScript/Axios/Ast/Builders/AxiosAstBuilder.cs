@@ -73,13 +73,27 @@ public class AxiosAstBuilder : AstBuilderBase
     /// </summary>
     /// <param name="operation">The operation whose request is generated.</param>
     /// <param name="paramsSource">The expressions that provide route, query, body, and header values.</param>
+    /// <param name="exactJsonNumbers">Whether exact numeric DTO values require conversion to wire text.</param>
     /// <returns>An Axios configuration AST node preserving OpenAPI wire names.</returns>
     public AxiosConfigNode BuildAxiosConfigWithParams(
         IrOperation operation,
-        AxiosConfigParamsSource paramsSource)
+        AxiosConfigParamsSource paramsSource,
+        bool exactJsonNumbers = false) => BuildAxiosConfigWithParams(operation, paramsSource, exactJsonNumbers, null);
+
+    /// <summary>Builds Axios configuration with an optional URL containing encoded form-style arrays.</summary>
+    /// <param name="operation">The operation whose request is generated.</param>
+    /// <param name="paramsSource">The expressions for route, query, body, and header values.</param>
+    /// <param name="exactJsonNumbers">Whether exact numeric DTO values require conversion to wire text.</param>
+    /// <param name="requestUrl">The URL with form arrays already serialized, when available.</param>
+    /// <returns>An Axios configuration AST node preserving OpenAPI wire names.</returns>
+    internal AxiosConfigNode BuildAxiosConfigWithParams(
+        IrOperation operation,
+        AxiosConfigParamsSource paramsSource,
+        bool exactJsonNumbers,
+        ExpressionNode? requestUrl)
     {
         var method = _httpBuilder.BuildHttpMethod(operation.HttpMethod);
-        var url = BuildUrlWithSource(operation, paramsSource.RouteParamsSource);
+        var url = requestUrl ?? BuildUrlWithSource(operation, paramsSource.RouteParamsSource);
 
         var queryParameters = operation.QueryParameters
             .Select(p => _httpBuilder.BuildQueryParameter(p, _typeBuilder))
@@ -113,10 +127,11 @@ public class AxiosAstBuilder : AstBuilderBase
                     operation.QueryParameters,
                     paramsSource.QueryParamsSource,
                     parameterModel.QueryMayBeUndefined,
-                    omitUndefinedValues: true)));
+                    omitUndefinedValues: true,
+                    exactJsonNumbers)));
         }
 
-        if (paramsSource.HeadersSource != null || operation.RequestBody is { IsFormUrlEncoded: true })
+        if (HasOperationHeaders(operation))
         {
             // Axios expects Record<string, AxiosHeaderValue> or AxiosHeaders. The generated narrow header params
             // interface has no index signature, so cast the remapped wire object to the Axios header type.
@@ -124,7 +139,7 @@ public class AxiosAstBuilder : AstBuilderBase
                 new IdentifierNode("AxiosRequestConfig[\"headers\"]"),
                 isPrimitive: false);
             var wireHeaders = TypeScriptWireParameterObject.BuildHeaders(
-                operation, paramsSource.HeadersSource, parameterModel.HeadersMayBeUndefined);
+                operation, paramsSource.HeadersSource, parameterModel.HeadersMayBeUndefined, exactJsonNumbers: exactJsonNumbers);
             var headersCast = new CastExpressionNode(
                 headersAsAxiosType,
                 wireHeaders,
@@ -157,10 +172,16 @@ public class AxiosAstBuilder : AstBuilderBase
             properties: properties.ToImmutableList());
     }
 
-    /// <summary>Определяет, содержит ли успешный ответ двоичные данные.</summary>
-    /// <param name="response">Задокументированный ответ.</param>
-    /// <returns>Требует ли ответ декодирования двоичных данных.</returns>
-    private static bool IsBinarySuccessResponse(IrResponse response)
+    /// <summary>Identifies when the generated request needs to merge operation headers with caller options.</summary>
+    /// <param name="operation">The operation whose request headers are generated.</param>
+    /// <returns>Whether there are declared headers or a form URL-encoded content type.</returns>
+    internal static bool HasOperationHeaders(IrOperation operation) =>
+        operation.HeaderParameters.Count > 0 || operation.RequestBody is { IsFormUrlEncoded: true };
+
+    /// <summary>Determines whether a successful response returns binary data.</summary>
+    /// <param name="response">The documented HTTP response.</param>
+    /// <returns>Whether the response requires binary decoding.</returns>
+    internal static bool IsBinarySuccessResponse(IrResponse response)
     {
         if (!int.TryParse(response.StatusCode, out var statusCode) || statusCode is < 200 or >= 300)
             return false;

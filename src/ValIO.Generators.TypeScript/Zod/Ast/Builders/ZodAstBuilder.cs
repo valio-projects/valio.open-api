@@ -1,4 +1,6 @@
 using System.Collections.Immutable;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using ValIO.Core.Ast.Builders;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
@@ -24,6 +26,8 @@ public class ZodAstBuilder : AstBuilderBase
     private readonly INamingConverter _namingConverter;
     private readonly Func<IrType, TypeNode> _typeBuilder;
     private readonly bool _useBigInt;
+    /// <summary>Whether primitive schemas receive numeric tokens from the lossless codec.</summary>
+    private readonly bool _exactJsonNumbers;
     private readonly string? _uuidFormat;
 
     /// <summary>
@@ -34,28 +38,34 @@ public class ZodAstBuilder : AstBuilderBase
     /// <param name="typeBuilder">The conversion from an IR type to a TypeScript type node.</param>
     /// <param name="useBigInt">Whether int64 schemas validate bigint values.</param>
     /// <param name="uuidFormat">The selected UUID validation mode.</param>
+    /// <param name="exactJsonNumbers">Whether schemas validate numeric tokens before any floating-point conversion.</param>
     /// <exception cref="ArgumentNullException">A required dependency is null.</exception>
     public ZodAstBuilder(
         IrDocumentContext documentContext,
         INamingConverter namingConverter,
         Func<IrType, TypeNode> typeBuilder,
         bool useBigInt = false,
-        string? uuidFormat = null)
+        string? uuidFormat = null,
+        bool exactJsonNumbers = false)
         : base(documentContext)
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
         _typeBuilder = typeBuilder ?? throw new ArgumentNullException(nameof(typeBuilder));
         _useBigInt = useBigInt;
         _uuidFormat = uuidFormat;
+        _exactJsonNumbers = exactJsonNumbers;
     }
     
     /// <summary>
-    /// Builds a model schema, intersecting sibling properties with composition constraints.
+    /// Builds a scalar, object, or composition schema for a named model.
     /// </summary>
     /// <param name="model">The model being validated.</param>
     /// <returns>The complete model schema.</returns>
     public ZodSchemaNode BuildZodSchemaFromIrModel(IrModel model)
     {
+        if (model.ScalarType is { } scalar)
+            return BuildZodSchemaFromIrType(scalar, model.Name);
+
         if (model.Composition != null && model.Composition.Types.Count > 0)
         {
             switch (model.Composition.Kind)
@@ -248,11 +258,9 @@ public class ZodAstBuilder : AstBuilderBase
         };
     }
     
-    /// <summary>
-    /// Строит ZodEnumNode из IrEnum
-    /// </summary>
-    /// <param name="enumModel">IR enum</param>
-    /// <returns>AST узел Zod enum схемы</returns>
+    /// <summary>Builds an enum schema with literal kinds matching the JSON wire values.</summary>
+    /// <param name="enumModel">The enum whose values constrain the schema.</param>
+    /// <returns>The Zod enum schema node.</returns>
     public ZodEnumNode BuildZodEnum(IrEnum enumModel)
     {
         var values = enumModel.Values.Select(v =>
@@ -260,6 +268,8 @@ public class ZodAstBuilder : AstBuilderBase
             var name = new IdentifierNode(v.Name);
             var value = v.Value switch
             {
+                JsonValue json when json.GetValueKind() == JsonValueKind.Number
+                    => new LiteralExpressionNode(json.ToJsonString(), LiteralKind.Number),
                 string str => new LiteralExpressionNode(str, LiteralKind.String),
                 int i => new LiteralExpressionNode(i, LiteralKind.Number),
                 long l => new LiteralExpressionNode(l, LiteralKind.Number),
@@ -313,7 +323,8 @@ public class ZodAstBuilder : AstBuilderBase
         if (kind is IrPrimitiveKind.File)
             return BuildZodInstanceOf("File");
 
-        return ZodExpressionBuilder.BuildPrimitiveExpression(kind, _useBigInt, constraints, constraintsRef, _uuidFormat, description);
+        return ZodExpressionBuilder.BuildPrimitiveExpression(kind, _useBigInt, constraints, constraintsRef, _uuidFormat, description,
+            exactJsonType: _exactJsonNumbers ? primitiveType : null);
     }
 
     /// <summary>Builds an instance validator matching the generated runtime binary type.</summary>

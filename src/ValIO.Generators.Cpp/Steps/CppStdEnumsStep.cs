@@ -7,6 +7,7 @@ namespace ValIO.Generators.Cpp.Steps;
 /// <summary>
 /// Enum-хедеры std-профиля: Enums/{N}.h — enum class + ToWire/FromWire, без JSON.
 /// </summary>
+/// <param name="renderer">The C++ syntax renderer.</param>
 public sealed class CppStdEnumsStep(ICppAstRenderer renderer) : CppStdStepBase(renderer)
 {
     public override string Name => "cpp-std-enums";

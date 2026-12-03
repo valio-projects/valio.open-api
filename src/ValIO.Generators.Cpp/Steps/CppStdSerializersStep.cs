@@ -8,6 +8,7 @@ namespace ValIO.Generators.Cpp.Steps;
 /// JSON-кодеки std-профиля: Serializers/{N}Json.h/.cpp для моделей и enum'ов —
 /// единственные файлы, которые включают nlohmann и знают wire-имена.
 /// </summary>
+/// <param name="renderer">The C++ syntax renderer.</param>
 public sealed class CppStdSerializersStep(ICppAstRenderer renderer) : CppStdStepBase(renderer)
 {
     /// <inheritdoc />

@@ -34,11 +34,19 @@ public sealed class TypeScriptResultsStep : ICodeGenerationStep
     public bool ShouldExecute(GenerationContext context)
         => context.Configuration.GenerateClients && context.IrDocument.Clients.Count > 0;
 
+    /// <inheritdoc />
     public Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
     {
         var opts = context.PluginOptions as TypeScriptGenerationOptions;
         var astBuilder = new TypeScriptAstBuilder(context.DocumentContext, _namingConverter, opts);
-        var resultsBuilder = new TypeScriptResultsAstBuilder(context.DocumentContext, _namingConverter, astBuilder.BuildType, opts?.ResultTypeSuffix, opts?.ResultTypePrefix);
+        var resultsBuilder = new TypeScriptResultsAstBuilder(context.DocumentContext, _namingConverter, astBuilder.BuildType,
+            opts?.ResultTypeSuffix, opts?.ResultTypePrefix)
+        {
+            IncludeResponseHeaders = opts?.IncludeResponseHeaders == true &&
+                opts.Transports.Any(transport => transport is TypeScriptOptionIds.Transport.Axios
+                    or TypeScriptOptionIds.Transport.Fetch or TypeScriptOptionIds.Transport.Nextjs),
+            StreamBinaryResponses = TypeScriptBinaryResponse.UsesNextJsStreams(opts)
+        };
         var fileOrg = context.Configuration.FileOrganization;
         var clientsPath = fileOrg.ClientsPath ?? "api";
 
@@ -57,9 +65,8 @@ public sealed class TypeScriptResultsStep : ICodeGenerationStep
                     importPath: null,
                     fileOrganization: fileOrg,
                     currentOperationName: operation.MethodName);
-                var content = _renderer.Render(sourceFile);
                 var relativePath = $"{clientsPath}/{fileName}/{fileName}.results.ts";
-                context.GeneratedFiles.Add(new GeneratedFile(relativePath, content));
+                TypeScriptModuleFiles.Emit(context, relativePath, sourceFile, _renderer.Render);
             }
         }
 

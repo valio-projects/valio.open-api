@@ -42,6 +42,9 @@ public sealed class TransportRequestSerializationRegressionTests
         content.Should().Contain("const formData = new FormData();");
         content.Should().MatchRegex("formData\\.append\\(\\s+\"file\",\\s+params\\.form\\.file\\s+\\)");
         content.Should().MatchRegex("formData\\.append\\(\\s+\"metadata\",\\s+JSON\\.stringify\\(params\\.form\\.metadata\\)\\s+\\)");
+        content.Should().MatchRegex("formData\\.append\\(\\s+\"mode\",\\s+String\\(params\\.form\\.mode\\)\\s+\\)");
+        content.Should().Contain("for (const item of params.form.priorities)");
+        content.Should().MatchRegex("formData\\.append\\(\\s+\"priorities\",\\s+String\\(item\\)\\s+\\)");
         content.Should().Contain("for (const item of params.form.tags)");
         content.Should().MatchRegex("formData\\.append\\(\\s+\"tags\",\\s+String\\(item\\)\\s+\\)");
         content.Should().Contain("item !== null");
@@ -103,7 +106,7 @@ public sealed class TransportRequestSerializationRegressionTests
     public async Task HeaderParameters_KeepWireNames(string transport)
     {
         using var harness = new PipelineTestHarness();
-        var document = await PipelineTestHarness.LoadDocumentFromJsonAsync(OpenApiFixture.Read("Transport/wire-headers-3.0.json"));
+        var document = await OpenApiFixture.LoadAsync("Transport/wire-headers-3.0.json");
         var context = await harness.RunAsync(document, new TypeScriptGenerationOptions { Transports = [transport] });
         var endpoint = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith($".{transport}.ts", StringComparison.Ordinal));
 
@@ -111,7 +114,7 @@ public sealed class TransportRequestSerializationRegressionTests
         endpoint.Content.Should().NotContain("headers: params.headers");
     }
 
-    /// <summary>Ensures fetch operations with no response body never invoke the JSON parser.</summary>
+    /// <summary>Verifies that Fetch checks HTTP success for bodyless operations without reading JSON.</summary>
     /// <returns>The asynchronous generation check.</returns>
     [Test]
     public async Task FetchNoContentResponse_DoesNotReadJson()
@@ -120,7 +123,7 @@ public sealed class TransportRequestSerializationRegressionTests
 
         content.Should().Contain("await httpClient(");
         content.Should().NotContain("response.json()");
-        content.Should().NotContain("const response =");
+        content.Should().Contain("!response.ok");
     }
 
     /// <summary>Ensures Next.js uses the native Headers codec and emits a default JSON content type.</summary>
@@ -129,7 +132,7 @@ public sealed class TransportRequestSerializationRegressionTests
     public async Task NextjsJsonRequest_NormalizesCallerHeadersAndSetsContentType()
     {
         using var harness = new PipelineTestHarness();
-        var document = await PipelineTestHarness.LoadDocumentFromJsonAsync(OpenApiFixture.Read("Transport/json-request-3.0.json"));
+        var document = await OpenApiFixture.LoadAsync("Transport/json-request-3.0.json");
         var context = await harness.RunAsync(document, new TypeScriptGenerationOptions { Transports = ["nextjs"] });
         var content = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith(".nextjs.ts", StringComparison.Ordinal)).Content;
 
@@ -310,6 +313,7 @@ public sealed class TransportRequestSerializationRegressionTests
             new IrRequestBody { IsRequired = true, ContentType = "multipart/form-data", Type = new IrModelReference { ModelName = "Derived" } },
             new IdentifierExpressionNode(new IdentifierNode("body")),
             new Dictionary<string, IrModel> { [baseModel.Name] = baseModel, [derived.Name] = derived },
+            ImmutableHashSet<string>.Empty,
             statements);
 
         var content = new TypeScriptAstRenderer().VisitBlock(new BlockNode(statements.ToImmutableList()));
@@ -340,8 +344,7 @@ public sealed class TransportRequestSerializationRegressionTests
     private static async Task<string> GenerateUpload(string transport, bool required, string? validationLibrary = null)
     {
         using var harness = new PipelineTestHarness();
-        var document = await PipelineTestHarness.LoadDocumentFromJsonAsync(OpenApiFixture.Read(
-            required ? "Transport/multipart-required-3.0.json" : "Transport/multipart-optional-3.0.json"));
+        var document = await OpenApiFixture.LoadAsync(required ? "Transport/multipart-required-3.0.json" : "Transport/multipart-optional-3.0.json");
         var context = await harness.RunAsync(document, new TypeScriptGenerationOptions
         {
             Transports = [transport],

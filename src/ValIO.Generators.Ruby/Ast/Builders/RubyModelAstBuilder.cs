@@ -1,5 +1,7 @@
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
+using ValIO.Core.Ast.Nodes.Expressions;
+using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
 using ValIO.Generators.Ruby.Ast.Nodes;
@@ -10,16 +12,8 @@ namespace ValIO.Generators.Ruby.Ast.Builders;
 /// Builds a Ruby <c>class</c> with one <c>attr_accessor</c> per IR property and
 /// an <c>initialize</c> method that takes all attributes as keyword args.
 /// </summary>
-public sealed class RubyModelAstBuilder
+public sealed class RubyModelAstBuilder(INamingConverter namingConverter, RubyIrTypeMapper typeMapper)
 {
-    private readonly INamingConverter _namingConverter;
-    private readonly RubyIrTypeMapper _typeMapper;
-
-    public RubyModelAstBuilder(INamingConverter namingConverter, RubyIrTypeMapper typeMapper)
-    {
-        _namingConverter = namingConverter;
-        _typeMapper = typeMapper;
-    }
 
     public RubyFileNode BuildFile(IrModel model)
     {
@@ -28,8 +22,8 @@ public sealed class RubyModelAstBuilder
 
         foreach (var prop in model.Properties)
         {
-            var snakeName = _namingConverter.ToSnakeCase(prop.Name);
-            var mappedType = _typeMapper.MapType(prop.Type);
+            var snakeName = namingConverter.ToSnakeCase(prop.Name);
+            var mappedType = typeMapper.MapType(prop.Type);
             attributeNames.Add(snakeName);
 
             members.Add(new RubyAttributeNode(
@@ -53,7 +47,7 @@ public sealed class RubyModelAstBuilder
                 body: null));
         }
 
-        var className = _namingConverter.ToPascalCase(model.Name);
+        var className = namingConverter.ToPascalCase(model.Name);
         var classNode = new RubyClassNode(
             new IdentifierNode(className),
             parentClass: null,
@@ -65,21 +59,19 @@ public sealed class RubyModelAstBuilder
         return new RubyFileNode(classes: [classNode]);
     }
 
+    /// <summary>Constructs a model from keyword arguments whose default is nil.</summary>
+    /// <param name="attributeNames">The instance attributes to initialize.</param>
+    /// <returns>The initializer with assignments in declaration order.</returns>
     private static RubyMethodNode BuildInitializer(IReadOnlyList<string> attributeNames)
     {
-        // Use keyword arguments with `nil` default — keeps `initialize` callable
-        // even when only some attributes are known.
-        var parameters = attributeNames.Select(name => $"{name}: nil").ToList();
-
-        var body = new List<string>(attributeNames.Count);
-        foreach (var name in attributeNames)
+        var parameters = attributeNames.Select(name => new ParameterDeclarationNode(new(name), type: null,
+            defaultValue: new LiteralExpressionNode(null, LiteralKind.Null))).ToArray();
+        var assignments = parameters.Select(parameter =>
         {
-            body.Add($"@{name} = {name}");
-        }
-
-        return new RubyMethodNode(
-            new IdentifierNode("initialize"),
-            parameters: parameters,
-            body: body);
+            var value = new IdentifierExpressionNode(parameter.Name);
+            var field = new IdentifierExpressionNode(new IdentifierNode("@" + parameter.Name.Name));
+            return new ExpressionStatementNode(new BinaryExpressionNode(field, BinaryOperator.Assign, value));
+        }).ToArray();
+        return new RubyMethodNode(new("initialize"), parameters, new BlockNode(assignments));
     }
 }

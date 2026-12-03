@@ -93,13 +93,43 @@ valio generate -s ./petstore.yaml -o ./out/cs -l csharp \
 ```
 
 ```csharp
-public sealed record Pet(long Id, string Name);
-public sealed class PetStoreClient(HttpClient http)
+public sealed class Pet
 {
-    public Task<Pet?> GetPetById(long id, CancellationToken ct = default) =>
-        http.GetFromJsonAsync<Pet>($"/pet/{id}", ct);
+    public long Id { get; init; }
+    public required string Name { get; init; }
 }
 ```
+
+To generate PascalCase C# properties with exact JSON field names, set
+`namingConvention.properties` to `PascalCase` in the C# project in `valio.config.json`.
+Every property in that profile carries its original OpenAPI name as `JsonPropertyName`.
+Set `options.strictStringEnums` to `true` for ordinal matching of the declared string enum values.
+Set `options.pascalCaseEnumMembers` to `true` to generate C# members such as `Player` and
+`InProgress` for `"player"` and `"in-progress"`. The option defaults to `false` and applies
+to declarations and model defaults. Generation reports conflicting literals if two would
+produce the same C# identifier.
+For string enums, `options.generateXmlEnumAttributes` emits `[XmlEnum("wire-value")]` for
+`XmlSerializer`. Independently, `options.generateDataContractAttributes` emits `[DataContract]`
+on the enum so `DataContractSerializer` uses its `[EnumMember(Value = "wire-value")]` fields.
+Both options default to `false`. To document individual values, set `x-enum-descriptions`
+on the schema to an object keyed by exact wire literals or to an array in the same order and
+of the same length as `enum`. Each supplied string becomes the member's XML summary in C#.
+The generated client XML documentation includes the operation summary, parameter
+and request-body descriptions, and the successful response description.
+
+Set `options.generateResponseMetadata` to `true` to add a `WithResponse` method beside each
+ordinary client method. `ApiResponse<T>` captures the observed status, normalized media type
+and headers. `TryGetBody<TBody>` reads the typed payload selected by the declared status and JSON
+media type, including an alternate error schema. `IsBodyless` confirms a declared empty response.
+An unconfirmed response still carries its observed metadata.
+
+Metadata methods send once, use paths relative to the injected `HttpClient.BaseAddress`, and apply
+its timeout across headers and body. End a gateway base path with a slash. Configure the client to
+disable redirects if the caller needs to observe redirect statuses. `options.responseMetadataMaxBodyBytes`
+limits decoded UTF-8 JSON to 65,536 bytes by default.
+Use the optional configuration object `options.responseMetadataOperations` to select exact
+operation names and set their individual byte limits. Select a limit that includes the largest
+response accepted by each producer's contract, including a full allowed page.
 
 ## Architecture
 
@@ -148,6 +178,10 @@ ValIO.sln
 ├── packaging/npm/                 — npm wrapper + platform packages
 └── Examples/                      — sample OpenAPI schemas + outputs
 ```
+
+## SignalR
+
+ValIO can generate C# and TypeScript DTOs and clients for ASP.NET Core SignalR. A C# profile can also generate strongly typed hub bases. [SignalR contract and profile examples](docs/SIGNALR_GENERATION.md)
 
 ## Documentation
 
