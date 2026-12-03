@@ -10,7 +10,10 @@ namespace ValIO.Generators.CSharp;
 /// <summary>
 /// Maps IR types to C#-specific AST type nodes.
 /// </summary>
-public sealed class CSharpIrTypeMapper : IIrTypeMapper
+/// <param name="useDateTimeOffset">Whether to preserve time zone offsets for date-time values.</param>
+/// <param name="externalTypes">Existing CLR contracts keyed by generated schema identifier.</param>
+public sealed class CSharpIrTypeMapper(bool useDateTimeOffset = false,
+    IReadOnlyDictionary<string, string>? externalTypes = null) : IIrTypeMapper
 {
     /// <inheritdoc/>
     /// <exception cref="ArgumentNullException">The IR type is null.</exception>
@@ -26,7 +29,8 @@ public sealed class CSharpIrTypeMapper : IIrTypeMapper
             IrDictionaryType dictionary => new DictionaryTypeNode(MapType(dictionary.KeyType), MapType(dictionary.ValueType)),
             IrNullableType nullable => MapNullable(nullable),
             IrOptionalType optional => MapType(optional.InnerType),
-            IrModelReference reference => new SimpleTypeNode(new IdentifierNode(reference.ModelName)),
+            IrModelReference reference => new SimpleTypeNode(new IdentifierNode(
+                externalTypes?.GetValueOrDefault(reference.ModelName) ?? reference.ModelName)),
             IrUnionType { Types.Count: 1 } union => MapType(union.Types[0]),
             IrUnionType => throw new NotSupportedException("C# union values require an explicit result type and JSON converter, which are not implemented."),
             IrIntersectionType { Types.Count: 1 } intersection => MapType(intersection.Types[0]),
@@ -39,7 +43,7 @@ public sealed class CSharpIrTypeMapper : IIrTypeMapper
     /// <summary>Maps the primitive kind once for every C# generation entry point.</summary>
     /// <param name="p">The normalized primitive type.</param>
     /// <returns>The C# type used by model and client builders.</returns>
-    private static TypeNode MapPrimitive(IrPrimitiveType p) => p.PrimitiveKind switch
+    private TypeNode MapPrimitive(IrPrimitiveType p) => p.PrimitiveKind switch
     {
         IrPrimitiveKind.String   => new SimpleTypeNode(new IdentifierNode("string"), isPrimitive: true),
         IrPrimitiveKind.Integer  => new SimpleTypeNode(new IdentifierNode("int"), isPrimitive: true),
@@ -47,7 +51,7 @@ public sealed class CSharpIrTypeMapper : IIrTypeMapper
         IrPrimitiveKind.Number   => new SimpleTypeNode(new IdentifierNode(p.Format == "decimal" ? "decimal" : "double"), isPrimitive: true),
         IrPrimitiveKind.Boolean  => new SimpleTypeNode(new IdentifierNode("bool"), isPrimitive: true),
         IrPrimitiveKind.Date     => new SimpleTypeNode(new IdentifierNode("DateOnly"), isPrimitive: true),
-        IrPrimitiveKind.DateTime => new SimpleTypeNode(new IdentifierNode("DateTime"), isPrimitive: true),
+        IrPrimitiveKind.DateTime => new SimpleTypeNode(new IdentifierNode(useDateTimeOffset ? "DateTimeOffset" : "DateTime"), isPrimitive: true),
         IrPrimitiveKind.Time     => new SimpleTypeNode(new IdentifierNode("TimeOnly"), isPrimitive: true),
         IrPrimitiveKind.Uuid     => new SimpleTypeNode(new IdentifierNode("Guid"), isPrimitive: true),
         IrPrimitiveKind.Binary   => new ArrayTypeNode(new SimpleTypeNode(new IdentifierNode("byte"), isPrimitive: true)),

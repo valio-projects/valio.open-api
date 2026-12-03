@@ -32,7 +32,7 @@ public sealed class CSharpGeneratorPlugin : IGeneratorPlugin
             new CSharpModelsStep(namingConverter, renderer),
             new CSharpEnumsStep(namingConverter, renderer),
             new CSharpClientStep(namingConverter, renderer),
-            new CSharpSignalRStep(renderer),
+            new CSharpSignalRStep(namingConverter, renderer),
         };
         return new CodeGenerationPipeline(steps);
     }

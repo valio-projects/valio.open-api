@@ -1,3 +1,4 @@
+using Microsoft.CodeAnalysis.CSharp;
 using ValIO.Core.Ast.Enums;
 using ValIO.Generators.CSharp.Models;
 
@@ -13,6 +14,18 @@ public sealed class CSharpGenerationOptions
     /// <summary>Gets or sets whether generated reference types use nullable annotations.</summary>
     /// <value>True for the supported nullable-aware generation mode.</value>
     public bool NullableReferenceTypes { get; set; } = true;
+
+    /// <summary>Maps OpenAPI date-time values to a type that preserves the source UTC offset.</summary>
+    /// <value>True to generate DateTimeOffset for date-time values.</value>
+    public bool UseDateTimeOffset { get; set; }
+
+    /// <summary>Names optional HTTP headers supplied by the application's transport.</summary>
+    /// <value>Case-insensitive wire names of headers omitted from generated operation parameters.</value>
+    public IReadOnlyCollection<string> TransportManagedHeaders { get; set; } = [];
+
+    /// <summary>Reuses contract types from assemblies already referenced by the generated client.</summary>
+    /// <value>Generated schema identifiers mapped to fully qualified CLR type names.</value>
+    public IReadOnlyDictionary<string, string> ExternalTypes { get; set; } = new Dictionary<string, string>();
 
     /// <summary>Enables typed ASP.NET Core hub bases for declared SignalR contracts.</summary>
     /// <value>False when only models or clients are required.</value>
@@ -125,6 +138,9 @@ public sealed class CSharpGenerationOptions
             errors.Add("C# responseMetadataMaxBodyBytes must be positive and leave room for one overflow byte.");
         if (GenerateResponseMetadata && ResponseMetadataOperations?.Values.Any(limit => limit is <= 0 or int.MaxValue) == true)
             errors.Add("C# responseMetadataOperations values must be positive byte limits and leave room for one overflow byte.");
+        if (ExternalTypes is null || ExternalTypes.Any(binding => string.IsNullOrWhiteSpace(binding.Key) ||
+            string.IsNullOrWhiteSpace(binding.Value) || SyntaxFactory.ParseTypeName(binding.Value).ContainsDiagnostics))
+            errors.Add("C# externalTypes values must be valid CLR type expressions keyed by schema identifiers.");
         return errors;
     }
 }

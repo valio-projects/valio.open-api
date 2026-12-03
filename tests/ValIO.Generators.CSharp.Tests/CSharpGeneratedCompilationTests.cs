@@ -25,6 +25,81 @@ namespace ValIO.Generators.CSharp.Tests;
 [NonParallelizable]
 public sealed class CSharpGeneratedCompilationTests
 {
+    /// <summary>Compiles nested and direct allOf shapes and preserves every composed JSON member.</summary>
+    /// <returns>The isolated generated compilation and wire round-trip assertions.</returns>
+    [Test]
+    public async Task ObjectAllOf_UsesTypedPropertiesFromEveryMember()
+    {
+        await using var input = new MemoryStream(Encoding.UTF8.GetBytes(OpenApiFixture.Read("CSharp/chessboard-nested-allof.json")));
+        var parsed = await OpenApiDocument.LoadAsync(input, "json");
+        var namingConventions = new NamingConventions { Properties = NamingConvention.PascalCase, ModelSuffix = "Dto" };
+        var context = new GenerationContext
+        {
+            IrDocument = new IrBuilder(new SchemaResolver(parsed.Document!), new NamingConverter())
+                .BuildFromOpenApi(parsed.Document!, affixOptions: new NameAffixOptions { ModelSuffix = namingConventions.ModelSuffix }),
+            Configuration = new GenerationConfiguration { Namespace = "Generated.Contracts", NamingConvention = namingConventions },
+            PluginOptions = new CSharpGenerationOptions { UseRequired = true }
+        };
+        var naming = new CSharpNamingConverter();
+        var renderer = new CSharpAstRenderer();
+        await new CSharpModelsStep(naming, renderer).ExecuteAsync(context);
+        await new CSharpClientStep(naming, renderer).ExecuteAsync(context);
+
+        var directory = Path.Combine(Path.GetTempPath(), "ValIO.CSharp.ObjectAllOf", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            foreach (var file in context.GeneratedFiles)
+                await File.WriteAllTextAsync(Path.Combine(directory, Path.GetFileName(file.RelativePath)), file.Content);
+            await File.WriteAllTextAsync(Path.Combine(directory, "Smoke.csproj"), """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <OutputType>Exe</OutputType>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                    <Nullable>enable</Nullable>
+                    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+                  </PropertyGroup>
+                </Project>
+                """);
+            await File.WriteAllTextAsync(Path.Combine(directory, "NuGet.Config"), "<configuration><packageSources><clear /></packageSources></configuration>");
+            await File.WriteAllTextAsync(Path.Combine(directory, "Program.cs"), """"
+                using System.Text.Json;
+                using Generated.Contracts;
+
+                var response = JsonSerializer.Deserialize<SearchDevelopersResponseDto>(File.ReadAllText("payloads.json"))!;
+                if (response.Entries.Items.Single().DeveloperId != long.MaxValue || response.Entries.Meta.Total != 42)
+                    throw new Exception("The nested allOf lost an inherited or directly declared member.");
+                if (response.History?.Single().Label != "previous" || response.History.Single().Meta.Total != 44)
+                    throw new Exception("The array element lost a sibling of allOf or a referenced member.");
+                using var wire = JsonDocument.Parse(JsonSerializer.Serialize(response));
+                var entries = wire.RootElement.GetProperty("entries");
+                if (entries.GetProperty("meta").GetProperty("total").GetInt32() != 42 ||
+                    entries.GetProperty("items")[0].GetProperty("developerId").GetInt64() != long.MaxValue)
+                    throw new Exception("The generated serialization changed the composed JSON shape.");
+
+                var page = JsonSerializer.Deserialize<ChessboardGetPageResponse200AllOfDto>(entries.GetRawText())!;
+                if (page.Items.Single().DeveloperId != long.MaxValue || page.Meta.Total != 42)
+                    throw new Exception("The response allOf lost a declared member.");
+                try
+                {
+                    JsonSerializer.Deserialize<SearchDevelopersResponseDto>("""{ "entries": { "items": [] } }""");
+                    throw new Exception("The composed model accepted missing required metadata.");
+                }
+                catch (JsonException)
+                {
+                }
+                """");
+
+            var result = await RunGeneratedProject(directory, "Payloads/CSharp/chessboard-nested-allof.json");
+            result.ExitCode.Should().Be(0, "C# must retain every declared object member: {0}", result.Output);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     /// <summary>Accepts quoted numeric model values only where the OpenAPI type explicitly allows strings.</summary>
     /// <returns>The isolated compilation and JSON serialization assertions.</returns>
     [Test]
@@ -148,6 +223,7 @@ public sealed class CSharpGeneratedCompilationTests
                 UseRequired = true,
                 GenerateResponseMetadata = true,
                 ResponseMetadataOperations = new Dictionary<string, int> { ["FindReceipt"] = 256, ["ReadWins"] = 524_288 },
+                TransportManagedHeaders = ["x-request-id", "x-application-key"],
                 StrictStringEnums = true,
                 PascalCaseEnumMembers = true,
                 GenerateTraces = true,
@@ -199,6 +275,7 @@ public sealed class CSharpGeneratedCompilationTests
                 using var handler = new FixtureHandler(id);
                 using var http = new HttpClient(handler) { BaseAddress = new Uri("https://fixture.invalid/private-owner/") };
                 IReceipts client = new Receipts(http);
+                await client.ReadOrdinary("required");
 
                 var found = await client.FindReceiptWithResponse(id);
                 if (found.StatusCode != 200 || found.ContentType != "application/json" || !found.HasBody || found.IsBodyless ||
@@ -268,6 +345,14 @@ public sealed class CSharpGeneratedCompilationTests
                     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
+                        if (request.RequestUri?.AbsolutePath == "/private-owner/api/v1/receipts")
+                        {
+                            if (request.Headers.Contains("X-Request-ID") ||
+                                request.Headers.GetValues("X-Application-Key").Single() != "required")
+                                throw new InvalidOperationException("The generated signature did not distinguish optional transport headers from required headers.");
+                            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+                        }
+
                         if (request.RequestUri?.AbsolutePath == "/private-owner/api/v1/receipts/" + _id + "/wins")
                         {
                             Sends++;
