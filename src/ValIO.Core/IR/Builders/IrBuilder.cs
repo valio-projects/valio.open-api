@@ -701,12 +701,12 @@ public class IrBuilder
             return IrCompositionNormalizer.NormalizeUnion(members, nullable, kind);
         }
 
-        // AllOf -> Intersection (проверяем до проверки Type). Нормализуем: single-element allOf
-        // (паттерн Swashbuckle UseAllOfToExtendReferenceSchemas: {allOf:[{$ref}],nullable:true})
-        // схлопывается в сам тип, sibling nullable восстанавливается как IrNullableType.
+        // A single-reference allOf collapses when it has no sibling object fields.
         if (resolvedSchema.AllOf?.Count > 0)
         {
             var members = resolvedSchema.AllOf.Select(s => BuildType(s, document, propertyContext)).ToList();
+            if (resolvedSchema.Properties is { Count: > 0 })
+                members.Add(BuildAllOfSiblingProperties(resolvedSchema, document, propertyContext));
             var nullable = SchemaAllowsJsonNull(resolvedSchema);
             return IrCompositionNormalizer.NormalizeIntersection(members, nullable);
         }
@@ -825,6 +825,22 @@ public class IrBuilder
         
         var typeStr = resolvedSchema.Type?.ToString() ?? "null";
         throw new InvalidOperationException($"Unknown schema type: {typeStr} — at {_ctx.Describe()}");
+    }
+
+    /// <summary>Retains the object properties declared alongside the allOf keyword in a value schema.</summary>
+    /// <param name="schema">The schema with sibling properties and required names.</param>
+    /// <param name="document">The containing document used to resolve property types.</param>
+    /// <param name="propertyContext">The source property or body context for naming the declaration.</param>
+    /// <returns>A reference to the sibling properties as a separate intersection arm.</returns>
+    private IrModelReference BuildAllOfSiblingProperties(IOpenApiSchema schema, OpenApiDocument document, PropertyContext? propertyContext)
+    {
+        var name = GenerateInlineModelNameFromContext(propertyContext);
+        _inlineModels.Add(name, new IrModel
+        {
+            Name = name,
+            Properties = ExtractProperties(schema, document, name)
+        });
+        return new IrModelReference { ModelName = name };
     }
     
     /// <summary>Reads explicit type and legacy OpenAPI nullable annotations.</summary>

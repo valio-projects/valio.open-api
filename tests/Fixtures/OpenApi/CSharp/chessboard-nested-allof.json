@@ -1,0 +1,107 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Chessboard paging",
+    "version": "1.0"
+  },
+  "paths": {
+    "/developers": {
+      "get": {
+        "operationId": "getDevelopers",
+        "tags": ["Chessboard"],
+        "responses": {
+          "200": {
+            "description": "Typed developers and page metadata",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SearchDevelopersResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/page": {
+      "get": {
+        "operationId": "getPage",
+        "tags": ["Chessboard"],
+        "responses": {
+          "200": {
+            "description": "Direct composed response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/DeveloperPage" },
+                    { "$ref": "#/components/schemas/PagingResult" }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "SearchDevelopersResponse": {
+        "type": "object",
+        "required": ["entries"],
+        "properties": {
+          "entries": {
+            "allOf": [
+              { "$ref": "#/components/schemas/DeveloperPage" },
+              { "$ref": "#/components/schemas/PagingResult" }
+            ]
+          },
+          "history": {
+            "type": "array",
+            "nullable": true,
+            "items": {
+              "allOf": [{ "$ref": "#/components/schemas/PagingResult" }],
+              "required": ["label"],
+              "properties": {
+                "label": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
+      "DeveloperPage": {
+        "type": "object",
+        "allOf": [{ "$ref": "#/components/schemas/PagingResult" }],
+        "required": ["items", "meta"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Developer" }
+          }
+        },
+        "additionalProperties": false
+      },
+      "PagingResult": {
+        "type": "object",
+        "required": ["meta"],
+        "properties": {
+          "meta": { "$ref": "#/components/schemas/PagingMeta" }
+        },
+        "additionalProperties": false
+      },
+      "PagingMeta": {
+        "type": "object",
+        "required": ["total"],
+        "properties": {
+          "total": { "type": "integer" }
+        }
+      },
+      "Developer": {
+        "type": "object",
+        "required": ["developerId"],
+        "properties": {
+          "developerId": { "type": "integer", "format": "int64" }
+        }
+      }
+    }
+  }
+}
