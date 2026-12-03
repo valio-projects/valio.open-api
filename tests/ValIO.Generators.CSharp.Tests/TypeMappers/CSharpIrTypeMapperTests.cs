@@ -54,6 +54,19 @@ public class CSharpIrTypeMapperTests
         type.Name.Name.Should().Be("DateTimeOffset");
     }
 
+    /// <summary>Reuses an external closed generic wherever a mapped schema is referenced.</summary>
+    [Test]
+    public void ExternalTypeBinding_UsesClosedGenericClrType()
+    {
+        const string schemaName = "RestApiSuccessResponseOfShipment";
+        const string clrType = "global::Contracts.RestApiSuccessResponse<global::Generated.Shipment>";
+        var mapper = new CSharpIrTypeMapper(externalTypes: new Dictionary<string, string> { [schemaName] = clrType });
+
+        var type = (SimpleTypeNode)mapper.MapType(new IrModelReference { ModelName = schemaName });
+
+        type.Name.Name.Should().Be(clrType);
+    }
+
     /// <summary>Represents byte arrays structurally so visitors can traverse their element type.</summary>
     /// <param name="kind">The binary schema kind.</param>
     [TestCase(IrPrimitiveKind.Binary)]

@@ -51,7 +51,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
         _options = options ?? new CSharpGenerationOptions();
-        _typeMapper = new CSharpIrTypeMapper(_options.UseDateTimeOffset);
+        _typeMapper = new CSharpIrTypeMapper(_options.UseDateTimeOffset, _options.ExternalTypes);
         var errors = _options.ValidateSupportedFeatures();
         if (errors.Count > 0)
             throw new ArgumentException(string.Join(" ", errors), nameof(options));
@@ -140,7 +140,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var baseTypes = new List<TypeNode>();
         if (inheritance.BaseModelName is { } baseModelName)
         {
-            baseTypes.Add(BuildSimpleType(baseModelName));
+            baseTypes.Add(BuildSimpleType(_options.ExternalTypes.GetValueOrDefault(baseModelName) ?? baseModelName));
         }
 
         var hasDerivedModels = ModelsByName.Values.Any(candidate =>
@@ -1265,9 +1265,10 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                         Convert.ToString(target, CultureInfo.InvariantCulture), StringComparison.Ordinal)
                     : target is not null && NormalizeRawValue(value.Value) is { } enumValue &&
                         ToInvariantIntegerText(enumValue) is { } integer && integer == ToInvariantIntegerText(target));
-            var enumTypeName = string.IsNullOrEmpty(_modelNamespace)
-                ? $"global::{reference.ModelName}"
-                : $"global::{_modelNamespace}.{reference.ModelName}";
+            var enumTypeName = _options.ExternalTypes.GetValueOrDefault(reference.ModelName)
+                ?? (string.IsNullOrEmpty(_modelNamespace)
+                    ? $"global::{reference.ModelName}"
+                    : $"global::{_modelNamespace}.{reference.ModelName}");
             return member is null ? null : new MemberAccessExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode(enumTypeName)), new IdentifierNode(GetEnumMemberName(member)));
         }

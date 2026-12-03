@@ -117,6 +117,10 @@ of the same length as `enum`. Each supplied string becomes the member's XML summ
 The generated client XML documentation includes the operation summary, parameter
 and request-body descriptions, and the successful response description.
 
+Set `options.externalTypes` to map generated schema identifiers to existing CLR types, including
+closed generic types. The mapped declarations are omitted. The target types must be referenced by
+the application and implement the JSON contract of the corresponding schema.
+
 Set `options.generateResponseMetadata` to `true` to add a `WithResponse` method beside each
 ordinary client method. `ApiResponse<T>` captures the observed status, normalized media type
 and headers. `TryGetBody<TBody>` reads the typed payload selected by the declared status and JSON

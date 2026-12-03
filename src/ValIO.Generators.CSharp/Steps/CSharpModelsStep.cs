@@ -48,7 +48,10 @@ public sealed class CSharpModelsStep : ICodeGenerationStep
         };
 
         foreach (var model in document.ModelsInDependencyOrder)
-            AddModelFile(context, builder, model, ns);
+        {
+            if (opts?.ExternalTypes.ContainsKey(model.Name) != true)
+                AddModelFile(context, builder, model, ns);
+        }
 
         if (CSharpClientStep.HasMultipartOperations(context))
             CSharpClientStep.AddMultipartFileType(context, ns);

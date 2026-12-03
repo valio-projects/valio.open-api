@@ -11,7 +11,9 @@ namespace ValIO.Generators.CSharp;
 /// Maps IR types to C#-specific AST type nodes.
 /// </summary>
 /// <param name="useDateTimeOffset">Whether to preserve time zone offsets for date-time values.</param>
-public sealed class CSharpIrTypeMapper(bool useDateTimeOffset = false) : IIrTypeMapper
+/// <param name="externalTypes">Existing CLR contracts keyed by generated schema identifier.</param>
+public sealed class CSharpIrTypeMapper(bool useDateTimeOffset = false,
+    IReadOnlyDictionary<string, string>? externalTypes = null) : IIrTypeMapper
 {
     /// <inheritdoc/>
     /// <exception cref="ArgumentNullException">The IR type is null.</exception>
@@ -27,7 +29,8 @@ public sealed class CSharpIrTypeMapper(bool useDateTimeOffset = false) : IIrType
             IrDictionaryType dictionary => new DictionaryTypeNode(MapType(dictionary.KeyType), MapType(dictionary.ValueType)),
             IrNullableType nullable => MapNullable(nullable),
             IrOptionalType optional => MapType(optional.InnerType),
-            IrModelReference reference => new SimpleTypeNode(new IdentifierNode(reference.ModelName)),
+            IrModelReference reference => new SimpleTypeNode(new IdentifierNode(
+                externalTypes?.GetValueOrDefault(reference.ModelName) ?? reference.ModelName)),
             IrUnionType { Types.Count: 1 } union => MapType(union.Types[0]),
             IrUnionType => throw new NotSupportedException("C# union values require an explicit result type and JSON converter, which are not implemented."),
             IrIntersectionType { Types.Count: 1 } intersection => MapType(intersection.Types[0]),
