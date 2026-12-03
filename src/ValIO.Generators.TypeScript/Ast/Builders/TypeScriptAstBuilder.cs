@@ -1407,19 +1407,16 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         var paramsSource = new Axios.Models.AxiosConfigParamsSource(routeSource, querySource, bodySource, headersSource);
         var axiosBuilder = new Axios.Ast.Builders.AxiosAstBuilder(DocumentContext, _namingConverter, BuildType);
         var formArrays = operation.QueryParameters.Where(TypeScriptQueryString.IsFormArray).ToArray();
-        var axiosOperation = operation;
+        var wireQueryParameters = operation.QueryParameters;
         ExpressionNode? requestUrl = null;
         if (formArrays.Length > 0)
         {
             requestUrl = TypeScriptQueryString.AppendQueryToUrl(new IrOperation(operation) { QueryParameters = formArrays },
                 axiosBuilder.BuildUrlWithSource(operation, routeSource), querySource, ctx.QueryMayBeUndefined, statements);
-            axiosOperation = new IrOperation(operation)
-            {
-                QueryParameters = operation.QueryParameters.Where(parameter => !TypeScriptQueryString.IsFormArray(parameter)).ToArray()
-            };
+            wireQueryParameters = operation.QueryParameters.Where(parameter => !TypeScriptQueryString.IsFormArray(parameter)).ToArray();
         }
-        var configNode = axiosBuilder.BuildAxiosConfigWithParams(axiosOperation, paramsSource,
-            _options?.ExactJsonNumbers == true, requestUrl);
+        var configNode = axiosBuilder.BuildAxiosConfigWithParams(operation, paramsSource,
+            _options?.ExactJsonNumbers == true, requestUrl, wireQueryParameters);
 
         // Используем unknown — не добавляем импорт модели body, работаем с params
         var bodyTypeNode = new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true);
