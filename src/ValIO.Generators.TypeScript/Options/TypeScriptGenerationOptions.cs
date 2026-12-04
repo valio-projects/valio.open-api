@@ -74,6 +74,14 @@ public sealed class TypeScriptGenerationOptions
     public TypeScriptNextJsOptions? NextJs { get; set; }
 
     /// <summary>
+    /// Options for the TanStack Query (React) hook wrapper. Parsed by <see cref="TypeScriptOptionsDescriptor"/>
+    /// from the nested <c>tanstack</c> config object. <see langword="null"/> when the object is absent — the hooks
+    /// are then generated exactly as before the object existed.
+    /// </summary>
+    /// <seealso cref="TypeScriptTanStackOptions"/>
+    public TypeScriptTanStackOptions? TanStack { get; set; }
+
+    /// <summary>
     /// How <c>Guid</c>/<c>Uuid</c> fields are validated in generated schemas:
     /// <c>guid</c> (default — built-in uuid validator), <c>string</c> (no refinement), or
     /// <c>regex</c> (shared format-regex constant). Normalised by
@@ -118,4 +126,33 @@ public sealed class TypeScriptNextJsOptions
     /// <see langword="true"/>.
     /// </summary>
     public bool GenerateRevalidateHelpers { get; set; } = true;
+}
+
+/// <summary>
+/// Options for the TanStack Query (React) hook wrapper. Mirrors the <c>options.tanstack</c> config object.
+/// </summary>
+/// <remarks>
+/// The generated clients never throw on a non-2xx response: they resolve to the discriminated
+/// <c>{Operation}Results</c> union (<c>{ status, body, isSuccessful, isFailed }</c>). By default the hooks pass that
+/// union through, so TanStack Query sees an HTTP 4xx/5xx as successful data. A result-unwrap function lets the hooks
+/// resolve to the success body instead and reject on failures, so <c>isError</c>, <c>retry</c> and <c>onError</c>
+/// see real request errors.
+/// </remarks>
+public sealed class TypeScriptTanStackOptions
+{
+    /// <summary>
+    /// Module specifier (or file path) exporting the result-unwrap function, e.g. <c>@shared/api/valio.ts</c>.
+    /// A trailing <c>.ts</c>/<c>.tsx</c> extension is stripped when the import is emitted.
+    /// </summary>
+    /// <remarks>Must be set together with <see cref="ResultUnwrapName"/>.</remarks>
+    public string? ResultUnwrapPath { get; set; }
+
+    /// <summary>
+    /// Name of the exported result-unwrap function, imported as a named export. The function receives the
+    /// operation's result union and must return the body of a successful (2xx) variant or throw for a failure, e.g.
+    /// <c>&lt;TResult extends { isSuccessful: boolean; body: unknown }&gt;(result: TResult) =&gt;
+    /// Extract&lt;TResult, { isSuccessful: true }&gt;["body"]</c>.
+    /// </summary>
+    /// <remarks>Must be set together with <see cref="ResultUnwrapPath"/>.</remarks>
+    public string? ResultUnwrapName { get; set; }
 }

@@ -52,7 +52,8 @@ public sealed class TanStackQueryStep : ICodeGenerationStep
             astBuilder.BuildType,
             clientSuffix,
             opts?.ResultTypeSuffix,
-            opts?.ResultTypePrefix);
+            opts?.ResultTypePrefix,
+            opts?.TanStack);
 
         foreach (var client in context.IrDocument.Clients)
         {

@@ -118,6 +118,54 @@ Both `customInstancePath` and `customInstanceName` are required together —
 supplying only one is a configuration error. When the `axios` object is omitted,
 clients fall back to `import axios from "axios"`.
 
+#### Unwrapping results in TanStack Query hooks
+
+Generated clients never throw on a non-2xx response: they resolve to the
+`{Operation}Results` union (`{ status, body, isSuccessful, isFailed }`), and by
+default the `tanstack-react` hooks pass that union through — TanStack Query then
+treats an HTTP 4xx/5xx as successful data. The optional `tanstack` object names
+a function that turns the union into the success body or throws:
+
+```json
+{
+  "options": {
+    "transports": ["axios"],
+    "queryWrapper": "tanstack-react",
+    "tanstack": {
+      "resultUnwrapPath": "@shared/api/valio.ts",
+      "resultUnwrapName": "unwrapValioResult"
+    }
+  }
+}
+```
+
+Each generated `*.query.ts` then imports the function as a **named** export
+(the `.ts`/`.tsx` extension is stripped) and finishes every `queryFn` (plain and
+infinite) and `mutationFn` with it; `get…QueryOptions` and the prefetch helpers
+inherit it:
+
+```ts
+import { unwrapValioResult } from "@shared/api/valio";
+// ...
+queryFn: (context) => GetUser(params, options?.request, context.signal).then(unwrapValioResult),
+// ...
+export type GetUserQueryResult = Extract<GetUserResults, { isSuccessful: true }>["body"];
+```
+
+The hook data (`TData`) becomes `{Hook}QueryResult` / `{Hook}MutationResult`:
+the union of the bodies of the successful variants (a documented body-less 2xx
+such as `204` contributes `undefined`). The error type stays `Error`. The function
+must accept the result union and return the success body or throw, e.g.
+`<T extends { isSuccessful: boolean; body: unknown }>(result: T) => Extract<T, { isSuccessful: true }>["body"]`.
+
+- Both keys are required together; supplying only one is a configuration error
+  and leaves the output unchanged.
+- Only `tanstack-react` implements it; configuring it with another (or no)
+  `queryWrapper` is a configuration error.
+- Operations without any response body have no result union (their client
+  resolves to `void`), so their hooks are generated as before.
+- Without the `tanstack` object the hook files are byte-for-byte unchanged.
+
 When using the **nested** form under `options.typescript` you also have
 access to a richer set of fields parsed by `ConfigTypeScriptOptions`:
 

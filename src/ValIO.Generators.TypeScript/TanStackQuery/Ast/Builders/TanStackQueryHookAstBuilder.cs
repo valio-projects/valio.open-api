@@ -11,6 +11,7 @@ using ValIO.Generators.TypeScript.Ast.Builders;
 using ValIO.Generators.TypeScript.Ast.JsDoc;
 using ValIO.Generators.TypeScript.Ast.Nodes;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
+using ValIO.Generators.TypeScript.Options;
 namespace ValIO.Generators.TypeScript.TanStackQuery.Ast.Builders;
 
 /// <summary>
@@ -26,6 +27,12 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     private readonly bool _hookUsesAxios;
     private readonly string _clientSuffix;
 
+    /// <summary>
+    /// The configured result-unwrap function, or <see langword="null"/> when the hooks pass the client's result
+    /// union through unchanged (the default).
+    /// </summary>
+    private readonly ResultUnwrap? _resultUnwrap;
+
     /// <summary>Creates a TanStackQueryHookAstBuilder for one finalized IR document.</summary>
     /// <param name="documentContext">The shared immutable indexes of the finalized IR document.</param>
     /// <param name="namingConverter">The generated identifier naming policy.</param>
@@ -33,13 +40,19 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     /// <param name="clientSuffix">The selected client transport suffix.</param>
     /// <param name="resultSuffix">The optional operation result type suffix.</param>
     /// <param name="resultPrefix">The optional operation result type prefix.</param>
+    /// <param name="tanStackOptions">
+    /// The <c>tanstack</c> wrapper options. When both <see cref="TypeScriptTanStackOptions.ResultUnwrapPath"/> and
+    /// <see cref="TypeScriptTanStackOptions.ResultUnwrapName"/> are set the hooks resolve to the success body; otherwise
+    /// the output is identical to a builder created without this argument.
+    /// </param>
     /// <exception cref="ArgumentNullException">A required context or collaborator is null.</exception>
     public TanStackQueryHookAstBuilder(IrDocumentContext documentContext,
         INamingConverter namingConverter,
         Func<ValIO.Core.IR.Types.IrType, ValIO.Core.Ast.Nodes.TypeNode> typeBuilder,
         string clientSuffix = "axios",
         string? resultSuffix = null,
-        string? resultPrefix = null)
+        string? resultPrefix = null,
+        TypeScriptTanStackOptions? tanStackOptions = null)
         : base(documentContext)
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
@@ -48,6 +61,33 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         _paramsBuilder = new TypeScriptParamsAstBuilder(documentContext, namingConverter, typeBuilder);
         _resultsBuilder = new TypeScriptResultsAstBuilder(documentContext, namingConverter, typeBuilder, resultSuffix, resultPrefix);
         _typeBuilder = new TanStackQueryTypeBuilder(namingConverter, _hookUsesAxios);
+        _resultUnwrap = ResultUnwrap.From(tanStackOptions);
+    }
+
+    /// <summary>
+    /// A configured result-unwrap function: the import specifier of its module and its exported name.
+    /// </summary>
+    /// <param name="ModuleSpecifier">The normalised import specifier (no <c>.ts</c>/<c>.tsx</c> extension).</param>
+    /// <param name="FunctionName">The exported function name, imported as a named export.</param>
+    private sealed record ResultUnwrap(string ModuleSpecifier, string FunctionName)
+    {
+        /// <summary>
+        /// Creates the unwrap descriptor from the wrapper options.
+        /// </summary>
+        /// <param name="options">The <c>tanstack</c> wrapper options, possibly <see langword="null"/>.</param>
+        /// <returns>
+        /// The descriptor, or <see langword="null"/> unless both the path and the name are set (a half-configured
+        /// option is reported by <see cref="TypeScriptOptionsDescriptor"/> and must not change the output).
+        /// </returns>
+        public static ResultUnwrap? From(TypeScriptTanStackOptions? options)
+        {
+            var path = options?.ResultUnwrapPath;
+            var name = options?.ResultUnwrapName;
+            if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(name))
+                return null;
+
+            return new ResultUnwrap(TypeScriptAstBuilder.NormalizeModuleSpecifier(path), name.Trim());
+        }
     }
 
     /// <summary>
@@ -66,19 +106,84 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
             ? _resultsBuilder.ResultTypeName(operation.MethodName)
             : null;
 
-        var dataType = _typeBuilder.BuildDataType(resultTypeName);
         var variablesType = _typeBuilder.BuildVariablesType(paramsTypeName);
+        var resultShape = BuildResultShape(operation, hookBaseName, resultTypeName, isMutation);
 
-        var imports = BuildImports(operation, operationFileName, hookBaseName, hasParams, paramsTypeName, resultTypeName, isMutation, _clientSuffix, _hookUsesAxios);
+        var imports = BuildImports(operation, operationFileName, hookBaseName, hasParams, paramsTypeName, resultTypeName, isMutation, _clientSuffix, _hookUsesAxios, resultShape.Unwrap);
         var declarations = isMutation
-            ? BuildMutationDeclarations(operation, hookBaseName, hasParams, paramsTypeName, resultTypeName, dataType, variablesType)
-            : BuildQueryDeclarations(operation, hookBaseName, paramsTypeName, hasParams, resultTypeName, dataType);
+            ? BuildMutationDeclarations(operation, hookBaseName, hasParams, paramsTypeName, resultTypeName, resultShape, variablesType)
+            : BuildQueryDeclarations(operation, hookBaseName, paramsTypeName, hasParams, resultTypeName, resultShape);
 
         return new SourceFileNode(imports: imports, declarations: declarations,
             fileDocumentation: TypeScriptDoc.FileHeader(
                 $"{operationFileName}.query.ts",
                 $"endpoints/{operationFileName}",
                 $"TanStack Query (React) hooks for the {operation.MethodName} operation."));
+    }
+
+    /// <summary>
+    /// What a hook file resolves to: the <c>TData</c> type used across the file, the type of the exported
+    /// <c>{Hook}QueryResult</c>/<c>{Hook}MutationResult</c> alias, and how the client call is finished inside
+    /// <c>queryFn</c>/<c>mutationFn</c>.
+    /// </summary>
+    /// <param name="DataType">The <c>TData</c> type node referenced by every options/result type in the file.</param>
+    /// <param name="ResultAliasType">The type assigned to the exported result alias.</param>
+    /// <param name="ResultAliasDocumentation">The alias documentation, or <see langword="null"/> for none.</param>
+    /// <param name="Unwrap">The unwrap function applied to the client result, or <see langword="null"/> for pass-through.</param>
+    /// <param name="FinishClientCall">Turns the raw client call into the <c>queryFn</c>/<c>mutationFn</c> body.</param>
+    private sealed record HookResultShape(
+        TypeNode DataType,
+        TypeNode ResultAliasType,
+        CommentNode? ResultAliasDocumentation,
+        ResultUnwrap? Unwrap,
+        Func<ExpressionNode, ExpressionNode> FinishClientCall);
+
+    /// <summary>
+    /// Decides what the hooks of <paramref name="operation"/> resolve to.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Without a result-unwrap function (the default) the hooks resolve to the client's result union and the client
+    /// call is used as is — the output is byte-for-byte what it was before the option existed.
+    /// </para>
+    /// <para>
+    /// With one, <c>TData</c> becomes the exported result alias, declared as the union of the bodies of the
+    /// successful (2xx) variants of the result union — <c>Extract&lt;{Op}Results, { isSuccessful: true }&gt;["body"]</c>,
+    /// where a documented 2xx response without a body contributes <c>undefined</c> — and the client call is finished
+    /// with <c>.then(unwrap)</c>, so failures reject the query/mutation instead of resolving as data.
+    /// </para>
+    /// <para>
+    /// An operation without any response body has no result union — its client resolves to <c>void</c> — so there is
+    /// nothing to unwrap and its hooks stay unchanged.
+    /// </para>
+    /// </remarks>
+    /// <param name="operation">The operation the hook file wraps.</param>
+    /// <param name="hookBaseName">The PascalCase hook base name.</param>
+    /// <param name="resultTypeName">The result union type name, or <see langword="null"/> when the operation has no response body.</param>
+    /// <param name="isMutation">Whether the hook file is a mutation (drives the alias name).</param>
+    /// <returns>The resolved <see cref="HookResultShape"/>.</returns>
+    private HookResultShape BuildResultShape(IrOperation operation, string hookBaseName, string? resultTypeName, bool isMutation)
+    {
+        if (_resultUnwrap == null || resultTypeName == null)
+        {
+            var passThroughType = _typeBuilder.BuildDataType(resultTypeName);
+            return new HookResultShape(passThroughType, passThroughType, null, null, static clientCall => clientCall);
+        }
+
+        var unwrap = _resultUnwrap;
+        var aliasName = $"{hookBaseName}{(isMutation ? "Mutation" : "Query")}Result";
+        var documentation = new CommentNode(
+            $"Body of a successful (2xx) {operation.MethodName} response: the client result after {unwrap.FunctionName}, which throws on failures.",
+            CommentKind.JSDoc);
+
+        return new HookResultShape(
+            TanStackQueryTypeBuilder.SimpleType(aliasName),
+            new RawTypeNode($"Extract<{resultTypeName}, {{ isSuccessful: true }}>[\"body\"]"),
+            documentation,
+            unwrap,
+            clientCall => new CallExpressionNode(
+                new MemberAccessExpressionNode(clientCall, new IdentifierNode("then")),
+                new ExpressionNode[] { new IdentifierExpressionNode(new IdentifierNode(unwrap.FunctionName)) }.ToImmutableList()));
     }
 
     /// <summary>
@@ -95,12 +200,14 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     /// </remarks>
     /// <param name="operation">The operation the hook wraps.</param>
     /// <param name="operationFileName">The operation's file-name stem, used to build relative import paths.</param>
+    /// <param name="hookBaseName">The PascalCase hook base name, used to name the imported query-key factories.</param>
     /// <param name="hasParams">Whether the operation has request parameters (drives the params import).</param>
     /// <param name="paramsTypeName">The generated params interface name, or <see langword="null"/> when the operation has none.</param>
     /// <param name="resultTypeName">The generated result type name, or <see langword="null"/> when the operation has no response body.</param>
     /// <param name="isMutation">Whether the hook is a mutation (<see langword="true"/>) or a query (<see langword="false"/>).</param>
     /// <param name="clientSuffix">The transport file suffix (e.g. <c>axios</c>) of the client function module to import.</param>
     /// <param name="hookUsesAxios">Whether the hook references <c>AxiosRequestConfig</c> and therefore needs the axios type import.</param>
+    /// <param name="unwrap">The result-unwrap function to import, or <see langword="null"/> when the hooks pass the client result through.</param>
     /// <returns>The ordered list of <see cref="ImportNode"/>s for the hook file.</returns>
     /// <seealso cref="TypeScriptAstRenderer"/>
     private static IReadOnlyList<ImportNode> BuildImports(
@@ -112,7 +219,8 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         string? resultTypeName,
         bool isMutation,
         string clientSuffix,
-        bool hookUsesAxios)
+        bool hookUsesAxios,
+        ResultUnwrap? unwrap)
     {
         // Runtime hook functions — must stay a plain value import.
         var tanstackValues = isMutation
@@ -156,6 +264,9 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
             new(items: new[] { new IdentifierNode(operation.MethodName) }.ToImmutableList(), from: $"./{operationFileName}.{clientSuffix}", kind: ImportKind.Named)
         };
 
+        if (unwrap != null)
+            items.Add(new ImportNode(items: new[] { new IdentifierNode(unwrap.FunctionName) }.ToImmutableList(), from: unwrap.ModuleSpecifier, kind: ImportKind.Named));
+
         // Query key factories live in the shared, framework-agnostic {op}.query-keys.ts so the Next.js transport
         // and the client-side hooks share one cache identity (see TypeScriptQueryKeysAstBuilder).
         if (!isMutation)
@@ -186,8 +297,10 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         string? paramsTypeName,
         bool hasParams,
         string? resultTypeName,
-        TypeNode dataType)
+        HookResultShape resultShape)
     {
+        var dataType = resultShape.DataType;
+
         // get{Hook}QueryKey / get{Hook}InfiniteQueryKey are no longer declared here — they are imported from the
         // shared {op}.query-keys.ts module (see BuildImports and TypeScriptQueryKeysAstBuilder).
         var decls = new List<DeclarationNode>();
@@ -204,9 +317,9 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         var queryOptionsResultType = new IdentifierNode($"Get{hookBaseName}QueryOptionsResult");
         var infiniteQueryOptionsResultType = new IdentifierNode($"Get{hookBaseName}InfiniteQueryOptionsResult");
 
-        decls.Add(BuildGetInfiniteQueryOptionsFn(operation, hookBaseName, paramsType, hasParams, dataType, new IdentifierNode($"get{hookBaseName}InfiniteQueryKey"), new IdentifierNode($"get{hookBaseName}InfiniteQueryOptions"), infiniteQueryOptionsParamsType, infiniteQueryOptionsResultType));
-        decls.Add(BuildGetQueryOptionsFn(operation, hookBaseName, paramsType, hasParams, dataType, new IdentifierNode($"get{hookBaseName}QueryKey"), new IdentifierNode($"get{hookBaseName}QueryOptions"), queryOptionsParamsType, queryOptionsResultType));
-        decls.Add(new TypeAliasDeclarationNode(new IdentifierNode($"{hookBaseName}QueryResult"), dataType));
+        decls.Add(BuildGetInfiniteQueryOptionsFn(operation, hookBaseName, paramsType, hasParams, resultShape, new IdentifierNode($"get{hookBaseName}InfiniteQueryKey"), new IdentifierNode($"get{hookBaseName}InfiniteQueryOptions"), infiniteQueryOptionsParamsType, infiniteQueryOptionsResultType));
+        decls.Add(BuildGetQueryOptionsFn(operation, hookBaseName, paramsType, hasParams, resultShape, new IdentifierNode($"get{hookBaseName}QueryKey"), new IdentifierNode($"get{hookBaseName}QueryOptions"), queryOptionsParamsType, queryOptionsResultType));
+        decls.Add(new TypeAliasDeclarationNode(new IdentifierNode($"{hookBaseName}QueryResult"), resultShape.ResultAliasType, resultShape.ResultAliasDocumentation));
         decls.Add(new TypeAliasDeclarationNode(new IdentifierNode($"{hookBaseName}QueryError"), TanStackQueryTypeBuilder.SimpleType("Error")));
         decls.Add(BuildUseQueryFn(operation, hookBaseName, paramsType, hasParams, queryOptionsParamsType, queryOptionsResultType, dataType));
         decls.Add(BuildUseInfiniteQueryFn(operation, hookBaseName, paramsType, hasParams, infiniteQueryOptionsParamsType, infiniteQueryOptionsResultType, dataType));
@@ -230,7 +343,7 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     /// </param>
     /// <param name="paramsTypeName">The params interface name, or <see langword="null"/> when absent.</param>
     /// <param name="resultTypeName">The result type name, or <see langword="null"/> when the operation has no response body.</param>
-    /// <param name="dataType">The hook's <c>TData</c> type node.</param>
+    /// <param name="resultShape">What the hooks resolve to (the <c>TData</c> type, the result alias and the client-call finish).</param>
     /// <param name="variablesType">The hook's <c>TVariables</c> type node (<c>void</c> when <paramref name="hasParams"/> is <see langword="false"/>).</param>
     /// <returns>The ordered declaration nodes for the mutation hook file.</returns>
     private IReadOnlyList<DeclarationNode> BuildMutationDeclarations(
@@ -239,9 +352,10 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         bool hasParams,
         string? paramsTypeName,
         string? resultTypeName,
-        TypeNode dataType,
+        HookResultShape resultShape,
         TypeNode variablesType)
     {
+        var dataType = resultShape.DataType;
         var decls = new List<DeclarationNode>();
 
         decls.Add(_typeBuilder.BuildMutationOptionsParamsInterface(hookBaseName, dataType, variablesType));
@@ -250,8 +364,8 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         var optionsParamsType = new IdentifierNode($"Get{hookBaseName}MutationOptionsParams");
         var optionsResultType = new IdentifierNode($"Get{hookBaseName}MutationOptionsResult");
 
-        decls.Add(BuildGetMutationOptionsFn(operation, hookBaseName, hasParams, variablesType, optionsParamsType, optionsResultType));
-        decls.Add(new TypeAliasDeclarationNode(new IdentifierNode($"{hookBaseName}MutationResult"), dataType));
+        decls.Add(BuildGetMutationOptionsFn(operation, hookBaseName, hasParams, variablesType, optionsParamsType, optionsResultType, resultShape.FinishClientCall));
+        decls.Add(new TypeAliasDeclarationNode(new IdentifierNode($"{hookBaseName}MutationResult"), resultShape.ResultAliasType, resultShape.ResultAliasDocumentation));
         decls.Add(new TypeAliasDeclarationNode(new IdentifierNode($"{hookBaseName}MutationError"), TanStackQueryTypeBuilder.SimpleType("Error")));
         decls.Add(BuildUseMutationFn(operation, hookBaseName, optionsParamsType, optionsResultType, dataType, variablesType));
         decls.Add(BuildUseIsMutatingFn(operation, hookBaseName));
@@ -264,13 +378,13 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         string hookBaseName,
         TypeNode? paramsType,
         bool hasParams,
-        TypeNode dataType,
+        HookResultShape resultShape,
         IdentifierNode getQueryKeyFnName,
         IdentifierNode getQueryOptionsFnName,
         IdentifierNode optionsParamsType,
         IdentifierNode optionsResultType)
     {
-        return BuildGetQueryOptionsFnInternal(operation, hookBaseName, paramsType, hasParams, dataType, getQueryKeyFnName, getQueryOptionsFnName, optionsParamsType, optionsResultType, isInfinite: true);
+        return BuildGetQueryOptionsFnInternal(operation, hookBaseName, paramsType, hasParams, resultShape, getQueryKeyFnName, getQueryOptionsFnName, optionsParamsType, optionsResultType, isInfinite: true);
     }
 
     private FunctionDeclarationNode BuildGetQueryOptionsFn(
@@ -278,13 +392,13 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         string hookBaseName,
         TypeNode? paramsType,
         bool hasParams,
-        TypeNode dataType,
+        HookResultShape resultShape,
         IdentifierNode getQueryKeyFnName,
         IdentifierNode getQueryOptionsFnName,
         IdentifierNode optionsParamsType,
         IdentifierNode optionsResultType)
     {
-        return BuildGetQueryOptionsFnInternal(operation, hookBaseName, paramsType, hasParams, dataType, getQueryKeyFnName, getQueryOptionsFnName, optionsParamsType, optionsResultType, isInfinite: false);
+        return BuildGetQueryOptionsFnInternal(operation, hookBaseName, paramsType, hasParams, resultShape, getQueryKeyFnName, getQueryOptionsFnName, optionsParamsType, optionsResultType, isInfinite: false);
     }
 
     /// <summary>Exposes a typed page-to-query mapping only on operations that declare query parameters.</summary>
@@ -343,13 +457,14 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         string hookBaseName,
         TypeNode? paramsType,
         bool hasParams,
-        TypeNode dataType,
+        HookResultShape resultShape,
         IdentifierNode getQueryKeyFnName,
         IdentifierNode getQueryOptionsFnName,
         IdentifierNode optionsParamsType,
         IdentifierNode optionsResultType,
         bool isInfinite)
     {
+        var dataType = resultShape.DataType;
         var optionsRef = new IdentifierExpressionNode(new IdentifierNode("options"));
         var queryOptsRef = new MemberAccessExpressionNode(optionsRef, new IdentifierNode("query"), useOptionalChaining: true);
         var queryKeyFromOpts = new MemberAccessExpressionNode(queryOptsRef, new IdentifierNode("queryKey"), useOptionalChaining: true);
@@ -373,9 +488,9 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         apiCallArgs.Add(new MemberAccessExpressionNode(optionsRef, new IdentifierNode("request"), useOptionalChaining: true));
         apiCallArgs.Add(new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("context")), new IdentifierNode("signal")));
 
-        var queryFnExpr = new CallExpressionNode(
+        var queryFnExpr = resultShape.FinishClientCall(new CallExpressionNode(
             new IdentifierExpressionNode(new IdentifierNode(operation.MethodName)),
-            apiCallArgs.ToImmutableList());
+            apiCallArgs.ToImmutableList()));
 
         var contextType = isInfinite
             ? _typeBuilder.BuildQueryFunctionContextForInfiniteType()
@@ -641,6 +756,7 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     /// <param name="variablesType">The <c>TVariables</c> type node (<c>void</c> when <paramref name="hasParams"/> is <see langword="false"/>).</param>
     /// <param name="optionsParamsType">The generated <c>Get…MutationOptionsParams</c> type name.</param>
     /// <param name="optionsResultType">The generated <c>Get…MutationOptionsResult</c> type name.</param>
+    /// <param name="finishClientCall">Turns the raw client call into the <c>mutationFn</c> body (identity unless results are unwrapped).</param>
     /// <returns>The exported <c>get…MutationOptions</c> arrow function declaration.</returns>
     private FunctionDeclarationNode BuildGetMutationOptionsFn(
         IrOperation operation,
@@ -648,7 +764,8 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         bool hasParams,
         TypeNode variablesType,
         IdentifierNode optionsParamsType,
-        IdentifierNode optionsResultType)
+        IdentifierNode optionsResultType,
+        Func<ExpressionNode, ExpressionNode> finishClientCall)
     {
         var mutationKey = new ArrayLiteralExpressionNode(
             new[] { new LiteralExpressionNode(_namingConverter.ToCamelCase(operation.MethodName), LiteralKind.String) }.ToImmutableList());
@@ -670,9 +787,9 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
             };
         var mutationFn = new ArrowFunctionExpressionNode(
             new[] { new ParameterDeclarationNode(new IdentifierNode(variablesParamName), variablesType, isRequired: true), contextParam }.ToImmutableList(),
-            new CallExpressionNode(
+            finishClientCall(new CallExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode(operation.MethodName)),
-                clientCallArgs.ToImmutableList()));
+                clientCallArgs.ToImmutableList())));
 
         // BUG #11 (mutation): spread the caller's mutation options first (onSuccess / onError / retry /
         // onMutate / …); the generated mutationKey/mutationFn are appended afterwards so they win.

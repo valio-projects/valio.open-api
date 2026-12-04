@@ -77,6 +77,19 @@ Combine `transports`, `validation`, and `queryWrapper`. Most React projects in
 `transports` must be set before `queryWrapper` — the wrapper imports the
 transport function, so it can't exist without one.
 
+### Turning HTTP failures into query errors
+
+The clients resolve every response — 4xx/5xx included — to the
+`{Operation}Results` union, so by default a failed request reaches the hook as
+data. With `tanstack-react`, the optional `tanstack.resultUnwrapPath` /
+`tanstack.resultUnwrapName` pair names a function that returns the success body
+or throws; every `queryFn` and `mutationFn` is finished with
+`.then(<resultUnwrapName>)` and the hook data becomes the success body
+(`Extract<{Op}Results, { isSuccessful: true }>["body"]`). `isError`, `retry` and
+`onError` then see real request errors. See the
+[options reference](/configuration/options-reference/#unwrapping-results-in-tanstack-query-hooks)
+for the full contract.
+
 ## Generated file layout
 
 For the [petstore-minimal](https://github.com/valio-projects/valio.open-api/blob/main/docs-site/src/content/docs/_snippets/openapi/petstore-minimal.yaml) OpenAPI input

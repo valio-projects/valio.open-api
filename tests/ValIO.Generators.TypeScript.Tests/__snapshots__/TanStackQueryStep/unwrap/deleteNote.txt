@@ -1,0 +1,82 @@
+/**
+ * @file deleteNote.query.ts
+ * @module endpoints/deleteNote
+ * @description TanStack Query (React) hooks for the deleteNote operation.
+ * @generated
+ * Do not edit by hand — regenerate via ValIO.
+ */
+
+import { useMutation, useIsMutating } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
+import type { UseMutationOptions } from "@tanstack/react-query";
+import type { UseMutationResult } from "@tanstack/react-query";
+import type { MutationFunctionContext } from "@tanstack/react-query";
+import { deleteNote } from "./deleteNote.axios";
+import { unwrapValioResult } from "#api/valio";
+import type { DeleteNoteParams } from "./deleteNote.params";
+import type { DeleteNoteResults } from "./deleteNote.results";
+import type { AxiosRequestConfig } from "axios";
+
+export interface GetDeleteNoteMutationOptionsParams {
+    /**
+     * @optional
+     */
+    mutation?: UseMutationOptions<DeleteNoteMutationResult, Error, DeleteNoteParams>;
+    /**
+     * @optional
+     */
+    request?: AxiosRequestConfig;
+}
+
+export type GetDeleteNoteMutationOptionsResult = UseMutationOptions<DeleteNoteMutationResult, Error, DeleteNoteParams>;
+
+/**
+ * @description Options for useMutation.
+ * @function
+ * @param {GetDeleteNoteMutationOptionsParams} [options]
+ * @returns {GetDeleteNoteMutationOptionsResult}
+ */
+export const getDeleteNoteMutationOptions = (options?: GetDeleteNoteMutationOptionsParams): GetDeleteNoteMutationOptionsResult => {
+    const requestOptions: AxiosRequestConfig | undefined = (options ?? {}).request;
+    const result: GetDeleteNoteMutationOptionsResult = {
+        ...options?.mutation,
+        mutationKey: ["deleteNote"],
+        mutationFn: (variables: DeleteNoteParams, _context: MutationFunctionContext) => deleteNote(
+        variables,
+        requestOptions
+    ).then(unwrapValioResult)
+    };
+    return result;
+};
+
+/**
+ * Body of a successful (2xx) deleteNote response: the client result after unwrapValioResult, which throws on failures.
+ */
+export type DeleteNoteMutationResult = Extract<DeleteNoteResults, { isSuccessful: true }>["body"];
+
+export type DeleteNoteMutationError = Error;
+
+/**
+ * @description Mutation hook.
+ * @function
+ * @param {GetDeleteNoteMutationOptionsParams} [options]
+ * @param {QueryClient} [queryClient]
+ * @returns {UseMutationResult<DeleteNoteMutationResult, Error, DeleteNoteParams>}
+ */
+export const useDeleteNote = (
+    options?: GetDeleteNoteMutationOptionsParams,
+    queryClient?: QueryClient
+): UseMutationResult<DeleteNoteMutationResult, Error, DeleteNoteParams> => {
+    const mutationOptions: GetDeleteNoteMutationOptionsResult = getDeleteNoteMutationOptions(options);
+    return useMutation(
+        mutationOptions,
+        queryClient
+    );
+};
+
+/**
+ * @description Returns true if this mutation is in progress.
+ * @function
+ * @returns {number}
+ */
+export const useIsMutatingDeleteNote = (): number => useIsMutating({ mutationKey: ["deleteNote"] });

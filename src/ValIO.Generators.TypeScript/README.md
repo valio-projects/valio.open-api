@@ -12,7 +12,8 @@ HTTP clients, validation schemas, query-wrapper hooks, and MSW mocks. Every file
 - **Query wrappers:** TanStack Query (React / Vue / Angular / Solid / Svelte), SWR.
 - **Mocks:** Mock Service Worker handlers.
 - **Options:** `transports`, `validation`, `queryWrapper`, `mocks`, `enumFormat`, `resultTypeSuffix`,
-  `uuidFormat`, custom axios instance — see `Options/` and `docs-site/.../configuration/options-reference.md`.
+  `uuidFormat`, custom axios instance, TanStack Query result unwrap (`tanstack.resultUnwrapPath`/`resultUnwrapName`)
+  — see `Options/` and `docs-site/.../configuration/options-reference.md`.
 
 ## Layout
 
