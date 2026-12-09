@@ -124,6 +124,61 @@ public sealed class TransportRuntimeIntegrationTests
         output.Should().Contain(expectedOutput);
     }
 
+    /// <summary>Reads bytes from the generated Fetch download while preserving the other HTTP response readers.</summary>
+    /// <remarks>Full and partial downloads return validated Blob values with their MIME types. A documented rejection remains JSON, and a bodyless response skips decoding.</remarks>
+    /// <param name="exactJsonNumbers">Whether to decode JSON responses with the lossless JSON codec.</param>
+    /// <returns>The generated client's assertions against native Fetch responses.</returns>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FetchDownload_ReadsBinarySuccessWithoutChangingJsonOrNoContent(bool exactJsonNumbers)
+    {
+        // Arrange
+        const string expectedOutput = "Fetch binary response passed";
+        using var harness = new PipelineTestHarness();
+        var document = await OpenApiFixture.LoadAsync("CoreIR/csharp-binary-response-3.0.json");
+        var context = await harness.RunAsync(document, new TypeScriptGenerationOptions
+        {
+            Transports = ["fetch"],
+            IncludeResponseHeaders = true,
+            ExactJsonNumbers = exactJsonNumbers,
+            ValidationLibrary = "zod4",
+        });
+
+        // Act
+        var output = await GeneratedTypeScriptRuntime.Run(context, $$"""
+            const { ReadDocument } = require(path.join(root, 'api', 'readDocument', 'readDocument.fetch.js'));
+            const read = response => ReadDocument({}, undefined, undefined, async () => response);
+            (async () => {
+              for (const [status, mediaType] of [[200, 'application/pdf'], [206, 'application/octet-stream']]) {
+                const bytes = new Uint8Array([0, 255, 1, 128]);
+                const result = await read(new Response(bytes, { status, headers: { 'Content-Type': mediaType } }));
+                assert.equal(result.status, status);
+                assert.equal(result.isSuccessful, true);
+                assert(result.body instanceof Blob);
+                assert.equal(result.body.type, mediaType);
+                assert.deepEqual(new Uint8Array(await result.body.arrayBuffer()), bytes);
+                assert.equal(result.headers['content-type'], mediaType);
+              }
+
+              const problem = { title: 'Document missing' };
+              const missing = await read(new Response(JSON.stringify(problem), {
+                status: 404, headers: { 'Content-Type': 'application/problem+json' }
+              }));
+              assert.equal(missing.status, 404);
+              assert.equal(missing.isFailed, true);
+              assert.deepEqual(missing.body, problem);
+
+              const empty = await read(new Response(null, { status: 204 }));
+              assert.equal(empty.status, 204);
+              assert.equal(empty.body, undefined);
+              console.log({{JsonSerializer.Serialize(expectedOutput)}});
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """, "zod4", "lossless-json");
+
+        // Assert
+        output.Should().Contain(expectedOutput);
+    }
+
     /// <summary>Uses repeated keys for default and explicit explode, and comma delimiters for explode disabled.</summary>
     /// <remarks>Empty, absent, and null arrays emit no query parameter. The Axios case also retains deep-object and escaped string values.</remarks>
     /// <param name="transport">The generated Fetch, Next.js, or Axios URL serializer.</param>

@@ -279,14 +279,27 @@ public partial class TypeScriptAstBuilder
 
         statements.Add(CreateBlankLineStatement());
 
+        var responseRef = Id("response");
         var decodeBody = exactJsonNumbers
-            ? TypeScriptExactJson.DecodeFetchResponse(Id("response"))
-            : new AwaitExpressionNode(new CallExpressionNode(Member(Id("response"), "json"), ImmutableList<ExpressionNode>.Empty));
-        TypeScriptResponseMedia.AddContentTypeGuards(operation, Id("response"),
-            new CallExpressionNode(Member(Member(Id("response"), "headers"), "get"), [Str("content-type")]), statements);
+            ? TypeScriptExactJson.DecodeFetchResponse(responseRef)
+            : new AwaitExpressionNode(new CallExpressionNode(Member(responseRef, "json"), []));
+        var binaryStatuses = operation.Responses
+            .Where(response => TypeScriptBinaryResponse.IsBinarySuccess(operation, response))
+            .Select(response => (ExpressionNode)new LiteralExpressionNode(int.Parse(response.StatusCode), LiteralKind.Number))
+            .ToArray();
+        if (binaryStatuses.Length > 0)
+        {
+            var isBinaryStatus = new CallExpressionNode(
+                Member(new ArrayLiteralExpressionNode(binaryStatuses), "includes"), [Member(responseRef, "status")]);
+            var readBlob = new AwaitExpressionNode(new CallExpressionNode(Member(responseRef, "blob"), []));
+            decodeBody = new ConditionalExpressionNode(isBinaryStatus, readBlob, decodeBody);
+        }
+
+        TypeScriptResponseMedia.AddContentTypeGuards(operation, responseRef,
+            new CallExpressionNode(Member(Member(responseRef, "headers"), "get"), [Str("content-type")]), statements);
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("responseData"), type: null,
-            initializer: TypeScriptResponseBody.ReadFetch(operation, Id("response"), decodeBody)));
+            initializer: TypeScriptResponseBody.ReadFetch(operation, responseRef, decodeBody)));
         statements.Add(CreateBlankLineStatement());
 
         if (useResultType)
