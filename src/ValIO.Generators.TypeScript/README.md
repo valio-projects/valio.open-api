@@ -11,6 +11,8 @@ HTTP clients, validation schemas, query-wrapper hooks, and MSW mocks. Every file
 - **Validation:** Zod 3/4, Valibot, TypeBox.
 - **Query wrappers:** TanStack Query (React / Vue / Angular / Solid / Svelte), SWR.
 - **Mocks:** Mock Service Worker handlers.
+- **SignalR:** Typed hub invocations and subscriptions on an existing Microsoft SignalR connection.
+  The client factory accepts an optional subscriber that validates event arguments and returns a cleanup function.
 - **Options:** `transports`, `validation`, `queryWrapper`, `mocks`, `enumFormat`, `resultTypeSuffix`,
   `uuidFormat`, custom axios instance — see `Options/` and `docs-site/.../configuration/options-reference.md`.
 

@@ -83,6 +83,7 @@ public sealed class SignalRGenerationTests
             .And.Contain("connection.invoke<WireRealtimeResult>( \"SubscribeTicket\", _ticketId )")
             .And.Contain("_message: WireSupportChanged, _attempt: number | null")
             .And.Contain("connection.off( \"SupportChanged\", handler )")
+            .And.Contain("return subscribe( \"SupportChanged\", handler )")
             .And.Contain("WalletChanged: (handler: () => void)");
         files["index.ts"].Should().Contain("./signalr/supportSignalR").And.Contain("./signalr/notificationsSignalR");
         var notifications = Regex.Replace(files["signalr/notificationsSignalR.ts"], @"\s+", " ");
