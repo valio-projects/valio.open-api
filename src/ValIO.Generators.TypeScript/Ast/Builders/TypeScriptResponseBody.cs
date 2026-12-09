@@ -6,13 +6,14 @@ using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Core.IR.Utilities;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
+using static ValIO.Generators.TypeScript.Validation.ValidationAst;
 
 namespace ValIO.Generators.TypeScript.Ast.Builders;
 
 /// <summary>Builds response decoding that respects protocol and documented no-body responses.</summary>
 public static class TypeScriptResponseBody
 {
-    /// <summary>Decodes a declared plain-text string response directly and uses the existing decoder for other payloads.</summary>
+    /// <summary>Decodes declared responses and preserves an undocumented non-JSON HTTP error.</summary>
     /// <param name="operation">The operation whose documented statuses determine how the body is read.</param>
     /// <param name="response">The native Response expression from the fetch transport.</param>
     /// <param name="decoder">The existing JSON decoder, including the exact-number variant when enabled.</param>
@@ -38,15 +39,47 @@ public static class TypeScriptResponseBody
                 textCondition = Or(textCondition, new BinaryExpressionNode(matches, BinaryOperator.LogicalAnd, TypeScriptResponseMedia.Matches(media.Name)));
         }
 
-        if (textCondition is not null)
-        {
-            var textDecoder = new AwaitExpressionNode(new CallExpressionNode(
-                new MemberAccessExpressionNode(response, new IdentifierNode("text")), []));
-            decoder = new ConditionalExpressionNode(textCondition, textDecoder, decoder);
-        }
+        var undocumentedFailure = UndocumentedFailure(operation, response, status);
+        var contentType = Call(Member(Member(response, "headers"), "get"), Str("content-type"));
+        var headerValue = new BinaryExpressionNode(contentType, BinaryOperator.NullishCoalescing, Str(string.Empty));
+        var jsonMedia = new CallExpressionNode(Id("RegExp"),
+            [Str("^(application/json|text/json|[^/;]+/[^;]+[+]json)( *;| *$)"), Str("i")], isNewExpression: true);
+        var isJson = Call(Member(jsonMedia, "test"), headerValue);
+        var isRawError = new BinaryExpressionNode(undocumentedFailure, BinaryOperator.LogicalAnd,
+            new UnaryExpressionNode(UnaryOperator.LogicalNot, isJson));
+
+        var textDecoder = new AwaitExpressionNode(Call(Member(response, "text")));
+        decoder = new ConditionalExpressionNode(Or(textCondition, isRawError), textDecoder, decoder);
+
+        var missingBody = new BinaryExpressionNode(Member(response, "body"), BinaryOperator.Equal,
+            new LiteralExpressionNode(null, LiteralKind.Null));
+        var emptyError = new BinaryExpressionNode(undocumentedFailure, BinaryOperator.LogicalAnd, missingBody);
+        decoder = new ConditionalExpressionNode(emptyError, Id("undefined"), decoder);
 
         return Read(operation, status, decoder);
     }
+
+    /// <summary>Recognizes an HTTP rejection that has no generated status-specific result branch.</summary>
+    /// <param name="operation">The declared operation.</param>
+    /// <param name="response">The native Fetch response.</param>
+    /// <param name="status">Its received status.</param>
+    /// <returns>A condition that leaves documented variants on their existing validation path.</returns>
+    private static ExpressionNode UndocumentedFailure(IrOperation operation, ExpressionNode response, ExpressionNode status)
+    {
+        var notSuccessful = new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "ok"));
+        var known = operation.Responses.Select(variant => variant.StatusCode)
+            .Where(code => int.TryParse(code, out _)).Distinct(StringComparer.Ordinal)
+            .Select(code => (ExpressionNode)new LiteralExpressionNode(int.Parse(code), LiteralKind.Number))
+            .ToArray();
+        if (known.Length == 0)
+            return notSuccessful;
+
+        var matches = Call(Member(new ArrayLiteralExpressionNode(known), "includes"), status);
+        var undocumented = new UnaryExpressionNode(UnaryOperator.LogicalNot, matches);
+        return new BinaryExpressionNode(notSuccessful, BinaryOperator.LogicalAnd, undocumented);
+    }
+
+    private static LiteralExpressionNode Str(string value) => new(value, LiteralKind.String);
 
     /// <summary>Appends a match to an optional condition that has not yet received its first branch.</summary>
     /// <param name="condition">The existing condition, if any.</param>

@@ -2509,16 +2509,16 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         // Success branch: десериализуем в success type и помещаем в промежуточную переменную response
         if (successType != null)
         {
-            var acceptedResponse = successResponses.FirstOrDefault(response => response.StatusCode == "202")
-                ?? successResponses.FirstOrDefault(response => response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
             var emptySuccessStatements = new List<StatementNode>();
-            if (acceptedResponse?.Type is not null)
+            var statusCodeInt = new IdentifierExpressionNode(new IdentifierNode(Local("statusCodeInt")));
+            var requiredBodyStatus = BuildRequiredSuccessBodyCondition(successResponses, statusCodeInt);
+            if (requiredBodyStatus is not null)
             {
-                // A typed acceptance carries the receipt that callers need to continue the operation.
+                var missingBody = _options.RequireSuccessResponseBody
+                    ? "Successful response body is required"
+                    : "Accepted response body is required";
                 emptySuccessStatements.Add(new IfStatementNode(
-                    condition: new BinaryExpressionNode(
-                        new IdentifierExpressionNode(new IdentifierNode(Local("statusCodeInt"))),
-                        BinaryOperator.Equal, new LiteralExpressionNode("202", LiteralKind.Number)),
+                    condition: requiredBodyStatus,
                     thenBlock: new BlockNode([new ThrowStatementNode(BuildApiExceptionCall(
                         requestUri: new IdentifierExpressionNode(new IdentifierNode(Local("requestUri"))),
                         httpMethod: new IdentifierExpressionNode(new IdentifierNode(Local("httpMethod"))),
@@ -2526,12 +2526,12 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                         reasonPhrase: new IdentifierExpressionNode(new IdentifierNode(Local("reasonPhrase"))),
                         version: new IdentifierExpressionNode(new IdentifierNode(Local("version"))),
                         content: new IdentifierExpressionNode(new IdentifierNode(Local("responseContent"))),
-                        message: new LiteralExpressionNode("Accepted response body is required", LiteralKind.String),
+                        message: new LiteralExpressionNode(missingBody, LiteralKind.String),
                         innerException: null))]),
                     elseBlock: null));
             }
 
-            // Preserve the existing empty-success behavior for other response statuses.
+            // A declared bodyless response can share the endpoint with a typed success.
             emptySuccessStatements.Add(new ReturnStatementNode(new DefaultExpressionNode(suppressNullableWarning: true)));
             ifStatements.Add(new IfStatementNode(
                 condition: BuildResponseContentIsEmptyExpression(Local("responseContent")),
@@ -2778,6 +2778,42 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             {
                 new IdentifierExpressionNode(new IdentifierNode(contentName))
             }.ToImmutableList());
+    }
+
+    /// <summary>Matches successful statuses with body contracts while respecting exact bodyless overrides.</summary>
+    /// <param name="responses">The responses projected for the ordinary client.</param>
+    /// <param name="statusCode">The generated local that holds the numeric HTTP status.</param>
+    /// <returns>A condition evaluated inside the existing success branch, or null when no body is required.</returns>
+    private ExpressionNode? BuildRequiredSuccessBodyCondition(IReadOnlyList<IrResponse> responses, ExpressionNode statusCode)
+    {
+        var wildcard = responses.FirstOrDefault(response => response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
+        if (!_options.RequireSuccessResponseBody)
+        {
+            // Preserve the typed receipt rule for clients that use the default response behavior.
+            var accepted = responses.FirstOrDefault(response => response.StatusCode == "202") ?? wildcard;
+            return accepted?.Type is null ? null : Compare("202", BinaryOperator.Equal);
+        }
+
+        var explicitStatuses = responses.Where(response =>
+            !response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
+        if (wildcard?.Type is not null)
+        {
+            var bodyless = explicitStatuses.Where(response => response.Type is null)
+                .Select(response => response.StatusCode).Concat(["204", "205"]).Distinct(StringComparer.Ordinal);
+            return bodyless.Select(status => Compare(status, BinaryOperator.NotEqual))
+                .Aggregate((left, right) => new BinaryExpressionNode(left, BinaryOperator.LogicalAnd, right));
+        }
+
+        ExpressionNode? required = null;
+        foreach (var response in explicitStatuses.Where(response => response.Type is not null))
+        {
+            var matches = Compare(response.StatusCode, BinaryOperator.Equal);
+            required = required is null ? matches : new BinaryExpressionNode(required, BinaryOperator.LogicalOr, matches);
+        }
+        return required;
+
+        ExpressionNode Compare(string status, BinaryOperator comparison) =>
+            new BinaryExpressionNode(statusCode, comparison, new LiteralExpressionNode(status, LiteralKind.Number));
     }
 
     /// <summary>Resolves the JSON or streaming representations that share the generated C# response signature.</summary>

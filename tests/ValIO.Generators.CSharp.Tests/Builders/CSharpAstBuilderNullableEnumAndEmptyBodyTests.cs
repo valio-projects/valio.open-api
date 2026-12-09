@@ -6,6 +6,7 @@ using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Generators.CSharp.Ast.Builders;
 using ValIO.Generators.CSharp.Ast.Renderers;
+using ValIO.Generators.CSharp.Options;
 using ValIO.Generators.CSharp.Services;
 
 namespace ValIO.Generators.CSharp.Tests.Builders;
@@ -142,6 +143,35 @@ public class CSharpAstBuilderNullableEnumAndEmptyBodyTests
         var code = _renderer.Render(_builder.BuildMethod(operation));
 
         code.Should().NotContain("Accepted response body is required").And.Contain("return default!;");
+    }
+
+    /// <summary>Requires a typed success body and preserves explicitly bodyless status responses.</summary>
+    /// <remarks>The generated branch rejects an empty required body and retains the bodyless return path.</remarks>
+    /// <param name="status">An exact or wildcard success with a declared JSON body.</param>
+    /// <param name="condition">The expected comparison for that declaration.</param>
+    [TestCase("200", "statusCodeInt == 200")]
+    [TestCase("201", "statusCodeInt == 201")]
+    [TestCase("2XX", "statusCodeInt != 202 && statusCodeInt != 204 && statusCodeInt != 205")]
+    public void StrictSuccess_RejectsEmptyTypedResponse(string status, string condition)
+    {
+        // Arrange
+        const string requiredBodyMessage = "Successful response body is required";
+        const string emptyReturn = "return default!;";
+        var builder = new CSharpAstBuilder(new CSharpNamingConverter(), CSharpDocumentFixture.Context([], []),
+            new CSharpGenerationOptions { RequireSuccessResponseBody = true });
+        var operation = OperationWith(
+            new IrResponse { StatusCode = status, Type = new IrModelReference { ModelName = "GetItemResponse" } },
+            new IrResponse { StatusCode = "202" },
+            new IrResponse { StatusCode = "204" });
+
+        // Act
+        var method = builder.BuildMethod(operation);
+        var code = _renderer.Render(method);
+
+        // Assert
+        code.Should().Contain(condition);
+        code.Should().Contain(requiredBodyMessage);
+        code.Should().Contain(emptyReturn);
     }
 
     [Test]

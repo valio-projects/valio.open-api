@@ -57,6 +57,73 @@ public sealed class TransportRuntimeIntegrationTests
     /// <summary>Describes bodyless follow-up responses and a separate JSON acceptance receipt.</summary>
     private const string AcceptedResponsesDocument = "Transport/accepted-responses-3.1.json";
 
+    /// <summary>Retains the status and headers of an undocumented downstream error with HTML or no body.</summary>
+    /// <remarks>Fetch and Next return separate 503, 401 and 504 responses with the original status, diagnostic headers and applicable body.</remarks>
+    /// <param name="transport">The generated client transport that reads a native Fetch response.</param>
+    /// <param name="exactJsonNumbers">Whether the documented JSON contract is decoded losslessly.</param>
+    /// <returns>The generated client assertions against the received HTTP response and headers.</returns>
+    [TestCase("fetch", false)]
+    [TestCase("fetch", true)]
+    [TestCase("nextjs", false)]
+    [TestCase("nextjs", true)]
+    public async Task UndocumentedFailure_PreservesStatusHeadersAndRawBody(string transport, bool exactJsonNumbers)
+    {
+        // Arrange
+        const string expectedOutput = "undocumented failure passed";
+        using var harness = new PipelineTestHarness();
+        var document = await OpenApiFixture.LoadAsync("Transport/response-metadata-3.0.json");
+        var context = await harness.RunAsync(document, new TypeScriptGenerationOptions
+        {
+            Transports = [transport],
+            IncludeResponseHeaders = true,
+            ExactJsonNumbers = exactJsonNumbers,
+            ValidationLibrary = "zod4",
+        });
+
+        // Act
+        var output = await GeneratedTypeScriptRuntime.Run(context, $$"""
+            const transport = {{JsonSerializer.Serialize(transport)}};
+            const { readReport } = require(path.join(root, 'api', 'readReport', 'readReport.' + transport + '.js'));
+            (async () => {
+              const requestId = 'report-42';
+              const traceId = 'abcdef';
+              const unavailableStatus = 503;
+              const deniedStatus = 401;
+              const timeoutStatus = 504;
+              const html = '<p>Unavailable</p>';
+              const timeoutBody = { title: 'Gateway timeout' };
+              const read = (status, data, mediaType) => readReport(undefined, undefined, async () =>
+                new Response(data, {
+                  status, headers: { 'Content-Type': mediaType, 'X-Request-ID': requestId, 'X-Trace-ID': traceId }
+                }));
+              const unavailable = await read(unavailableStatus, html, 'text/html');
+              assert.equal(unavailable.isFailed, true);
+              assert.equal(unavailable.status, unavailableStatus);
+              assert.equal(unavailable.body, html);
+              assert.equal(unavailable.headers['x-request-id'], requestId);
+              assert.equal(unavailable.headers['x-trace-id'], traceId);
+
+              const denied = await read(deniedStatus, null, 'application/problem+json');
+              assert.equal(denied.isFailed, true);
+              assert.equal(denied.status, deniedStatus);
+              assert.equal(denied.body, undefined);
+              assert.equal(denied.headers['x-request-id'], requestId);
+              assert.equal(denied.headers['x-trace-id'], traceId);
+
+              const problem = await read(timeoutStatus, JSON.stringify(timeoutBody), 'Application/Problem+JSON; charset=utf-8');
+              assert.equal(problem.isFailed, true);
+              assert.equal(problem.status, timeoutStatus);
+              assert.deepEqual(problem.body, timeoutBody);
+              assert.equal(problem.headers['x-request-id'], requestId);
+              assert.equal(problem.headers['x-trace-id'], traceId);
+              console.log({{JsonSerializer.Serialize(expectedOutput)}});
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """, "zod4", "lossless-json");
+
+        // Assert
+        output.Should().Contain(expectedOutput);
+    }
+
     /// <summary>Uses repeated keys for default and explicit explode, and comma delimiters for explode disabled.</summary>
     /// <remarks>Empty, absent, and null arrays emit no query parameter. The Axios case also retains deep-object and escaped string values.</remarks>
     /// <param name="transport">The generated Fetch, Next.js, or Axios URL serializer.</param>
