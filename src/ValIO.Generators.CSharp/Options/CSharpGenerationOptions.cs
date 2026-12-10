@@ -71,8 +71,8 @@ public sealed class CSharpGenerationOptions
     public bool GenerateInterfaces { get; set; }
 
     /// <summary>Gets or sets whether an empty body violates a declared typed HTTP success response.</summary>
-    /// <value>True to throw an API exception when a successful response with a body schema is empty.</value>
-    public bool RequireSuccessResponseBody { get; set; }
+    /// <value>True by default. False allows an empty typed success except for declared acceptance receipts.</value>
+    public bool RequireSuccessResponseBody { get; set; } = true;
 
     /// <summary>Gets or sets whether clients also expose response metadata methods for each operation.</summary>
     /// <value>True to emit additional WithResponse methods beside the existing body-only methods.</value>

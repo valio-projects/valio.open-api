@@ -17,9 +17,8 @@ namespace ValIO.Generators.CSharp.Tests.Builders;
 ///   nullable (<c>T?</c>): the server may send <c>null</c> for it, and OpenAPI 3.0 cannot put
 ///   <c>nullable</c> next to a <c>$ref</c>, so without this the generated value-type field throws
 ///   <c>JsonException</c> ("The JSON value could not be converted to …");
-/// - an empty response body must not be fed to <c>JsonSerializer.Deserialize</c> (which throws
-///   "The input does not contain any JSON tokens"): empty 2xx returns null, empty non-2xx throws
-///   <c>ApiException</c> with the raw body.
+/// - an absent or malformed required success body must produce a safe <c>ApiException</c>.
+///   An explicitly nullable value and a declared bodyless response can still succeed.
 /// </summary>
 [TestFixture]
 public class CSharpAstBuilderNullableEnumAndEmptyBodyTests
@@ -98,51 +97,155 @@ public class CSharpAstBuilderNullableEnumAndEmptyBodyTests
         Responses = responses,
     };
 
+    /// <summary>Reports a missing required HTTP 200 payload in the default client configuration.</summary>
+    /// <remarks>The successful status is preserved and the invalid payload is omitted.</remarks>
     [Test]
-    public void SuccessBranch_GuardsEmptyBody_ReturnsNullInsteadOfDeserializing()
+    public void DefaultSuccessBranch_RejectsEmptyTypedBody()
     {
+        // Arrange
         var op = OperationWith(new IrResponse
         {
             StatusCode = "200",
             Type = new IrModelReference { ModelName = "GetItemResponse" },
         });
 
+        // Act
         var code = _renderer.Render(_builder.BuildMethod(op));
 
-        // Пустое тело на успехе — не десериализуем, а возвращаем null.
-        code.Should().Contain("if (string.IsNullOrWhiteSpace(responseContent))");
-        code.Should().Contain("return default!;");
+        // Assert
+        code.Should().Contain("if (string.IsNullOrWhiteSpace(responseContent))")
+            .And.Contain("statusCodeInt == 200")
+            .And.Contain("throw new ApiException(requestUri, httpMethod, statusCode, reasonPhrase, version, null, \"Successful response body is required\", null)");
     }
 
     /// <summary>Emits an API exception for an empty acceptance receipt while allowing the documented bodyless 204.</summary>
+    /// <remarks>An empty typed 202 fails even with permissive options. The client can finish a 204 without decoding JSON.</remarks>
     /// <param name="status">The typed contract is declared directly as 202 or applies to 202 through the 2XX range.</param>
     [TestCase("202")]
     [TestCase("2XX")]
     public void TypedAcceptedResponse_RejectsEmptyReceipt(string status)
     {
+        // Arrange
         var operation = OperationWith(
             new IrResponse { StatusCode = status, Type = new IrModelReference { ModelName = "GetItemResponse" } },
             new IrResponse { StatusCode = "204" });
 
-        var code = _renderer.Render(_builder.BuildMethod(operation));
+        var builder = new CSharpAstBuilder(new CSharpNamingConverter(), CSharpDocumentFixture.Context([], []),
+            new CSharpGenerationOptions { RequireSuccessResponseBody = false });
 
+        // Act
+        var code = _renderer.Render(builder.BuildMethod(operation));
+
+        // Assert
         code.Should().Contain("if (string.IsNullOrWhiteSpace(responseContent))")
             .And.Contain("statusCodeInt == 202")
-            .And.Contain("throw new ApiException(requestUri, httpMethod, statusCode, reasonPhrase, version, responseContent, \"Accepted response body is required\", null)")
+            .And.Contain("throw new ApiException(requestUri, httpMethod, statusCode, reasonPhrase, version, null, \"Accepted response body is required\", null)")
             .And.Contain("return default!;");
     }
 
     /// <summary>Returns the default value for a declared bodyless 202 even when the 2XX range has a typed body.</summary>
+    /// <remarks>The exact status takes precedence over the status family and the generated client permits an empty 202.</remarks>
     [Test]
     public void BodylessAcceptedResponse_OverridesTypedWildcard()
     {
+        // Arrange
         var operation = OperationWith(
             new IrResponse { StatusCode = "2XX", Type = new IrModelReference { ModelName = "GetItemResponse" } },
             new IrResponse { StatusCode = "202" });
 
+        // Act
         var code = _renderer.Render(_builder.BuildMethod(operation));
 
-        code.Should().NotContain("Accepted response body is required").And.Contain("return default!;");
+        // Assert
+        code.Should().Contain("statusCodeInt != 202 && statusCodeInt != 204 && statusCodeInt != 205")
+            .And.Contain("return default!;");
+    }
+
+    /// <summary>Allows a missing body only when the projected type declares optional presence.</summary>
+    /// <remarks>The empty response returns the default value without requiring JSON bytes.</remarks>
+    [Test]
+    public void OptionalSuccessResponse_AllowsEmptyPayload()
+    {
+        // Arrange
+        var operation = OperationWith(new IrResponse
+        {
+            StatusCode = "200",
+            Type = new IrOptionalType { InnerType = new IrModelReference { ModelName = "GetItemResponse" } },
+        });
+
+        // Act
+        var code = _renderer.Render(_builder.BuildMethod(operation));
+
+        // Assert
+        code.Should().Contain("Task<GetItemResponse?> GetItem(")
+            .And.Contain("return default!;")
+            .And.Contain("Response deserialization returned null")
+            .And.NotContain("Successful response body is required");
+    }
+
+    /// <summary>Distinguishes a valid JSON null from an absent response body.</summary>
+    /// <remarks>A nullable schema still requires JSON bytes and allows a deserialized null value.</remarks>
+    [Test]
+    public void NullableSuccessResponse_AcceptsJsonNull()
+    {
+        // Arrange
+        var operation = OperationWith(new IrResponse
+        {
+            StatusCode = "200",
+            Type = new IrNullableType { InnerType = new IrModelReference { ModelName = "GetItemResponse" } },
+        });
+
+        // Act
+        var code = _renderer.Render(_builder.BuildMethod(operation));
+
+        // Assert
+        code.Should().Contain("Successful response body is required")
+            .And.NotContain("Response deserialization returned null");
+    }
+
+    /// <summary>Preserves the bodyless protocol contract even when the response has a schema.</summary>
+    /// <remarks>The generated method adds neither a JSON decoder nor a required-body check.</remarks>
+    /// <param name="method">The HTTP request method.</param>
+    /// <param name="status">The bodyless success status or a success status on HEAD.</param>
+    [TestCase("HEAD", "200")]
+    [TestCase("GET", "204")]
+    [TestCase("GET", "205")]
+    public void BodylessProtocolResponse_SkipsPayloadDecoding(string method, string status)
+    {
+        // Arrange
+        var operation = new IrOperation(OperationWith(new IrResponse
+        {
+            StatusCode = status,
+            Type = new IrModelReference { ModelName = "GetItemResponse" },
+        })) { HttpMethod = method };
+
+        // Act
+        var code = _renderer.Render(_builder.BuildMethod(operation));
+
+        // Assert
+        code.Should().NotContain("ReadFromJsonAsync").And.NotContain("Successful response body is required");
+    }
+
+    /// <summary>Reports malformed successful JSON without hiding request cancellation.</summary>
+    /// <remarks>The generated handler preserves the HTTP status and excludes the response body and parser details.</remarks>
+    [Test]
+    public void MalformedSuccessResponse_UsesSafeApiException()
+    {
+        // Arrange
+        var operation = OperationWith(new IrResponse
+        {
+            StatusCode = "200",
+            Type = new IrModelReference { ModelName = "GetItemResponse" },
+        });
+
+        // Act
+        var code = _renderer.Render(_builder.BuildMethod(operation));
+
+        // Assert
+        code.Should().Contain("catch (JsonException)")
+            .And.Contain("ReadFromJsonAsync<GetItemResponse>(JsonSerializerOptions.Default, cancellationToken)")
+            .And.Contain("throw new ApiException(requestUri, httpMethod, statusCode, reasonPhrase, version, null, \"Successful response body is invalid JSON\", null)")
+            .And.NotContain("catch (OperationCanceledException");
     }
 
     /// <summary>Requires a typed success body and preserves explicitly bodyless status responses.</summary>
