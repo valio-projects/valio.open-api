@@ -70,6 +70,10 @@ public sealed class CSharpGenerationOptions
     /// <value>Whether to emit a client interface.</value>
     public bool GenerateInterfaces { get; set; }
 
+    /// <summary>Gets or sets whether an empty body violates a declared typed HTTP success response.</summary>
+    /// <value>True by default. False allows an empty typed success except for declared acceptance receipts.</value>
+    public bool RequireSuccessResponseBody { get; set; } = true;
+
     /// <summary>Gets or sets whether clients also expose response metadata methods for each operation.</summary>
     /// <value>True to emit additional WithResponse methods beside the existing body-only methods.</value>
     public bool GenerateResponseMetadata { get; set; }

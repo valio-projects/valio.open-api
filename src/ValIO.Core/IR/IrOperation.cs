@@ -478,6 +478,7 @@ public sealed class IrResponseMediaType : IEquatable<IrResponseMediaType>
     {
         Name = source.Name;
         Type = source.Type;
+        InlineSchema = source.InlineSchema;
     }
 
     /// <summary>Gets the original media type name.</summary>
@@ -488,18 +489,23 @@ public sealed class IrResponseMediaType : IEquatable<IrResponseMediaType>
     /// <value>The translated payload type, if the source declares a schema.</value>
     public IrType? Type { get; init; }
 
+    /// <summary>Preserves the anonymous declaration before its generated type name is assigned.</summary>
+    /// <value>The original inline schema, or null for a reference or a response without a schema.</value>
+    public OpenApiSchema? InlineSchema { get; init; }
+
     /// <summary>Determines whether another value has the same stored members.</summary>
     /// <param name="other">The instance to compare.</param>
     /// <returns>True when all stored members are equal.</returns>
     public bool Equals(IrResponseMediaType? other) => other is not null
         && EqualityComparer<string>.Default.Equals(Name, other.Name)
-        && EqualityComparer<IrType?>.Default.Equals(Type, other.Type);
+        && EqualityComparer<IrType?>.Default.Equals(Type, other.Type)
+        && EqualityComparer<OpenApiSchema?>.Default.Equals(InlineSchema, other.InlineSchema);
 
     /// <inheritdoc />
     public override bool Equals(object? obj) => obj is IrResponseMediaType other && Equals(other);
 
     /// <inheritdoc />
-    public override int GetHashCode() => HashCode.Combine(Name, Type);
+    public override int GetHashCode() => HashCode.Combine(Name, Type, InlineSchema);
 
     /// <summary>Compares two values for equality.</summary>
     /// <param name="left">The first value.</param>

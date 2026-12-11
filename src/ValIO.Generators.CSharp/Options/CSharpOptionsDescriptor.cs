@@ -78,6 +78,8 @@ public sealed class CSharpOptionsDescriptor : IGeneratorOptionsDescriptor
             Kind: OptionKind.Bool, Group: "SignalR"),
         new("generateInterfaces", "Generate interfaces for HTTP clients.", "false", false,
             Kind: OptionKind.Bool, Group: "Clients"),
+        new("requireSuccessResponseBody", "Reject empty HTTP successes with a required response body schema.", "true", false,
+            Kind: OptionKind.Bool, Group: "Clients"),
         new("generateResponseMetadata", "Emit opt-in WithResponse methods with typed payloads, status, and headers.", "false", false,
             Kind: OptionKind.Bool, Group: "Clients"),
         new("responseMetadataMaxBodyBytes", "Maximum UTF-8 response body read by a WithResponse method.", "65536", false,

@@ -13,23 +13,26 @@ internal static class GeneratedTypeScriptCompiler
     /// <summary>Runs a strict semantic check over every supplied generated source file.</summary>
     /// <param name="files">The actual TypeScript files emitted by the generation pipeline.</param>
     /// <param name="caseName">The scenario included in failure diagnostics.</param>
+    /// <param name="noUncheckedIndexedAccess">Whether array and dictionary lookup types include undefined.</param>
     /// <returns>The successful compiler output, including its version and checked source count.</returns>
-    public static async Task<string> Compile(IReadOnlyList<GeneratedFile> files, string caseName)
+    public static async Task<string> Compile(IReadOnlyList<GeneratedFile> files, string caseName, bool noUncheckedIndexedAccess = false)
     {
         using var workspace = new GeneratedTypeScriptTestWorkspace();
         var sourcePaths = await workspace.WriteSources(files);
-        var output = await workspace.RunNode("compile.cjs", CompilerScript(workspace.Root, workspace.Modules, sourcePaths), caseName);
+        var output = await workspace.RunNode("compile.cjs",
+            CompilerScript(workspace.Root, workspace.Modules, sourcePaths, noUncheckedIndexedAccess), caseName);
         output.Should().Contain("strict compilation passed", "the real compiler must complete its semantic check");
         workspace.MarkSuccessful();
         return output;
     }
 
-    /// <summary>Создаёт программу строгой компиляции с разрешением реальных зависимостей и отдельно закреплённых основных версий Zod.</summary>
-    /// <param name="workspace">Корневой временный каталог сгенерированных исходных файлов.</param>
-    /// <param name="modules">Внешний каталог node_modules с декларациями реальных пакетов.</param>
-    /// <param name="sourcePaths">Пути ко всем сгенерированным исходным файлам TypeScript, включая клиенты, модели, схемы и экспорты.</param>
-    /// <returns>Сценарий Node.js в формате CommonJS, завершающийся ошибкой при любой диагностике компилятора.</returns>
-    private static string CompilerScript(string workspace, string modules, IReadOnlyList<string> sourcePaths) => $$"""
+    /// <summary>Builds a strict compiler program using real package declarations and separately pinned Zod versions.</summary>
+    /// <param name="workspace">The root directory of the generated sources.</param>
+    /// <param name="modules">The external node_modules directory containing dependency declarations.</param>
+    /// <param name="sourcePaths">All emitted sources, including clients, models, schemas and exports.</param>
+    /// <param name="noUncheckedIndexedAccess">Whether to require safe array and dictionary lookups.</param>
+    /// <returns>A CommonJS script that fails on any compiler diagnostic.</returns>
+    private static string CompilerScript(string workspace, string modules, IReadOnlyList<string> sourcePaths, bool noUncheckedIndexedAccess) => $$"""
         const path = require('node:path');
         const modules = {{JsonSerializer.Serialize(modules)}};
         const ts = require(path.join(modules, 'typescript', 'lib', 'typescript.js'));
@@ -37,6 +40,7 @@ internal static class GeneratedTypeScriptCompiler
         const files = {{JsonSerializer.Serialize(sourcePaths)}};
         const options = {
           strict: true,
+          noUncheckedIndexedAccess: {{JsonSerializer.Serialize(noUncheckedIndexedAccess)}},
           noEmit: true,
           target: ts.ScriptTarget.ES2022,
           module: ts.ModuleKind.ESNext,

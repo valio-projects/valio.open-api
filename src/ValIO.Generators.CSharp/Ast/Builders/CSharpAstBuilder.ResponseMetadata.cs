@@ -81,12 +81,15 @@ public partial class CSharpAstBuilder
 
         foreach (var (status, mediaType, bodyType) in MetadataRepresentations(operation))
         {
+            var decodedType = bodyType is not null && (status == -2 || status is >= 200 and < 300)
+                ? success?.Type ?? bodyType
+                : bodyType;
             arguments.Add(new CallExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode("ApiResponseContract")),
                 [
                     new LiteralExpressionNode(status.ToString(CultureInfo.InvariantCulture), LiteralKind.Number),
                     mediaType is null ? new LiteralExpressionNode(null, LiteralKind.Null) : new LiteralExpressionNode(mediaType, LiteralKind.String),
-                    bodyType is null ? new LiteralExpressionNode(null, LiteralKind.Null) : new TypeOfExpressionNode(BuildType(UnwrapNullableOrOptional(bodyType))),
+                    decodedType is null ? new LiteralExpressionNode(null, LiteralKind.Null) : new TypeOfExpressionNode(BuildType(UnwrapNullableOrOptional(decodedType))),
                 ],
                 isNewExpression: true));
         }

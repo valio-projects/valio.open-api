@@ -166,8 +166,9 @@ internal sealed class CSharpSignalRAstBuilder
         var handler = new LambdaExpressionNode(new("arguments"), new CallExpressionNode(Ref("handler"), arguments));
         var subscribe = new CallExpressionNode(ConnectionMember("On"),
             [Literal(notification.Name), new CollectionExpressionNode(binders), handler]);
+        var subscriptionName = $"On{char.ToUpperInvariant(notification.Name[0])}{notification.Name[1..]}";
 
-        return new MethodDeclarationNode(new("On" + notification.Name), Type("global::System.IDisposable"),
+        return new MethodDeclarationNode(new(subscriptionName), Type("global::System.IDisposable"),
             [new(new("handler"), handlerType, documentation: Doc("The callback invoked with the notification arguments."))],
             Return(subscribe), documentation: Doc($"Subscribes to the {notification.Name} notification."))
         {

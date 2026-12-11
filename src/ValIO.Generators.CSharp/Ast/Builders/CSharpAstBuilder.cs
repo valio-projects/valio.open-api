@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.OpenApi;
 using ValIO.Core.Ast.Builders;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
@@ -2509,29 +2510,21 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         // Success branch: десериализуем в success type и помещаем в промежуточную переменную response
         if (successType != null)
         {
-            var acceptedResponse = successResponses.FirstOrDefault(response => response.StatusCode == "202")
-                ?? successResponses.FirstOrDefault(response => response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
             var emptySuccessStatements = new List<StatementNode>();
-            if (acceptedResponse?.Type is not null)
+            var statusCodeInt = new IdentifierExpressionNode(new IdentifierNode(Local("statusCodeInt")));
+            var requiredBodyStatus = BuildRequiredSuccessBodyCondition(successResponses, statusCodeInt);
+            if (requiredBodyStatus is not null)
             {
-                // A typed acceptance carries the receipt that callers need to continue the operation.
+                var missingBody = _options.RequireSuccessResponseBody
+                    ? "Successful response body is required"
+                    : "Accepted response body is required";
                 emptySuccessStatements.Add(new IfStatementNode(
-                    condition: new BinaryExpressionNode(
-                        new IdentifierExpressionNode(new IdentifierNode(Local("statusCodeInt"))),
-                        BinaryOperator.Equal, new LiteralExpressionNode("202", LiteralKind.Number)),
-                    thenBlock: new BlockNode([new ThrowStatementNode(BuildApiExceptionCall(
-                        requestUri: new IdentifierExpressionNode(new IdentifierNode(Local("requestUri"))),
-                        httpMethod: new IdentifierExpressionNode(new IdentifierNode(Local("httpMethod"))),
-                        statusCode: new IdentifierExpressionNode(new IdentifierNode(Local("statusCode"))),
-                        reasonPhrase: new IdentifierExpressionNode(new IdentifierNode(Local("reasonPhrase"))),
-                        version: new IdentifierExpressionNode(new IdentifierNode(Local("version"))),
-                        content: new IdentifierExpressionNode(new IdentifierNode(Local("responseContent"))),
-                        message: new LiteralExpressionNode("Accepted response body is required", LiteralKind.String),
-                        innerException: null))]),
+                    condition: requiredBodyStatus,
+                    thenBlock: new BlockNode([BuildInvalidSuccessBodyThrow(Local, missingBody)]),
                     elseBlock: null));
             }
 
-            // Preserve the existing empty-success behavior for other response statuses.
+            // A declared bodyless response can share the endpoint with a typed success.
             emptySuccessStatements.Add(new ReturnStatementNode(new DefaultExpressionNode(suppressNullableWarning: true)));
             ifStatements.Add(new IfStatementNode(
                 condition: BuildResponseContentIsEmptyExpression(Local("responseContent")),
@@ -2549,46 +2542,27 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 arguments: new ExpressionNode[] { serializerOptions, cancellationTokenParam }.ToImmutableList(),
                 genericTypeArgument: successType);
             
-            // Десериализуем в nullable тип
             var nullableSuccessType = successType is NullableTypeNode ? successType : new NullableTypeNode(successType);
-            
-            // Помещаем десериализацию в промежуточную переменную response
             var responseVar = new VariableDeclarationStatementNode(
                 name: new IdentifierNode(Local("response")),
                 type: nullableSuccessType,
                 initializer: new AwaitExpressionNode(deserializeCall));
-            ifStatements.Add(responseVar);
-            
-            // Проверяем response на null
+
+            var readBodyStatements = new List<StatementNode> { responseVar };
             var responseExpr = new IdentifierExpressionNode(new IdentifierNode(Local("response")));
-            var nullCheck = new BinaryExpressionNode(
-                left: responseExpr,
-                @operator: BinaryOperator.Equal,
-                right: new LiteralExpressionNode("null", LiteralKind.Null));
-            
-            var throwIfNullStatements = new List<StatementNode>();
-            var apiExceptionForNullCtor = BuildApiExceptionCall(
-                requestUri: new IdentifierExpressionNode(new IdentifierNode(Local("requestUri"))),
-                httpMethod: new IdentifierExpressionNode(new IdentifierNode(Local("httpMethod"))),
-                statusCode: new CastExpressionNode(
-                    targetType: new SimpleTypeNode(new IdentifierNode("HttpStatusCode"), isPrimitive: false),
-                    expression: new IdentifierExpressionNode(new IdentifierNode(Local("statusCodeInt")))),
-                reasonPhrase: new IdentifierExpressionNode(new IdentifierNode(Local("reasonPhrase"))),
-                version: new IdentifierExpressionNode(new IdentifierNode(Local("version"))),
-                content: new IdentifierExpressionNode(new IdentifierNode(Local("responseContent"))),
-                message: new LiteralExpressionNode("Response deserialization returned null", LiteralKind.String),
-                innerException: null);
-            throwIfNullStatements.Add(new ThrowStatementNode(apiExceptionForNullCtor));
-            var throwIfNullBlock = new BlockNode(throwIfNullStatements.ToImmutableList());
-            
-            var ifNullCheck = new IfStatementNode(
-                condition: nullCheck,
-                thenBlock: throwIfNullBlock,
-                elseBlock: null);
-            ifStatements.Add(ifNullCheck);
-            
-            var returnStatement = new ReturnStatementNode(new CastExpressionNode(successType, responseExpr));
-            ifStatements.Add(returnStatement);
+            var schemaType = successResponse?.Type is IrOptionalType optional ? optional.InnerType : successResponse?.Type;
+            if (schemaType is not (IrNullableType or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Null }))
+            {
+                readBodyStatements.Add(new IfStatementNode(
+                    condition: new BinaryExpressionNode(responseExpr, BinaryOperator.Equal,
+                        new LiteralExpressionNode("null", LiteralKind.Null)),
+                    thenBlock: new BlockNode([BuildInvalidSuccessBodyThrow(Local, "Response deserialization returned null")])));
+            }
+            readBodyStatements.Add(new ReturnStatementNode(new CastExpressionNode(successType, responseExpr)));
+            ifStatements.Add(new TryCatchStatementNode(
+                new BlockNode(readBodyStatements.ToImmutableList()),
+                [new CatchClauseNode(new BlockNode([BuildInvalidSuccessBodyThrow(Local, "Successful response body is invalid JSON")]),
+                    BuildSimpleType("JsonException"))]));
         }
         else
         {
@@ -2780,6 +2754,61 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             }.ToImmutableList());
     }
 
+    /// <summary>Matches successful statuses with body contracts while respecting exact bodyless overrides.</summary>
+    /// <param name="responses">The responses projected for the ordinary client.</param>
+    /// <param name="statusCode">The generated local that holds the numeric HTTP status.</param>
+    /// <returns>A condition evaluated inside the existing success branch, or null when no body is required.</returns>
+    private ExpressionNode? BuildRequiredSuccessBodyCondition(IReadOnlyList<IrResponse> responses, ExpressionNode statusCode)
+    {
+        var wildcard = responses.FirstOrDefault(response => response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
+        if (!_options.RequireSuccessResponseBody)
+        {
+            // Typed acceptance receipts always require a body, including in permissive mode.
+            var accepted = responses.FirstOrDefault(response => response.StatusCode == "202") ?? wildcard;
+            return RequiresBody(accepted) ? Compare("202", BinaryOperator.Equal) : null;
+        }
+
+        var explicitStatuses = responses.Where(response =>
+            !response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
+        if (RequiresBody(wildcard))
+        {
+            var bodyless = explicitStatuses.Where(response => !RequiresBody(response))
+                .Select(response => response.StatusCode).Concat(["204", "205"]).Distinct(StringComparer.Ordinal);
+            return bodyless.Select(status => Compare(status, BinaryOperator.NotEqual))
+                .Aggregate((left, right) => new BinaryExpressionNode(left, BinaryOperator.LogicalAnd, right));
+        }
+
+        ExpressionNode? required = null;
+        foreach (var response in explicitStatuses.Where(RequiresBody))
+        {
+            var matches = Compare(response.StatusCode, BinaryOperator.Equal);
+            required = required is null ? matches : new BinaryExpressionNode(required, BinaryOperator.LogicalOr, matches);
+        }
+        return required;
+
+        ExpressionNode Compare(string status, BinaryOperator comparison) =>
+            new BinaryExpressionNode(statusCode, comparison, new LiteralExpressionNode(status, LiteralKind.Number));
+    }
+
+    /// <summary>Determines whether an observed response must carry bytes under its selected declaration.</summary>
+    /// <param name="response">An exact or family response declaration.</param>
+    /// <returns>True when the contract declares a body, including a JSON value that may be null.</returns>
+    private static bool RequiresBody(IrResponse? response) => response?.Type is not null and not IrOptionalType;
+
+    /// <summary>Reports a successful response with invalid content without exposing its payload or parser error.</summary>
+    /// <param name="local">The method's allocated local names.</param>
+    /// <param name="message">The constant error message for callers.</param>
+    /// <returns>An API exception that preserves HTTP status and operation context.</returns>
+    private ThrowStatementNode BuildInvalidSuccessBodyThrow(Func<string, string> local, string message) => new(BuildApiExceptionCall(
+        requestUri: new IdentifierExpressionNode(new IdentifierNode(local("requestUri"))),
+        httpMethod: new IdentifierExpressionNode(new IdentifierNode(local("httpMethod"))),
+        statusCode: new IdentifierExpressionNode(new IdentifierNode(local("statusCode"))),
+        reasonPhrase: new IdentifierExpressionNode(new IdentifierNode(local("reasonPhrase"))),
+        version: new IdentifierExpressionNode(new IdentifierNode(local("version"))),
+        content: new LiteralExpressionNode("null", LiteralKind.Null),
+        message: new LiteralExpressionNode(message, LiteralKind.String),
+        innerException: null));
+
     /// <summary>Resolves the JSON or streaming representations that share the generated C# response signature.</summary>
     /// <param name="operation">The operation whose successful responses are exposed by the client.</param>
     /// <returns>Successful statuses with their selected body types and media names.</returns>
@@ -2823,7 +2852,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             }
 
             var type = json[0].Type!;
-            if (typed.Any(media => !IrTypeComparer.AreSemanticallyEqual(type, media.Type, ignorePresence: false)))
+            if (typed.Any(media => !AreCompatibleSuccessTypes(type, media.Type, json[0].InlineSchema, media.InlineSchema)))
             {
                 throw new NotSupportedException(
                     $"C# operation '{operation.MethodName}' has incompatible media schemas for HTTP {response.StatusCode}. An explicit result union is required.");
@@ -2869,12 +2898,39 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     private static IrResponse? SelectSuccessResponse(IReadOnlyList<IrResponse> responses)
     {
         var typed = responses.Where(response => response.Type is not null).ToArray();
-        var selected = typed.FirstOrDefault();
+        var selected = typed.FirstOrDefault(response => response.StatusCode == "200") ?? typed.FirstOrDefault();
         var streaming = IsStreamingResponse(selected);
-        if (typed.Skip(1).Any(response => IsStreamingResponse(response) != streaming ||
-            (!streaming && !IrTypeComparer.AreSemanticallyEqual(selected?.Type, response.Type, ignorePresence: false))))
+        if (selected is not null && typed.Any(response => IsStreamingResponse(response) != streaming ||
+            (!streaming && !AreCompatibleSuccessTypes(selected.Type, response.Type,
+                SelectedInlineResponseSchema(selected), SelectedInlineResponseSchema(response)))))
             throw new NotSupportedException("C# operations with different success body types require an explicit result union, which is not implemented.");
         return selected ?? responses.FirstOrDefault();
+    }
+
+    /// <summary>Resolves the anonymous schema of the selected JSON representation when available.</summary>
+    /// <param name="response">The successful response with its selected type.</param>
+    /// <returns>The original declaration used to generate the response type.</returns>
+    private static OpenApiSchema? SelectedInlineResponseSchema(IrResponse response) => response.MediaTypes
+        .FirstOrDefault(media => ReferenceEquals(media.Type, response.Type) && IsJsonMediaType(media.Name))?.InlineSchema;
+
+    /// <summary>Accepts one C# body type for identical success contracts or repeated anonymous declarations.</summary>
+    /// <param name="left">The first generated type.</param>
+    /// <param name="right">The second generated type.</param>
+    /// <param name="leftInline">The original anonymous declaration for the first type.</param>
+    /// <param name="rightInline">The original anonymous declaration for the second type.</param>
+    /// <returns>Whether both representations can use one CLR body without changing their schema.</returns>
+    private static bool AreCompatibleSuccessTypes(IrType? left, IrType? right, OpenApiSchema? leftInline, OpenApiSchema? rightInline) =>
+        IrTypeComparer.AreSemanticallyEqual(left, right, ignorePresence: false)
+        || leftInline is not null && rightInline is not null && JsonNode.DeepEquals(WriteSchema(leftInline), WriteSchema(rightInline));
+
+    /// <summary>Serializes one anonymous schema without removing requiredness, nullability, or validation keywords.</summary>
+    /// <param name="schema">The original OpenAPI declaration.</param>
+    /// <returns>The schema tree used for order-independent object comparison.</returns>
+    private static JsonNode? WriteSchema(OpenApiSchema schema)
+    {
+        using var output = new StringWriter(CultureInfo.InvariantCulture);
+        schema.SerializeAsV31(new OpenApiJsonWriter(output));
+        return JsonNode.Parse(output.ToString());
     }
 
     /// <summary>Wraps the selected operation result in the appropriate asynchronous C# return type.</summary>
@@ -2885,10 +2941,11 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         if (IsStreamingResponse(successResponse))
             return new GenericTypeNode(new IdentifierNode("Task"), [BuildSimpleType("HttpResponseMessage")]);
 
-        if (successResponse?.Type != null)
+        if (successResponse?.Type is { } type)
         {
-            // Для async методов оборачиваем тип в Task<T>
-            var responseType = BuildType(successResponse.Type);
+            var responseType = BuildType(type);
+            if (type is IrOptionalType && responseType is not NullableTypeNode)
+                responseType = new NullableTypeNode(responseType);
             return new GenericTypeNode(
                 name: new IdentifierNode("Task"),
                 typeArguments: new[] { responseType }.ToImmutableList(),

@@ -179,12 +179,16 @@ internal static partial class SignalRContractReader
     /// <param name="objectNode">The declaration containing the name.</param>
     /// <param name="position">The declaration kind for error reporting.</param>
     /// <returns>The exact contract name.</returns>
+    /// <exception cref="InvalidOperationException">The declaration does not use a valid identifier for its kind.</exception>
     private static string ReadName(JsonObject objectNode, string position)
     {
         var name = GetString(objectNode["name"]);
-        return name is not null && ContractName().IsMatch(name)
+        var isEvent = position == "events";
+        var pattern = isEvent ? EventName() : ContractName();
+        return name is not null && pattern.IsMatch(name)
             ? name
-            : throw Invalid($"{position} requires a PascalCase alphanumeric name");
+            : throw Invalid(isEvent ? "events require an alphanumeric name starting with a letter"
+                : $"{position} requires a PascalCase alphanumeric name");
     }
 
     /// <summary>Extracts a JSON string without coercing numbers or booleans.</summary>
@@ -202,6 +206,11 @@ internal static partial class SignalRContractReader
     /// <returns>The generated contract-name expression.</returns>
     [GeneratedRegex(@"\A[A-Z][a-zA-Z0-9]*\z", RegexOptions.CultureInvariant)]
     private static partial Regex ContractName();
+
+    /// <summary>Matches an ASCII event name while allowing the owner to choose its wire casing.</summary>
+    /// <returns>The generated event-name expression.</returns>
+    [GeneratedRegex(@"\A[a-zA-Z][a-zA-Z0-9]*\z", RegexOptions.CultureInvariant)]
+    private static partial Regex EventName();
 
     /// <summary>Matches an ASCII argument identifier.</summary>
     /// <returns>The generated argument-name expression.</returns>

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using FluentAssertions;
 using NUnit.Framework;
 using ValIO.Tests.Fixtures;
@@ -56,6 +57,184 @@ public sealed class TransportRuntimeIntegrationTests
 
     /// <summary>Describes bodyless follow-up responses and a separate JSON acceptance receipt.</summary>
     private const string AcceptedResponsesDocument = "Transport/accepted-responses-3.1.json";
+
+    /// <summary>Retains the status and headers of failures with documented JSON, fallback HTML, or no body.</summary>
+    /// <remarks>Empty bodies and schema-incompatible failures retain their response metadata.</remarks>
+    /// <param name="transport">The generated client transport that reads a native Fetch response.</param>
+    /// <param name="exactJsonNumbers">Whether the documented JSON contract is decoded losslessly.</param>
+    /// <returns>The generated client assertions against the received HTTP response and headers.</returns>
+    [TestCase("fetch", false)]
+    [TestCase("fetch", true)]
+    [TestCase("nextjs", false)]
+    [TestCase("nextjs", true)]
+    public async Task FetchFailures_PreserveStatusHeadersAndAvailableBody(string transport, bool exactJsonNumbers)
+    {
+        // Arrange
+        const string expectedOutput = "failure response variants passed";
+        using var harness = new PipelineTestHarness();
+        var document = await OpenApiFixture.LoadAsync("Transport/response-metadata-3.0.json");
+        var context = await harness.RunAsync(document, new TypeScriptGenerationOptions
+        {
+            Transports = [transport],
+            IncludeResponseHeaders = true,
+            ExactJsonNumbers = exactJsonNumbers,
+            ValidationLibrary = "zod4",
+        });
+
+        // Act
+        var output = await GeneratedTypeScriptRuntime.Run(context, $$"""
+            const transport = {{JsonSerializer.Serialize(transport)}};
+            const { readReport } = require(path.join(root, 'api', 'readReport', 'readReport.' + transport + '.js'));
+            (async () => {
+              const requestId = 'report-42';
+              const traceId = 'abcdef';
+              const unauthorizedStatus = 401;
+              const unavailableStatus = 503;
+              const deniedStatus = 403;
+              const timeoutStatus = 504;
+              const html = '<p>Unavailable</p>';
+              const timeoutBody = { title: 'Gateway timeout' };
+              const read = (status, data, mediaType, extraHeaders) => readReport(undefined, undefined, async () =>
+                new Response(data, {
+                  status, headers: { ...extraHeaders, 'Content-Type': mediaType, 'X-Request-ID': requestId, 'X-Trace-ID': traceId }
+                }));
+              const unavailable = await read(unavailableStatus, html, 'text/html');
+              assert.equal(unavailable.isFailed, true);
+              assert.equal(unavailable.status, unavailableStatus);
+              assert.equal(unavailable.body, undefined);
+              assert.equal(unavailable.headers['x-request-id'], requestId);
+              assert.equal(unavailable.headers['x-trace-id'], traceId);
+              let discarded = false;
+              const unsolicitedHtml = new ReadableStream({ cancel() { discarded = true; } });
+              assert.equal((await read(unavailableStatus, unsolicitedHtml, 'text/html')).body, undefined);
+              assert.equal(discarded, true);
+
+              const unauthorized = await read(unauthorizedStatus, null, 'application/problem+json');
+              assert.equal(unauthorized.isFailed, true);
+              assert.equal(unauthorized.status, unauthorizedStatus);
+              assert.equal(unauthorized.body, undefined);
+              assert.equal(unauthorized.headers['x-request-id'], requestId);
+
+              const denied = await read(deniedStatus, null, 'application/problem+json');
+              assert.equal(denied.isFailed, true);
+              assert.equal(denied.status, deniedStatus);
+              assert.equal(denied.body, undefined);
+              assert.equal(denied.headers['x-request-id'], requestId);
+              assert.equal(denied.headers['x-trace-id'], traceId);
+              const emptyStream = await read(deniedStatus, '', 'application/problem+json', { 'Content-Length': '0' });
+              assert.equal(emptyStream.status, deniedStatus);
+              assert.equal(emptyStream.body, undefined);
+              assert.equal(emptyStream.headers['x-trace-id'], traceId);
+
+              const typedProblem = { issueCode: 'denied' };
+              const typedDenial = await read(deniedStatus, JSON.stringify(typedProblem), 'application/problem+json');
+              assert.equal(typedDenial.status, deniedStatus);
+              assert.deepEqual(typedDenial.body, typedProblem);
+              const invalidDenial = await read(deniedStatus, '{"issueCode":42}', 'application/problem+json');
+              assert.equal(invalidDenial.isFailed, true);
+              assert.equal(invalidDenial.status, deniedStatus);
+              assert.equal(invalidDenial.body, undefined);
+              assert.equal(invalidDenial.headers['x-request-id'], requestId);
+              assert.equal(invalidDenial.headers['x-trace-id'], traceId);
+              const foreignJson = await read(deniedStatus, JSON.stringify(typedProblem), 'application/json');
+              assert.equal(foreignJson.status, deniedStatus);
+              assert.equal(foreignJson.body, undefined);
+              assert.equal(foreignJson.headers['x-request-id'], requestId);
+              await assert.rejects(read(200, '{"answer":"wrong shape"}', 'application/json'));
+              await assert.rejects(read(200, html, 'text/html'), /HTTP 200 unexpected Content-Type/);
+
+              const problem = await read(timeoutStatus, JSON.stringify(timeoutBody), 'Application/Problem+JSON; charset=utf-8');
+              assert.equal(problem.isFailed, true);
+              assert.equal(problem.status, timeoutStatus);
+              assert.deepEqual(problem.body, timeoutBody);
+              assert.equal(problem.headers['x-request-id'], requestId);
+              assert.equal(problem.headers['x-trace-id'], traceId);
+
+              const brokenBody = (status, error, signal) => readReport(undefined, signal, async () => {
+                const body = new ReadableStream({ start(controller) { controller.error(error); } });
+                return new Response(body, {
+                  status, headers: { 'Content-Type': status === 200 ? 'application/json' : 'application/problem+json',
+                    'X-Request-ID': requestId, 'X-Trace-ID': traceId }
+                });
+              });
+              const interrupted = new TypeError('Fixture response stream was interrupted');
+              for (const status of [unavailableStatus, timeoutStatus]) {
+                const failure = await brokenBody(status, interrupted);
+                assert.equal(failure.isFailed, true);
+                assert.equal(failure.status, status);
+                assert.equal(failure.body, undefined);
+                assert.equal(failure.headers['x-request-id'], requestId);
+                assert.equal(failure.headers['x-trace-id'], traceId);
+              }
+              await assert.rejects(brokenBody(200, interrupted), error => error === interrupted);
+              const cancelled = new AbortController();
+              const reason = new Error('Fixture caller cancelled');
+              cancelled.abort(reason);
+              await assert.rejects(brokenBody(timeoutStatus, reason, cancelled.signal), error => error === reason);
+              const abort = new DOMException('Fixture Fetch cancelled', 'AbortError');
+              await assert.rejects(brokenBody(timeoutStatus, abort), error => error === abort);
+              console.log({{JsonSerializer.Serialize(expectedOutput)}});
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """, "zod4", "lossless-json");
+
+        // Assert
+        output.Should().Contain(expectedOutput);
+    }
+
+    /// <summary>Reads bytes from the generated Fetch download while preserving the other HTTP response readers.</summary>
+    /// <remarks>Full and partial downloads return validated Blob values with their MIME types. A documented rejection remains JSON, and a bodyless response skips decoding.</remarks>
+    /// <param name="exactJsonNumbers">Whether to decode JSON responses with the lossless JSON codec.</param>
+    /// <returns>The generated client's assertions against native Fetch responses.</returns>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FetchDownload_ReadsBinarySuccessWithoutChangingJsonOrNoContent(bool exactJsonNumbers)
+    {
+        // Arrange
+        const string expectedOutput = "Fetch binary response passed";
+        using var harness = new PipelineTestHarness();
+        var document = await OpenApiFixture.LoadAsync("CoreIR/csharp-binary-response-3.0.json");
+        var context = await harness.RunAsync(document, new TypeScriptGenerationOptions
+        {
+            Transports = ["fetch"],
+            IncludeResponseHeaders = true,
+            ExactJsonNumbers = exactJsonNumbers,
+            ValidationLibrary = "zod4",
+        });
+
+        // Act
+        var output = await GeneratedTypeScriptRuntime.Run(context, $$"""
+            const { ReadDocument } = require(path.join(root, 'api', 'readDocument', 'readDocument.fetch.js'));
+            const read = response => ReadDocument({}, undefined, undefined, async () => response);
+            (async () => {
+              for (const [status, mediaType] of [[200, 'application/pdf'], [206, 'application/octet-stream']]) {
+                const bytes = new Uint8Array([0, 255, 1, 128]);
+                const result = await read(new Response(bytes, { status, headers: { 'Content-Type': mediaType } }));
+                assert.equal(result.status, status);
+                assert.equal(result.isSuccessful, true);
+                assert(result.body instanceof Blob);
+                assert.equal(result.body.type, mediaType);
+                assert.deepEqual(new Uint8Array(await result.body.arrayBuffer()), bytes);
+                assert.equal(result.headers['content-type'], mediaType);
+              }
+
+              const problem = { title: 'Document missing' };
+              const missing = await read(new Response(JSON.stringify(problem), {
+                status: 404, headers: { 'Content-Type': 'application/problem+json' }
+              }));
+              assert.equal(missing.status, 404);
+              assert.equal(missing.isFailed, true);
+              assert.deepEqual(missing.body, problem);
+
+              const empty = await read(new Response(null, { status: 204 }));
+              assert.equal(empty.status, 204);
+              assert.equal(empty.body, undefined);
+              console.log({{JsonSerializer.Serialize(expectedOutput)}});
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """, "zod4", "lossless-json");
+
+        // Assert
+        output.Should().Contain(expectedOutput);
+    }
 
     /// <summary>Uses repeated keys for default and explicit explode, and comma delimiters for explode disabled.</summary>
     /// <remarks>Empty, absent, and null arrays emit no query parameter. The Axios case also retains deep-object and escaped string values.</remarks>
@@ -282,6 +461,7 @@ public sealed class TransportRuntimeIntegrationTests
     }
 
     /// <summary>Checks that header exposure preserves a typed 202 result and a typed 404 result.</summary>
+    /// <remarks>An invalid 404 body preserves its status and diagnostic headers with an undefined body.</remarks>
     /// <param name="transport">The generated transport whose response headers are exposed.</param>
     /// <returns>The asynchronous generated-code runtime check.</returns>
     [TestCase("axios")]
@@ -289,6 +469,8 @@ public sealed class TransportRuntimeIntegrationTests
     [TestCase("nextjs")]
     public async Task TypedResponse_ExposesLocationAndPreservesDocumentedFailures(string transport)
     {
+        // Arrange
+        const string expectedOutput = "typed response headers runtime passed";
         using var harness = new PipelineTestHarness();
         var document = await OpenApiFixture.LoadAsync("Transport/runtime-contracts-3.0.json");
         var rawOptions = new Dictionary<string, JsonElement>
@@ -298,15 +480,17 @@ public sealed class TransportRuntimeIntegrationTests
             ["validation"] = JsonSerializer.SerializeToElement("zod4"),
         };
         var configured = (TypeScriptGenerationOptions)new TypeScriptOptionsDescriptor().ParseOptions(rawOptions, out var errors)!;
-        errors.Should().BeEmpty();
+
+        // Act
         var context = await harness.RunAsync(document, configured);
         var results = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("mixed.results.ts", StringComparison.Ordinal));
-        results.Content.Should().Contain("headers?: Readonly<Record<string, string | undefined>>");
         var output = await GeneratedTypeScriptRuntime.Run(context, $$"""
             const transport = {{JsonSerializer.Serialize(transport)}};
             const { mixed } = require(path.join(root, 'api', 'mixed', 'mixed.' + transport + '.js'));
             const axios = transport === 'axios' ? require('axios') : undefined;
-            const headers = { Location: '/jobs/42', 'X-Request-ID': 'request-42' };
+            const requestId = 'request-42';
+            const failureHeaders = { 'Content-Type': 'application/json', 'X-Request-ID': requestId };
+            const headers = { ...failureHeaders, Location: '/jobs/42' };
             const client = (status, body, headers) => transport !== 'axios'
               ? async () => Response.json(body, { status, headers })
               : axios.create({ adapter: async config => {
@@ -320,55 +504,80 @@ public sealed class TransportRuntimeIntegrationTests
               assert.equal(accepted.body, 'job-42');
               assert.equal(accepted.isSuccessful, true);
               assert.equal(accepted.headers.location, '/jobs/42');
-              assert.equal(accepted.headers['x-request-id'], 'request-42');
+              assert.equal(accepted.headers['x-request-id'], requestId);
               assert.equal(accepted.headers['Location'], undefined);
 
-              const missing = await mixed({ body: 'input' }, undefined, undefined, client(404, { reason: 'missing' }, {}));
-              assert.equal(missing.status, 404);
+              const missingStatus = 404;
+              const missing = await mixed({ body: 'input' }, undefined, undefined, client(missingStatus, { reason: 'missing' }, failureHeaders));
+              assert.equal(missing.status, missingStatus);
               assert.equal(missing.isFailed, true);
               assert.deepEqual(missing.body, { reason: 'missing' });
               assert.equal(missing.headers.location, undefined);
 
-              await assert.rejects(mixed({ body: 'input' }, undefined, undefined, client(404, { reason: 42 }, {})));
-              console.log('typed response headers runtime passed');
+              const invalid = await mixed({ body: 'input' }, undefined, undefined, client(missingStatus, { reason: 42 }, failureHeaders));
+              assert.equal(invalid.status, missingStatus);
+              assert.equal(invalid.isFailed, true);
+              assert.equal(invalid.body, undefined);
+              assert.equal(invalid.headers['x-request-id'], requestId);
+              console.log({{JsonSerializer.Serialize(expectedOutput)}});
             })().catch(error => { console.error(error); process.exitCode = 1; });
             """);
 
-        output.Should().Contain("typed response headers runtime passed");
+        // Assert
+        errors.Should().BeEmpty();
+        results.Content.Should().Contain("headers?: Readonly<Record<string, string | undefined>>");
+        output.Should().Contain(expectedOutput);
     }
 
     /// <summary>Chooses the schema for the received status and media type and preserves headers on typed and bodyless responses.</summary>
     /// <remarks>
     /// A 400 can carry a JSON integer, plain text, or a typed problem. Media matching accepts case and charset variation.
-    /// A wrong schema or an undeclared or missing Content-Type fails instead of exposing a typed error body.
+    /// Opted-in transports retain HTTP metadata for a failure with unrecognized media or an invalid schema.
     /// </remarks>
     /// <param name="transport">The generated Axios, Fetch, or Next.js client exercised against the same responses.</param>
     /// <param name="exactJsonNumbers">Whether JSON variants use the lossless decoder before schema validation.</param>
+    /// <param name="includeResponseHeaders">Whether the client explicitly opts into response metadata.</param>
     /// <returns>The generated result type compilation and runtime assertions for statuses, media, and response headers.</returns>
-    [TestCase("fetch", false)]
-    [TestCase("fetch", true)]
-    [TestCase("nextjs", false)]
-    [TestCase("nextjs", true)]
-    [TestCase("axios", false)]
-    [TestCase("axios", true)]
-    public async Task ResponseMetadata_SelectsTheSchemaByStatusAndMediaType(string transport, bool exactJsonNumbers)
+    [TestCase("fetch", false, true)]
+    [TestCase("fetch", true, true)]
+    [TestCase("fetch", false, false)]
+    [TestCase("nextjs", false, true)]
+    [TestCase("nextjs", true, true)]
+    [TestCase("nextjs", false, false)]
+    [TestCase("axios", false, true)]
+    [TestCase("axios", true, true)]
+    [TestCase("axios", false, false)]
+    public async Task ResponseMetadata_SelectsTheSchemaByStatusAndMediaType(string transport, bool exactJsonNumbers,
+        bool includeResponseHeaders)
     {
         using var harness = new PipelineTestHarness();
         var document = await OpenApiFixture.LoadAsync("Transport/response-metadata-3.0.json");
         var context = await harness.RunAsync(document, new TypeScriptGenerationOptions
         {
             Transports = [transport],
-            IncludeResponseHeaders = true,
+            IncludeResponseHeaders = includeResponseHeaders,
             ExactJsonNumbers = exactJsonNumbers,
             ValidationLibrary = "zod4",
         });
         var results = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("readReport.results.ts", StringComparison.Ordinal));
-        results.Content.Should().Contain("\"location\"?: string").And.Contain("\"x-request-id\"?: string")
-            .And.Contain("number | string | ReportProblem");
+        results.Content.Should().Contain("number | string | ReportProblem");
+        var client = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith($"readReport.{transport}.ts", StringComparison.Ordinal));
+        if (includeResponseHeaders)
+        {
+            results.Content.Should().Contain("\"location\"?: string").And.Contain("\"x-request-id\"?: string");
+            Regex.Matches(client.Content, @"\bconst hasResponseData\b").Count.Should().Be(1);
+            Regex.Matches(client.Content, @"&&\s*hasResponseData\b").Count.Should().BeGreaterThan(1);
+            client.Content.Should().Contain("const declaredFailureMedia").And.Contain("[403, 503].includes(");
+        }
+        else
+        {
+            client.Content.Should().NotContain("const hasResponseData");
+        }
         await GeneratedTypeScriptCompiler.Compile(context.GeneratedFiles.Where(file => file.RelativePath.EndsWith(".ts", StringComparison.Ordinal)).ToArray(),
             $"response media types with {transport}");
         var output = await GeneratedTypeScriptRuntime.Run(context, $$"""
             const transport = {{JsonSerializer.Serialize(transport)}};
+            const includeResponseHeaders = {{JsonSerializer.Serialize(includeResponseHeaders)}};
             const endpoint = 'readReport.' + transport + '.js';
             const { readReport } = require(path.join(root, 'api', 'readReport', endpoint));
             const reply = (status, data, headers) => transport === 'axios'
@@ -386,11 +595,11 @@ public sealed class TransportRuntimeIntegrationTests
               });
               assert.equal(accepted.status, 202);
               assert.equal(accepted.body, 'accepted without JSON quoting');
-              assert.equal(accepted.headers.location, '/reports/42');
+              if (includeResponseHeaders) assert.equal(accepted.headers.location, '/reports/42');
 
               const bodyless = await read(204, null, { 'X-Request-ID': 'report-42' });
               assert.equal(bodyless.body, undefined);
-              assert.equal(bodyless.headers['x-request-id'], 'report-42');
+              if (includeResponseHeaders) assert.equal(bodyless.headers['x-request-id'], 'report-42');
 
               const numberError = await read(400, '42', { 'Content-Type': 'application/json' });
               assert.equal(numberError.isFailed, true);
@@ -400,15 +609,106 @@ public sealed class TransportRuntimeIntegrationTests
               const problemPayload = readFixture('Payloads/TypeScript/report-problem.json');
               const problem = await read(400, problemPayload, { 'Content-Type': 'Application/Problem+JSON; charset=utf-8' });
               assert.deepEqual(problem.body, { issueCode: 'conflict' });
+              const nullableFailure = await read(422, 'null', { 'Content-Type': 'application/json' });
+              assert.equal(nullableFailure.isFailed, true);
+              assert.equal(nullableFailure.status, 422);
+              assert.equal(nullableFailure.body, null);
 
-              await assert.rejects(read(400, '42', { 'Content-Type': 'application/problem+json' }));
-              await assert.rejects(read(400, '<error/>', { 'Content-Type': 'application/xml' }), /HTTP 400 unexpected Content-Type/);
-              await assert.rejects(read(400, new Uint8Array([52, 50]), {}), /HTTP 400 unexpected Content-Type/);
+              const invalidProblem = () => read(400, '42', {
+                'Content-Type': 'application/problem+json', 'X-Request-ID': 'report-42', 'X-Trace-ID': 'abcdef'
+              });
+              const invalidJson = () => read(400, '{"issueCode":', {
+                'Content-Type': 'application/problem+json', 'X-Request-ID': 'report-42', 'X-Trace-ID': 'abcdef'
+              });
+              const foreignMedia = () => read(400, '<error/>', {
+                'Content-Type': 'application/xml', 'X-Request-ID': 'report-42', 'X-Trace-ID': 'abcdef'
+              });
+              const missingMedia = () => read(400, new Uint8Array([52, 50]), {
+                'X-Request-ID': 'report-42', 'X-Trace-ID': 'abcdef'
+              });
+              if (!includeResponseHeaders) {
+                await assert.rejects(invalidProblem());
+                await assert.rejects(invalidJson());
+                await assert.rejects(foreignMedia(), /HTTP 400 unexpected Content-Type/);
+                await assert.rejects(missingMedia(), /HTTP 400 unexpected Content-Type/);
+              } else {
+                for (const invalid of await Promise.all([invalidProblem(), invalidJson(), foreignMedia(), missingMedia()])) {
+                  assert.equal(invalid.status, 400);
+                  assert.equal(invalid.isFailed, true);
+                  assert.equal(invalid.body, undefined);
+                  assert.equal(invalid.headers['x-request-id'], 'report-42');
+                  assert.equal(invalid.headers['x-trace-id'], 'abcdef');
+                }
+              }
               console.log('response metadata passed');
             })().catch(error => { console.error(error); process.exitCode = 1; });
             """, "zod4", "lossless-json");
 
         output.Should().Contain("response metadata passed");
+    }
+
+    /// <summary>Keeps Axios response metadata when the exact JSON transformer rejects a failure body before dispatch.</summary>
+    /// <param name="includeResponseHeaders">Whether metadata may replace an unconfirmed body.</param>
+    /// <returns>The generated Axios runtime assertions.</returns>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task AxiosExactJsonFailure_PreservesOptedInMetadata(bool includeResponseHeaders)
+    {
+        // Arrange
+        const string expectedOutput = "axios exact response metadata passed";
+        using var harness = new PipelineTestHarness();
+        var document = await OpenApiFixture.LoadAsync(AcceptedResponsesDocument);
+        var context = await harness.RunAsync(document, new TypeScriptGenerationOptions
+        {
+            Transports = ["axios"],
+            IncludeResponseHeaders = includeResponseHeaders,
+            ExactJsonNumbers = true,
+            ValidationLibrary = "zod4",
+        });
+        var client = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("submit.axios.ts", StringComparison.Ordinal));
+        client.Content.Should().Contain("const rawContentType").And.Contain("const normalizedContentType").And.Contain("const isJsonContentType");
+        Regex.Matches(client.Content, @"headers\.getContentType\(\)").Count.Should().Be(1);
+        if (includeResponseHeaders)
+            client.Content.Should().Contain("const statusType").And.Contain("const numericStatus");
+
+        // Act
+        await GeneratedTypeScriptCompiler.Compile(context.GeneratedFiles.Where(file => file.RelativePath.EndsWith(".ts", StringComparison.Ordinal)).ToArray(),
+            "exact Axios transformer with an optional HTTP status");
+        var output = await GeneratedTypeScriptRuntime.Run(context, $$"""
+            const axios = require('axios');
+            const { submit } = require(path.join(root, 'api', 'submit', 'submit.axios.js'));
+            const { submitWithReceipt } = require(path.join(root, 'api', 'submitWithReceipt', 'submitWithReceipt.axios.js'));
+            const includeResponseHeaders = {{JsonSerializer.Serialize(includeResponseHeaders)}};
+            const send = (operation, status, data, contentType = 'application/json') => operation(undefined, undefined,
+              axios.create({ adapter: async config => ({ config, status, data, headers: {
+                'Content-Type': contentType, 'X-Request-ID': 'report-42', 'X-Trace-ID': 'abcdef'
+              } }) }));
+            (async () => {
+              const typed = await send(submit, 400, '{"message":"invalid"}');
+              assert.deepEqual(typed.body, { message: 'invalid' });
+              if (includeResponseHeaders) {
+                for (const invalid of await Promise.all([
+                  send(submit, 400, '{"message":'),
+                  send(submit, 400, '{"message":"invalid"}', 'application/problem+json')
+                ])) {
+                  assert.equal(invalid.status, 400);
+                  assert.equal(invalid.body, undefined);
+                  assert.equal(invalid.headers['x-request-id'], 'report-42');
+                  assert.equal(invalid.headers['x-trace-id'], 'abcdef');
+                }
+              } else {
+                await assert.rejects(send(submit, 400, '{"message":'));
+              }
+              await assert.rejects(send(submitWithReceipt, 202, '{"receipt":'));
+              const withoutBody = await send(submit, 204, undefined);
+              assert.equal(withoutBody.status, 204);
+              assert.equal(withoutBody.body, undefined);
+              console.log({{JsonSerializer.Serialize(expectedOutput)}});
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """, "zod4", "lossless-json");
+
+        // Assert
+        output.Should().Contain(expectedOutput);
     }
 
 }

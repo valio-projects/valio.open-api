@@ -83,6 +83,7 @@ public sealed class SignalRGenerationTests
             .And.Contain("connection.invoke<WireRealtimeResult>( \"SubscribeTicket\", _ticketId )")
             .And.Contain("_message: WireSupportChanged, _attempt: number | null")
             .And.Contain("connection.off( \"SupportChanged\", handler )")
+            .And.Contain("return subscribe( \"SupportChanged\", handler )")
             .And.Contain("WalletChanged: (handler: () => void)");
         files["index.ts"].Should().Contain("./signalr/supportSignalR").And.Contain("./signalr/notificationsSignalR");
         var notifications = Regex.Replace(files["signalr/notificationsSignalR.ts"], @"\s+", " ");
@@ -90,6 +91,49 @@ public sealed class SignalRGenerationTests
             .Contain("export const notificationsHubPath = \"/hubs/notifications\"")
             .And.Contain("connection.on( \"PaymentsChanged\", handler )")
             .And.NotContain("SubscribeTicket");
+    }
+
+    /// <summary>Generates subscriptions for an owner that sends camelCase event names.</summary>
+    /// <remarks>The browser, .NET client, and .NET server proxy preserve the declared wire casing.</remarks>
+    /// <returns>The asynchronous generation assertion.</returns>
+    [Test]
+    public async Task CamelCaseEvents_PreserveTheOwnersWireNames()
+    {
+        // Arrange
+        const string typedEvent = "supportChanged";
+        const string emptyEvent = "walletChanged";
+        var document = JsonNode.Parse(OpenApiFixture.Read(Fixture))!;
+        var events = document["x-valio-signalr"]!["hubs"]![0]!["events"]!.AsArray();
+        events[0]!["name"] = typedEvent;
+        events[1]!["name"] = emptyEvent;
+        var schema = document.ToJsonString();
+        var browserProfile = new GenerationConfiguration { LanguageId = "typescript" };
+        var dotNetProfile = new GenerationConfiguration
+        {
+            LanguageId = "csharp",
+            PluginOptions = new CSharpGenerationOptions { GenerateSignalRHubs = true },
+        };
+
+        // Act
+        var browser = await GenerateAsync(browserProfile, schema);
+        var dotNet = await GenerateAsync(dotNetProfile, schema);
+
+        // Assert
+        browser.Success.Should().BeTrue(browser.ErrorMessage);
+        dotNet.Success.Should().BeTrue(dotNet.ErrorMessage);
+        var browserFile = browser.Files.Single(file => file.RelativePath == "signalr/supportSignalR.ts");
+        var binding = Regex.Replace(browserFile.Content, @"\s+", " ");
+        binding.Should().Contain($"connection.on( \"{typedEvent}\", handler )");
+        binding.Should().Contain($"connection.off( \"{typedEvent}\", handler )");
+        binding.Should().Contain($"return subscribe( \"{typedEvent}\", handler )");
+        binding.Should().Contain($"{emptyEvent}: (handler: () => void)");
+        var client = dotNet.Files.Single(file => file.RelativePath == "SignalR/SupportSignalRClient.cs");
+        client.Content.Should().Contain("IDisposable OnSupportChanged(");
+        client.Content.Should().Contain($"On(\"{typedEvent}\", [ParameterType<SupportChanged>(), ParameterType<int?>()]");
+        client.Content.Should().Contain($"On(\"{emptyEvent}\", []");
+        var hub = dotNet.Files.Single(file => file.RelativePath == "SignalR/SupportHubBase.cs");
+        hub.Content.Should().Contain($"Task {typedEvent}(SupportChanged @message, int? @attempt)");
+        hub.Content.Should().Contain($"Task {emptyEvent}()");
     }
 
     /// <summary>Verifies that both input formats generate the same shared HTTP and inline SignalR model references.</summary>

@@ -1,23 +1,31 @@
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
+using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Core.IR.Utilities;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
+using static ValIO.Generators.TypeScript.Validation.ValidationAst;
 
 namespace ValIO.Generators.TypeScript.Ast.Builders;
 
 /// <summary>Builds response decoding that respects protocol and documented no-body responses.</summary>
 public static class TypeScriptResponseBody
 {
-    /// <summary>Decodes a declared plain-text string response directly and uses the existing decoder for other payloads.</summary>
+    /// <summary>Decodes declared responses and preserves HTTP failures without a matching representation.</summary>
+    /// <remarks>An unreadable failure body cannot confirm a status-specific schema. Successful payloads and cancellation retain their original errors.</remarks>
     /// <param name="operation">The operation whose documented statuses determine how the body is read.</param>
     /// <param name="response">The native Response expression from the fetch transport.</param>
     /// <param name="decoder">The existing JSON decoder, including the exact-number variant when enabled.</param>
+    /// <param name="fallback">The generated check for a documented failure without a supported body.</param>
+    /// <param name="signal">The effective abort signal passed to the Fetch implementation.</param>
+    /// <param name="preserveFailureMetadata">Whether unavailable failure bodies leave status and headers accessible.</param>
+    /// <param name="preserveParseErrors">Whether configured parse policy decisions must reach the result boundary.</param>
     /// <returns>A bodyless, text, or JSON expression selected from the response contract.</returns>
-    internal static ExpressionNode ReadFetch(IrOperation operation, ExpressionNode response, ExpressionNode decoder)
+    internal static ExpressionNode ReadFetch(IrOperation operation, ExpressionNode response, ExpressionNode decoder,
+        ExpressionNode? fallback, ExpressionNode signal, bool preserveFailureMetadata, bool preserveParseErrors = false)
     {
         var status = new MemberAccessExpressionNode(response, new IdentifierNode("status"));
         ExpressionNode? textCondition = null;
@@ -38,15 +46,275 @@ public static class TypeScriptResponseBody
                 textCondition = Or(textCondition, new BinaryExpressionNode(matches, BinaryOperator.LogicalAnd, TypeScriptResponseMedia.Matches(media.Name)));
         }
 
-        if (textCondition is not null)
-        {
-            var textDecoder = new AwaitExpressionNode(new CallExpressionNode(
-                new MemberAccessExpressionNode(response, new IdentifierNode("text")), []));
-            decoder = new ConditionalExpressionNode(textCondition, textDecoder, decoder);
-        }
+        var undocumentedFailure = UndocumentedFailure(operation, response, status);
+        var isRawError = new BinaryExpressionNode(undocumentedFailure, BinaryOperator.LogicalAnd,
+            new UnaryExpressionNode(UnaryOperator.LogicalNot, IsJsonResponse(response)));
 
-        return Read(operation, status, decoder);
+        if (!preserveFailureMetadata)
+            textCondition = Or(textCondition, isRawError);
+        if (textCondition is not null)
+            decoder = new ConditionalExpressionNode(textCondition, new AwaitExpressionNode(Call(Member(response, "text"))), decoder);
+
+        ExpressionNode skipBody = new BinaryExpressionNode(undocumentedFailure, BinaryOperator.LogicalAnd, IsMissingBody(response));
+        ExpressionNode skipped = Id("undefined");
+        if (preserveFailureMetadata)
+        {
+            skipBody = Or(Or(fallback, isRawError), skipBody);
+            var cancel = new MemberAccessExpressionNode(Member(response, "body"), new IdentifierNode("cancel"), useOptionalChaining: true);
+            skipped = new AwaitExpressionNode(Call(cancel));
+        }
+        decoder = new ConditionalExpressionNode(skipBody, skipped, decoder);
+
+        var read = Read(operation, status, decoder);
+        if (!preserveFailureMetadata || operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase))
+            return read;
+
+        var error = Id("error");
+        var aborted = new MemberAccessExpressionNode(signal, new IdentifierNode("aborted"), useOptionalChaining: true);
+        var objectError = new BinaryExpressionNode(
+            new BinaryExpressionNode(new UnaryExpressionNode(UnaryOperator.TypeOf, error), BinaryOperator.Equal, Str("object")),
+            BinaryOperator.LogicalAnd, new BinaryExpressionNode(error, BinaryOperator.NotEqual, new LiteralExpressionNode(null, LiteralKind.Null)));
+        var name = Call(Member(Id("Reflect"), "get"), error, Str("name"));
+        var abortError = new BinaryExpressionNode(objectError, BinaryOperator.LogicalAnd,
+            new BinaryExpressionNode(name, BinaryOperator.Equal, Str("AbortError")));
+        var propagate = Or(Member(response, "ok"), Or(aborted, abortError));
+        if (preserveParseErrors)
+            propagate = Or(propagate, Call(Id("isValioResponseParseFailure"), error));
+        var decode = new ArrowFunctionExpressionNode([], new BlockNode([
+            new TryCatchStatementNode(new BlockNode([new ReturnStatementNode(read)]), [
+                new CatchClauseNode(new BlockNode([
+                    new IfStatementNode(propagate, new BlockNode([new ThrowStatementNode(error)])),
+                    new ReturnStatementNode(Id("undefined"))
+                ]), exceptionVariable: new IdentifierNode("error"))
+            ])
+        ]), isAsync: true);
+        return new AwaitExpressionNode(Call(decode));
     }
+
+    /// <summary>Declares when a documented failure has no usable representation.</summary>
+    /// <param name="operation">The operation to check for typed error statuses.</param>
+    /// <param name="response">The native Fetch response.</param>
+    /// <param name="statements">The generated statements before response decoding.</param>
+    /// <returns>The fallback condition local, or null when no exact failure can use it.</returns>
+    internal static ExpressionNode? AddFetchFailureFallback(IrOperation operation, ExpressionNode response, List<StatementNode> statements)
+        => AddFailureFallback(operation, Member(response, "status"), Call(Member(Member(response, "headers"), "get"), Str("content-type")),
+            statements, IsMissingBody(response));
+
+    /// <summary>Checks typed error statuses against media declared by the endpoint.</summary>
+    /// <param name="operation">The checked operation contract.</param>
+    /// <param name="status">The numeric status received by the transport.</param>
+    /// <param name="contentType">The received Content-Type header value.</param>
+    /// <param name="statements">The generated statements before decoding or validation.</param>
+    /// <param name="isMissingBody">The additional transport-specific check for an absent body, when available.</param>
+    /// <returns>The fallback condition local, or null when no exact failure can use it.</returns>
+    internal static ExpressionNode? AddFailureFallback(IrOperation operation, ExpressionNode status, ExpressionNode contentType,
+        List<StatementNode> statements, ExpressionNode? isMissingBody = null)
+    {
+        if (operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var variants = operation.Responses.Where(UsesFailureFallback).ToArray();
+        if (variants.Length == 0)
+            return null;
+
+        const string mediaTypeName = "responseMediaType";
+        if (!TypeScriptResponseMedia.HasAlternatives(operation))
+            statements.Add(new VariableDeclarationStatementNode(new IdentifierNode(mediaTypeName), type: null,
+                initializer: TypeScriptResponseMedia.NormalizeContentType(contentType)));
+
+        var selectMedia = new List<StatementNode>();
+        var responsesByMedia = variants.GroupBy(variant => string.Join("\n", variant.ContentTypes
+            .Select(media => media.ToLowerInvariant()).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)));
+        foreach (var group in responsesByMedia)
+        {
+            var groupStatuses = group.Select(variant => int.Parse(variant.StatusCode)).Order().ToArray();
+            var media = new ArrayLiteralExpressionNode(group.Key.Split('\n').Select(value => (ExpressionNode)Str(value)).ToArray());
+            selectMedia.Add(new IfStatementNode(MatchesAnyStatus(status, groupStatuses), new BlockNode([new ReturnStatementNode(media)])));
+        }
+        selectMedia.Add(new ReturnStatementNode(Id("undefined")));
+        statements.Add(Local("declaredFailureMedia", Call(new ArrowFunctionExpressionNode([], new BlockNode(selectMedia)))));
+        var allowedMedia = Id("declaredFailureMedia");
+        statements.Add(Local("hasDeclaredFailureMedia", new BinaryExpressionNode(allowedMedia, BinaryOperator.NotEqual, Id("undefined"))));
+        var includes = new MemberAccessExpressionNode(allowedMedia, new IdentifierNode("includes"), useOptionalChaining: true);
+        statements.Add(Local("matchesFailureMedia", Call(includes, Id(mediaTypeName))));
+        var unsupported = new UnaryExpressionNode(UnaryOperator.LogicalNot, Id("matchesFailureMedia"));
+        if (isMissingBody is not null)
+            statements.Add(Local("missingFailureBody", isMissingBody));
+        const string name = "unmatchedFailureBody";
+        statements.Add(Local(name, new BinaryExpressionNode(Id("hasDeclaredFailureMedia"), BinaryOperator.LogicalAnd,
+            Or(isMissingBody is null ? null : Id("missingFailureBody"), unsupported))));
+        return Id(name);
+    }
+
+    /// <summary>Matches a response status only when its typed branch can be decoded.</summary>
+    /// <param name="variant">The exact response contract.</param>
+    /// <param name="status">The received status expression.</param>
+    /// <param name="hasResponseData">The shared availability check, when failure metadata is enabled.</param>
+    /// <returns>A condition for returning the typed result.</returns>
+    internal static ExpressionNode MatchStatus(IrResponse variant, ExpressionNode status, ExpressionNode? hasResponseData)
+    {
+        var matches = TypeScriptResponseMedia.StatusMatches(status, variant.StatusCode);
+        if (hasResponseData is null || !IsTypedHttpFailure(variant))
+            return matches;
+
+        return new BinaryExpressionNode(matches, BinaryOperator.LogicalAnd, hasResponseData);
+    }
+
+    /// <summary>Declares a shared availability check for the typed HTTP failure branches.</summary>
+    /// <param name="operation">The checked operation contract.</param>
+    /// <param name="data">The decoded body, which can explicitly contain JSON null.</param>
+    /// <param name="statements">The generated statements before selecting a response variant.</param>
+    /// <param name="preserveFailureMetadata">Whether unconfirmed failures fall back to metadata.</param>
+    /// <returns>The shared local, or null when no branch needs it.</returns>
+    internal static ExpressionNode? AddResponseDataAvailability(IrOperation operation, ExpressionNode data,
+        List<StatementNode> statements, bool preserveFailureMetadata)
+    {
+        if (!preserveFailureMetadata || !operation.Responses.Any(IsTypedHttpFailure))
+            return null;
+
+        const string name = "hasResponseData";
+        statements.Add(Local(name, new BinaryExpressionNode(data, BinaryOperator.NotEqual, Id("undefined"))));
+        return Id(name);
+    }
+
+    /// <summary>Keeps the received status and headers when a decoded failure does not validate.</summary>
+    /// <param name="variant">The response whose schema validation is being emitted.</param>
+    /// <param name="body">The generated body expression, including any schema validation.</param>
+    /// <returns>The validated body, or an unconfirmed body when a failure schema rejects it.</returns>
+    internal static ExpressionNode ValidateFailure(IrResponse variant, ExpressionNode body) =>
+        IsTypedHttpFailure(variant) ? TryReadFailure(body) : body;
+
+    /// <summary>Keeps status-specific validation visible before constructing the result object.</summary>
+    /// <param name="body">The raw or validated response body expression.</param>
+    /// <param name="statements">The statements in the selected response branch.</param>
+    /// <returns>The body expression or its named local after decoding and validation.</returns>
+    internal static ExpressionNode BindResultBody(ExpressionNode body, List<StatementNode> statements)
+    {
+        if (body is IdentifierExpressionNode or MemberAccessExpressionNode or LiteralExpressionNode)
+            return body;
+
+        const string name = "resultBody";
+        statements.Add(Local(name, body));
+        return Id(name);
+    }
+
+    /// <summary>Keeps the received metadata if synchronous decoding of an HTTP failure rejects the body.</summary>
+    /// <param name="status">The numeric status received by the transport.</param>
+    /// <param name="body">The generated decoding expression.</param>
+    /// <returns>The decoded body when available, preserving errors from non-failure decoding.</returns>
+    internal static ExpressionNode DecodeFailure(ExpressionNode status, ExpressionNode body) =>
+        Call(new ArrowFunctionExpressionNode([], DecodeFailureBlock(status, [new ReturnStatementNode(body)])));
+
+    /// <summary>Decodes a response with named status checks shared by the Axios decoder and transformer.</summary>
+    /// <param name="status">The numeric HTTP status, when supplied by the transport.</param>
+    /// <param name="decode">The statements that decode and return the body.</param>
+    /// <returns>The decoding block preserving exceptions from non-failure responses.</returns>
+    internal static BlockNode DecodeFailureBlock(ExpressionNode status, IReadOnlyList<StatementNode> decode)
+    {
+        var observedStatus = Id("observedStatus");
+        var numericStatus = Id("numericStatus");
+        var numeric = new BinaryExpressionNode(Id("statusType"), BinaryOperator.Equal, Str("number"));
+        var hasStatus = new BinaryExpressionNode(numericStatus, BinaryOperator.NotEqual, Id("undefined"));
+        var clientError = new BinaryExpressionNode(numericStatus, BinaryOperator.GreaterThanOrEqual, new LiteralExpressionNode(400, LiteralKind.Number));
+        var belowUpperBound = new BinaryExpressionNode(numericStatus, BinaryOperator.LessThan, new LiteralExpressionNode(600, LiteralKind.Number));
+        var failure = new BinaryExpressionNode(new BinaryExpressionNode(hasStatus, BinaryOperator.LogicalAnd, clientError),
+            BinaryOperator.LogicalAnd, belowUpperBound);
+        var error = Id("error");
+        return new BlockNode([
+            Local("observedStatus", status),
+            Local("statusType", new UnaryExpressionNode(UnaryOperator.TypeOf, observedStatus)),
+            Local("isNumericStatus", numeric),
+            Local("numericStatus", new ConditionalExpressionNode(Id("isNumericStatus"),
+                observedStatus, Id("undefined"))),
+            Local("isHttpFailure", failure),
+            new TryCatchStatementNode(new BlockNode(decode), [new CatchClauseNode(new BlockNode([
+                new IfStatementNode(Id("isHttpFailure"), new BlockNode([new ReturnStatementNode(Id("undefined"))])),
+                new ThrowStatementNode(error)
+            ]), exceptionVariable: new IdentifierNode("error"))])
+        ]);
+    }
+
+    /// <summary>Decodes a confirmed HTTP failure without obscuring its transport metadata.</summary>
+    /// <param name="body">The decoding or validation expression for the error body.</param>
+    /// <returns>The body when decoded, or undefined when unavailable.</returns>
+    private static ExpressionNode TryReadFailure(ExpressionNode body) =>
+        Call(new ArrowFunctionExpressionNode([], new BlockNode([
+            new TryCatchStatementNode(new BlockNode([new ReturnStatementNode(body)]), [
+                new CatchClauseNode(new BlockNode([new ReturnStatementNode(Id("undefined"))]))
+            ])
+        ])));
+
+    /// <summary>Allows a fallback for a typed error with declared media types.</summary>
+    /// <param name="variant">The response contract to inspect.</param>
+    /// <returns>True when the received media type can be checked against the declared types.</returns>
+    private static bool UsesFailureFallback(IrResponse variant) =>
+        IsTypedHttpFailure(variant) && variant.ContentTypes.Count > 0;
+
+    /// <summary>Recognizes exact client-side or server-side errors with a typed response body.</summary>
+    /// <param name="variant">The response contract to inspect.</param>
+    /// <returns>True when the status-specific result requires decoded data.</returns>
+    internal static bool IsTypedHttpFailure(IrResponse variant) => variant.Type is not null
+        && int.TryParse(variant.StatusCode, out var status) && status is >= 400 and < 600;
+
+    /// <summary>Recognizes a response whose body is absent or advertised as zero bytes.</summary>
+    /// <param name="response">The native Fetch response.</param>
+    /// <returns>The body absence condition without consuming the stream.</returns>
+    private static ExpressionNode IsMissingBody(ExpressionNode response) => Or(
+        new BinaryExpressionNode(Member(response, "body"), BinaryOperator.Equal, new LiteralExpressionNode(null, LiteralKind.Null)),
+        new BinaryExpressionNode(Call(Member(Member(response, "headers"), "get"), Str("content-length")),
+            BinaryOperator.Equal, Str("0")));
+
+    /// <summary>Checks the received media type, including problem details with a JSON suffix.</summary>
+    /// <param name="response">The native Fetch response.</param>
+    /// <returns>A case-insensitive test that tolerates media type parameters.</returns>
+    private static ExpressionNode IsJsonResponse(ExpressionNode response)
+    {
+        var contentType = Call(Member(Member(response, "headers"), "get"), Str("content-type"));
+        var headerValue = new BinaryExpressionNode(contentType, BinaryOperator.NullishCoalescing, Str(string.Empty));
+        var jsonMedia = new CallExpressionNode(Id("RegExp"),
+            [Str("^(application/json|text/json|[^/;]+/[^;]+[+]json)( *;| *$)"), Str("i")], isNewExpression: true);
+        return Call(Member(jsonMedia, "test"), headerValue);
+    }
+
+    /// <summary>Recognizes an HTTP rejection that has no generated status-specific result branch.</summary>
+    /// <param name="operation">The declared operation.</param>
+    /// <param name="response">The native Fetch response.</param>
+    /// <param name="status">Its received status.</param>
+    /// <returns>A condition that leaves documented variants on their existing validation path.</returns>
+    private static ExpressionNode UndocumentedFailure(IrOperation operation, ExpressionNode response, ExpressionNode status)
+    {
+        var notSuccessful = new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "ok"));
+        var known = operation.Responses.Select(variant => variant.StatusCode)
+            .Where(code => int.TryParse(code, out _)).Distinct(StringComparer.Ordinal)
+            .Select(code => (ExpressionNode)new LiteralExpressionNode(int.Parse(code), LiteralKind.Number))
+            .ToArray();
+        if (known.Length == 0)
+            return notSuccessful;
+
+        var matches = Call(Member(new ArrayLiteralExpressionNode(known), "includes"), status);
+        var undocumented = new UnaryExpressionNode(UnaryOperator.LogicalNot, matches);
+        return new BinaryExpressionNode(notSuccessful, BinaryOperator.LogicalAnd, undocumented);
+    }
+
+    /// <summary>Creates an escaped literal for a Fetch header or media type.</summary>
+    /// <param name="value">The value used in the generated TypeScript.</param>
+    /// <returns>The string literal.</returns>
+    private static LiteralExpressionNode Str(string value) => new(value, LiteralKind.String);
+
+    /// <summary>Declares a named local in the generated transport.</summary>
+    /// <param name="name">The local identifier.</param>
+    /// <param name="value">The value computed by the declaration.</param>
+    /// <returns>The generated constant declaration.</returns>
+    private static VariableDeclarationStatementNode Local(string name, ExpressionNode value) =>
+        new(new IdentifierNode(name), initializer: value);
+
+    /// <summary>Compares a received status against a group of documented statuses.</summary>
+    /// <param name="status">The numeric status reported by the transport.</param>
+    /// <param name="statuses">The documented values that share one handling rule.</param>
+    /// <returns>The membership check used by the generated client.</returns>
+    private static ExpressionNode MatchesAnyStatus(ExpressionNode status, IReadOnlyList<int> statuses) =>
+        Call(Member(new ArrayLiteralExpressionNode(statuses.Select(value => (ExpressionNode)new LiteralExpressionNode(value, LiteralKind.Number)).ToArray()),
+            "includes"), status);
 
     /// <summary>Appends a match to an optional condition that has not yet received its first branch.</summary>
     /// <param name="condition">The existing condition, if any.</param>

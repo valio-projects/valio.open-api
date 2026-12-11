@@ -46,8 +46,10 @@ public sealed class SignalRAstTests
         var file = (SourceFileNode)builder.Build(context, hub).Clone();
 
         var factory = file.Declarations.OfType<FunctionDeclarationNode>().Single();
-        var connection = factory.Parameters.Single().Type.Should().BeOfType<GenericTypeNode>().Which;
+        var connection = factory.Parameters[0].Type.Should().BeOfType<GenericTypeNode>().Which;
         connection.TypeArguments[0].Should().BeOfType<ImportTypeNode>();
+        factory.Parameters[1].Name.Name.Should().Be("subscribe");
+        factory.Parameters[1].IsRequired.Should().BeFalse();
         var returned = factory.Body!.Statements.Single().Should().BeOfType<ReturnStatementNode>().Which;
         var adapter = returned.Value.Should().BeOfType<ObjectLiteralExpressionNode>().Which;
 
@@ -62,8 +64,10 @@ public sealed class SignalRAstTests
         var events = adapter.Properties[1].Value.Should().BeOfType<ObjectLiteralExpressionNode>().Which;
         var subscribe = events.Properties.Single().Value.Should().BeOfType<ArrowFunctionExpressionNode>().Which;
         subscribe.Parameters.Single().Type.Should().BeOfType<FunctionTypeNode>();
-        var on = (CallExpressionNode)((ExpressionStatementNode)subscribe.BodyBlock!.Statements[0]).Expression;
-        var unsubscribe = (ArrowFunctionExpressionNode)((ReturnStatementNode)subscribe.BodyBlock.Statements[1]).Value!;
+        var custom = subscribe.BodyBlock!.Statements[0].Should().BeOfType<IfStatementNode>().Which;
+        custom.Condition.Should().BeOfType<IdentifierExpressionNode>().Which.Identifier.Name.Should().Be("subscribe");
+        var on = (CallExpressionNode)((ExpressionStatementNode)subscribe.BodyBlock.Statements[1]).Expression;
+        var unsubscribe = (ArrowFunctionExpressionNode)((ReturnStatementNode)subscribe.BodyBlock.Statements[2]).Value!;
         var off = (CallExpressionNode)unsubscribe.BodyExpression!;
         ((MemberAccessExpressionNode)on.Target).Member.Name.Should().Be("on");
         ((MemberAccessExpressionNode)off.Target).Member.Name.Should().Be("off");
