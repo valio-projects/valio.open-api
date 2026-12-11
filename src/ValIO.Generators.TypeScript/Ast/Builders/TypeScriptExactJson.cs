@@ -181,16 +181,33 @@ internal static class TypeScriptExactJson
         ]));
 
     /// <summary>Decodes JSON from Axios's text response and preserves non-JSON error bodies.</summary>
+    /// <param name="preserveFailureMetadata">Whether malformed JSON in a received error retains its native metadata.</param>
     /// <returns>The Axios response transformer.</returns>
-    public static ExpressionNode AxiosResponseTransform()
+    public static ExpressionNode AxiosResponseTransform(bool preserveFailureMetadata)
     {
         var data = Id("data");
-        var contentType = new BinaryExpressionNode(Call(Member(Id("headers"), "getContentType")),
+        var fallbackContentType = new BinaryExpressionNode(Id("rawContentType"),
             BinaryOperator.NullishCoalescing, String("application/json"));
-        var mediaType = Call(Member(Call(Id("String"), contentType), "toLowerCase"));
-        var isJson = Call(Member(mediaType, "includes"), String("json"));
-        return new ArrowFunctionExpressionNode(AxiosTransformParameters(), new ConditionalExpressionNode(
-            And(data, isJson), Call(Runtime("parse"), data), data));
+        StatementNode[] decode = [
+            new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot, data),
+                new BlockNode([new ReturnStatementNode(data)])),
+            new VariableDeclarationStatementNode(new IdentifierNode("rawContentType"),
+                initializer: Call(Member(Id("headers"), "getContentType"))),
+            new VariableDeclarationStatementNode(new IdentifierNode("contentType"),
+                initializer: Call(Id("String"), fallbackContentType)),
+            new VariableDeclarationStatementNode(new IdentifierNode("normalizedContentType"),
+                initializer: Call(Member(Id("contentType"), "toLowerCase"))),
+            new VariableDeclarationStatementNode(new IdentifierNode("isJsonContentType"),
+                initializer: Call(Member(Id("normalizedContentType"), "includes"), String("json"))),
+            new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot, Id("isJsonContentType")),
+                new BlockNode([new ReturnStatementNode(data)])),
+            new ReturnStatementNode(Call(Runtime("parse"), data)),
+        ];
+        var parameters = AxiosTransformParameters();
+        return preserveFailureMetadata
+            ? new ArrowFunctionExpressionNode([.. parameters, new(new IdentifierNode("status"), type: null)],
+                TypeScriptResponseBody.DecodeFailureBlock(Id("status"), decode))
+            : new ArrowFunctionExpressionNode(parameters, new BlockNode(decode));
     }
 
     /// <summary>Declares contextually typed parameters shared by Axios transformers.</summary>

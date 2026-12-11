@@ -117,6 +117,72 @@ public sealed class CSharpGeneratedCompilationTests
         generated["Api/MultipartFormDataContentFactory.cs"].Should().Contain("new StreamContent(new BorrowedReadStream(file.Content))");
     }
 
+    /// <summary>Shares the CLR response type only when repeated anonymous success schemas are identical.</summary>
+    /// <param name="difference">The wire constraint that differs in the 201 declaration, or none.</param>
+    /// <returns>The generation and inspection of the status-specific response contracts.</returns>
+    [TestCase("none")]
+    [TestCase("required")]
+    [TestCase("nullable")]
+    [TestCase("pattern")]
+    public async Task RepeatedInlineSuccessSchemas_UseOneBodyType(string difference)
+    {
+        // Arrange
+        const string schema = """
+            {
+              "type": "object", "required": ["result", "traceId"],
+              "properties": {
+                "result": { "type": "object", "required": ["fileId"], "properties": { "fileId": { "type": "string", "format": "uuid" } } },
+                "traceId": { "type": ["string", "null"], "pattern": "^[a-f0-9]{32}$" }
+              }
+            }
+            """;
+        var alternative = difference switch
+        {
+            "required" => schema.Replace("[\"fileId\"]", "[]", StringComparison.Ordinal),
+            "nullable" => schema.Replace("[\"string\", \"null\"]", "\"string\"", StringComparison.Ordinal),
+            "pattern" => schema.Replace("{32}", "{16}", StringComparison.Ordinal),
+            _ => schema,
+        };
+        var source = $$"""
+            {
+              "openapi": "3.1.0", "info": { "title": "Uploads", "version": "1" },
+              "paths": { "/files": { "post": { "operationId": "UploadFile", "responses": {
+                "201": { "description": "Created", "content": { "application/json": { "schema": {{alternative}} } } },
+                "200": { "description": "Ready", "content": { "application/json": { "schema": {{schema}} } } },
+                "202": { "description": "Accepted", "content": { "application/json": { "schema": {{schema}} } } }
+              } } } }
+            }
+            """;
+        await using var input = new MemoryStream(Encoding.UTF8.GetBytes(source));
+        var parsed = await OpenApiDocument.LoadAsync(input, "json");
+        var ir = new IrBuilder(new SchemaResolver(parsed.Document!), new NamingConverter()).BuildFromOpenApi(parsed.Document!);
+        var context = new GenerationContext
+        {
+            IrDocument = ir,
+            Configuration = new GenerationConfiguration { Namespace = "Generated.Uploads" },
+            PluginOptions = new CSharpGenerationOptions { GenerateResponseMetadata = true, UseRequired = true }
+        };
+        var step = new CSharpClientStep(new CSharpNamingConverter(), new CSharpAstRenderer());
+
+        // Act and assert
+        if (difference != "none")
+        {
+            Func<Task> generate = () => step.ExecuteAsync(context);
+            await generate.Should().ThrowAsync<NotSupportedException>().WithMessage("*explicit result union*");
+            return;
+        }
+
+        await step.ExecuteAsync(context);
+        var responses = ir.Clients.Single().Operations.Single().Responses;
+        responses.Select(response => ((IrModelReference)response.Type!).ModelName).Should().OnlyHaveUniqueItems();
+        var primary = ((IrModelReference)responses.Single(response => response.StatusCode == "200").Type!).ModelName;
+        var output = string.Join("\n", context.GeneratedFiles.Select(file => file.Content));
+        output.Should().Contain($"Task<{primary}> UploadFile(");
+        output.Should().Contain($"Task<ApiResponse<{primary}>> UploadFileWithResponse(");
+        foreach (var status in new[] { 200, 201, 202 })
+            output.Should().Contain($"new ApiResponseContract({status}, \"application/json\", typeof({primary}))");
+    }
+
     /// <summary>
     /// Executes the generated response-aware financial client against synthetic success, conflict, validation, and absence responses.
     /// </summary>
@@ -196,7 +262,8 @@ public sealed class CSharpGeneratedCompilationTests
                 using Generated.Contracts;
 
                 var id = Guid.Parse("43648bac-f7af-4a8a-b26a-a4d272780b93");
-                using var handler = new FixtureHandler(id);
+                using var callerCancellation = new CancellationTokenSource();
+                using var handler = new FixtureHandler(id, callerCancellation.Cancel);
                 using var http = new HttpClient(handler) { BaseAddress = new Uri("https://fixture.invalid/private-owner/") };
                 IReceipts client = new Receipts(http);
 
@@ -233,6 +300,34 @@ public sealed class CSharpGeneratedCompilationTests
                 if (zero.Body is not { Revision: 0L, Amount: 0m, Accepted: false, Status: ReceiptStatus.Rejected })
                     throw new InvalidOperationException("Explicit zero and false fields were not recognized.");
 
+                var unknownProblem = await client.FindReceiptWithResponse(id);
+                if (unknownProblem.StatusCode != 503 || unknownProblem.ContentType != "application/problem+json" ||
+                    unknownProblem.TryGetBody<ReceiptProblem>(out _) || unknownProblem.IsBodyless ||
+                    !unknownProblem.Headers.TryGetValue("X-Owner-Trace", out var unknownTrace) || !unknownTrace.SequenceEqual(["fixture"]))
+                    throw new InvalidOperationException("An undeclared problem status must retain metadata without a typed body.");
+
+                try
+                {
+                    await client.FindReceiptWithResponse(id);
+                    throw new InvalidOperationException("An interrupted body was returned as a confirmed HTTP response.");
+                }
+                catch (ApiResponseBodyException error)
+                {
+                    if (error.StatusCode != HttpStatusCode.BadRequest || error.Response.ContentType != "application/problem+json" ||
+                        error.Response.HasBody || error.Response.IsBodyless || error.Response.TryGetBody<ReceiptProblem>(out _) ||
+                        !error.Response.Headers.TryGetValue("x-owner-trace", out var errorTrace) || !errorTrace.SequenceEqual(["fixture"]))
+                        throw new InvalidOperationException("The read failure lost status or headers or synthesized problem data.", error);
+                }
+
+                try
+                {
+                    await client.FindReceiptWithResponse(id, callerCancellation.Token);
+                    throw new InvalidOperationException("The caller's body cancellation was ignored.");
+                }
+                catch (OperationCanceledException error) when (error.CancellationToken == callerCancellation.Token)
+                {
+                }
+
                 var page = await client.ReadWinsWithResponse(id);
                 var wins = page.Body;
                 if (page.StatusCode != 200 || wins is null || wins.Entries.Length != 500 ||
@@ -240,7 +335,7 @@ public sealed class CSharpGeneratedCompilationTests
                     wins.Entries[499].ReversalSequence != long.MaxValue)
                     throw new InvalidOperationException("The accepted maximum-size evidence page could not be read.");
 
-                if (handler.Sends != 16)
+                if (handler.Sends != 19)
                     throw new InvalidOperationException("A metadata method issued more than one HTTP request.");
                 Console.WriteLine("CSharp response metadata passed");
 
@@ -252,16 +347,20 @@ public sealed class CSharpGeneratedCompilationTests
                         JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(File.ReadAllText("payloads.json"))!;
                     /// <summary>Checks that path parameters use the selected receipt identity.</summary>
                     private readonly Guid _id;
+                    /// <summary>Cancels a request only after the headers have reached the response-aware client.</summary>
+                    private readonly Action _cancelDuringRead;
 
                     /// <summary>Initializes the stub for the selected receipt.</summary>
                     /// <param name="id">The path identity expected on each request.</param>
-                    internal FixtureHandler(Guid id)
+                    /// <param name="cancelDuringRead">The test action that cancels the caller's token.</param>
+                    internal FixtureHandler(Guid id, Action cancelDuringRead)
                     {
                         _id = id;
+                        _cancelDuringRead = cancelDuringRead;
                     }
 
                     /// <summary>Gets the number of requests issued by the generated client.</summary>
-                    /// <value>The fixture uses sixteen requests, including the independently bounded wins page.</value>
+                    /// <value>The fixture uses nineteen requests, including the independently bounded wins page.</value>
                     internal int Sends { get; private set; }
 
                     /// <inheritdoc />
@@ -316,6 +415,9 @@ public sealed class CSharpGeneratedCompilationTests
                             13 => Json(HttpStatusCode.Conflict, rejected.Replace("insufficient_coins", "undeclared_business_error")),
                             14 => Json(HttpStatusCode.Conflict, rejected.Replace("insufficient_coins", "InsufficientCoins")),
                             15 => Json(HttpStatusCode.Conflict, _payloads["missing-error-code"].GetRawText()),
+                            16 => Json(HttpStatusCode.ServiceUnavailable, _payloads["bad-request"].GetRawText(), "application/problem+json"),
+                            17 => InterruptedProblem(),
+                            18 => InterruptedProblem(_cancelDuringRead),
                             _ => throw new InvalidOperationException("Unexpected request.")
                         };
                         response.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
@@ -330,6 +432,29 @@ public sealed class CSharpGeneratedCompilationTests
                     /// <returns>The response dispatched through the generated transport.</returns>
                     private static HttpResponseMessage Json(HttpStatusCode status, string json, string mediaType = "application/json") =>
                         new(status) { Content = new StringContent(json, Encoding.UTF8, mediaType) };
+
+                    /// <summary>Returns a problem whose body stream fails after valid response headers.</summary>
+                    /// <param name="beforeRead">An optional caller cancellation triggered by the read.</param>
+                    /// <returns>A response with an unreadable problem body.</returns>
+                    private static HttpResponseMessage InterruptedProblem(Action? beforeRead = null)
+                    {
+                        var content = new StreamContent(new InterruptedStream(beforeRead));
+                        content.Headers.ContentType = new MediaTypeHeaderValue("application/problem+json");
+                        return new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = content };
+                    }
+
+                    /// <summary>Simulates a dropped connection during the asynchronous content read.</summary>
+                    /// <param name="beforeRead">An optional action that cancels the request before reading.</param>
+                    private sealed class InterruptedStream(Action? beforeRead) : MemoryStream
+                    {
+                        /// <inheritdoc />
+                        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+                        {
+                            beforeRead?.Invoke();
+                            cancellationToken.ThrowIfCancellationRequested();
+                            return ValueTask.FromException<int>(new IOException("Fixture response body interrupted."));
+                        }
+                    }
                 }
                 """");
 

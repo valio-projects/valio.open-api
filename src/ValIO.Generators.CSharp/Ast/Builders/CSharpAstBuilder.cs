@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.OpenApi;
 using ValIO.Core.Ast.Builders;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
@@ -2851,7 +2852,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             }
 
             var type = json[0].Type!;
-            if (typed.Any(media => !IrTypeComparer.AreSemanticallyEqual(type, media.Type, ignorePresence: false)))
+            if (typed.Any(media => !AreCompatibleSuccessTypes(type, media.Type, json[0].InlineSchema, media.InlineSchema)))
             {
                 throw new NotSupportedException(
                     $"C# operation '{operation.MethodName}' has incompatible media schemas for HTTP {response.StatusCode}. An explicit result union is required.");
@@ -2897,12 +2898,39 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     private static IrResponse? SelectSuccessResponse(IReadOnlyList<IrResponse> responses)
     {
         var typed = responses.Where(response => response.Type is not null).ToArray();
-        var selected = typed.FirstOrDefault();
+        var selected = typed.FirstOrDefault(response => response.StatusCode == "200") ?? typed.FirstOrDefault();
         var streaming = IsStreamingResponse(selected);
-        if (typed.Skip(1).Any(response => IsStreamingResponse(response) != streaming ||
-            (!streaming && !IrTypeComparer.AreSemanticallyEqual(selected?.Type, response.Type, ignorePresence: false))))
+        if (selected is not null && typed.Any(response => IsStreamingResponse(response) != streaming ||
+            (!streaming && !AreCompatibleSuccessTypes(selected.Type, response.Type,
+                SelectedInlineResponseSchema(selected), SelectedInlineResponseSchema(response)))))
             throw new NotSupportedException("C# operations with different success body types require an explicit result union, which is not implemented.");
         return selected ?? responses.FirstOrDefault();
+    }
+
+    /// <summary>Resolves the anonymous schema of the selected JSON representation when available.</summary>
+    /// <param name="response">The successful response with its selected type.</param>
+    /// <returns>The original declaration used to generate the response type.</returns>
+    private static OpenApiSchema? SelectedInlineResponseSchema(IrResponse response) => response.MediaTypes
+        .FirstOrDefault(media => ReferenceEquals(media.Type, response.Type) && IsJsonMediaType(media.Name))?.InlineSchema;
+
+    /// <summary>Accepts one C# body type for identical success contracts or repeated anonymous declarations.</summary>
+    /// <param name="left">The first generated type.</param>
+    /// <param name="right">The second generated type.</param>
+    /// <param name="leftInline">The original anonymous declaration for the first type.</param>
+    /// <param name="rightInline">The original anonymous declaration for the second type.</param>
+    /// <returns>Whether both representations can use one CLR body without changing their schema.</returns>
+    private static bool AreCompatibleSuccessTypes(IrType? left, IrType? right, OpenApiSchema? leftInline, OpenApiSchema? rightInline) =>
+        IrTypeComparer.AreSemanticallyEqual(left, right, ignorePresence: false)
+        || leftInline is not null && rightInline is not null && JsonNode.DeepEquals(WriteSchema(leftInline), WriteSchema(rightInline));
+
+    /// <summary>Serializes one anonymous schema without removing requiredness, nullability, or validation keywords.</summary>
+    /// <param name="schema">The original OpenAPI declaration.</param>
+    /// <returns>The schema tree used for order-independent object comparison.</returns>
+    private static JsonNode? WriteSchema(OpenApiSchema schema)
+    {
+        using var output = new StringWriter(CultureInfo.InvariantCulture);
+        schema.SerializeAsV31(new OpenApiJsonWriter(output));
+        return JsonNode.Parse(output.ToString());
     }
 
     /// <summary>Wraps the selected operation result in the appropriate asynchronous C# return type.</summary>

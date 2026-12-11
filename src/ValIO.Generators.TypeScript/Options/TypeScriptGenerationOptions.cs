@@ -14,6 +14,14 @@ public sealed class TypeScriptGenerationOptions
     /// <value>False unless the project selects the lossless JSON codec.</value>
     public bool ExactJsonNumbers { get; set; }
 
+    /// <summary>Whether a malformed JSON or schema-bearing HTTP failure throws a response parse error.</summary>
+    /// <value>False to retain an unconfirmed failure result by default. Invalid successful payloads throw by default.</value>
+    public bool ThrowOnResponseParseError { get; set; }
+
+    /// <summary>Whether Axios, Fetch, and Next.js options can provide a per-call response parse error hook.</summary>
+    /// <value>False to keep transport options unchanged.</value>
+    public bool EmitResponseParseErrorHook { get; set; }
+
     public List<string> Transports { get; set; } = ["fetch"];
     public string EnumFormat { get; set; } = "union";
     public string? ValidationLibrary { get; set; }

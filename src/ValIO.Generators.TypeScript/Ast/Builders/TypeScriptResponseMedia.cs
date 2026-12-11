@@ -65,21 +65,20 @@ internal static class TypeScriptResponseMedia
     /// <param name="response">The native Fetch or Axios response.</param>
     /// <param name="header">The Content-Type header value obtained by the transport.</param>
     /// <param name="statements">The generated statements, before body decoding and validation.</param>
-    internal static void AddContentTypeGuards(IrOperation operation, ExpressionNode response, ExpressionNode header, List<StatementNode> statements)
+    /// <param name="preserveFailureMetadata">Whether the transport handles unsupported failure media in its result.</param>
+    internal static void AddContentTypeGuards(IrOperation operation, ExpressionNode response, ExpressionNode header, List<StatementNode> statements,
+        bool preserveFailureMetadata = false)
     {
         if (!HasAlternatives(operation))
             return;
 
-        var headerText = Call(Id("String"), new BinaryExpressionNode(header, BinaryOperator.NullishCoalescing, Str(string.Empty)));
-        var firstPart = Call(Member(Call(Member(headerText, "split"), Str(";")), "shift"));
-        var trimmed = Call(Member(new BinaryExpressionNode(firstPart, BinaryOperator.NullishCoalescing, Str(string.Empty)), "trim"));
-        var mediaType = Call(Member(trimmed, "toLowerCase"));
-        statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseMediaType"), type: null, initializer: mediaType));
+        statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseMediaType"), type: null,
+            initializer: NormalizeContentType(header)));
 
         foreach (var variant in operation.Responses)
         {
             var alternatives = Alternatives(operation, variant);
-            if (alternatives.Count == 0)
+            if (alternatives.Count == 0 || preserveFailureMetadata && TypeScriptResponseBody.IsTypedHttpFailure(variant))
                 continue;
 
             var media = new ArrayLiteralExpressionNode(alternatives.Select(alternative => (ExpressionNode)Str(alternative.Name.ToLowerInvariant())).ToArray());
@@ -91,6 +90,17 @@ internal static class TypeScriptResponseMedia
                 new BinaryExpressionNode(StatusMatches(Member(response, "status"), variant.StatusCode), BinaryOperator.LogicalAnd, unsupported),
                 new BlockNode([new ThrowStatementNode(new CallExpressionNode(Id("Error"), [message], isNewExpression: true))])));
         }
+    }
+
+    /// <summary>Normalizes an observed Content-Type without its parameters.</summary>
+    /// <param name="header">The Content-Type value supplied by the transport.</param>
+    /// <returns>The lowercase type and subtype, or an empty string.</returns>
+    internal static ExpressionNode NormalizeContentType(ExpressionNode header)
+    {
+        var headerText = Call(Id("String"), new BinaryExpressionNode(header, BinaryOperator.NullishCoalescing, Str(string.Empty)));
+        var firstPart = Call(Member(Call(Member(headerText, "split"), Str(";")), "shift"));
+        var trimmed = Call(Member(new BinaryExpressionNode(firstPart, BinaryOperator.NullishCoalescing, Str(string.Empty)), "trim"));
+        return Call(Member(trimmed, "toLowerCase"));
     }
 
     /// <summary>Selects the matching body validator for a response after its content-type guard.</summary>
@@ -152,8 +162,13 @@ internal static class TypeScriptResponseMedia
     /// <param name="media">A declared response representation.</param>
     /// <returns>True for schema-bearing JSON or a plain-text string.</returns>
     private static bool IsSupported(IrResponseMediaType media) => media.Type is not null
-        && (IsPlainText(media) || media.Name.Equals("application/json", StringComparison.OrdinalIgnoreCase)
-            || media.Name.Equals("text/json", StringComparison.OrdinalIgnoreCase) || media.Name.EndsWith("+json", StringComparison.OrdinalIgnoreCase));
+        && (IsPlainText(media) || IsJson(media.Name));
+
+    /// <summary>Identifies JSON media types and those with a structured JSON suffix.</summary>
+    /// <param name="name">The media type declared for the response.</param>
+    /// <returns>True when the nominal body format is JSON.</returns>
+    private static bool IsJson(string name) => name.Equals("application/json", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("text/json", StringComparison.OrdinalIgnoreCase) || name.EndsWith("+json", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Builds a stable schema suffix distinct from the status schema used by existing generators.</summary>
     /// <param name="response">The response declaring the schema.</param>
