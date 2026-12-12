@@ -384,10 +384,19 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
         string result;
         if (node.PreferMultilineFormat && node.Properties.Count > 0)
         {
-            var indent = new string(' ', (_indentLevel + 1) * 4);
-            var closingIndent = new string(' ', _indentLevel * 4);
-            var propertyLines = node.Properties.Select(p => indent + VisitPropertyAssignment(p));
-            result = "{" + Environment.NewLine + string.Join("," + Environment.NewLine, propertyLines) + Environment.NewLine + closingIndent + "}";
+            var indentLevel = _indentLevel;
+            _indentLevel++;
+            try
+            {
+                var indent = new string(' ', _indentLevel * 4);
+                var closingIndent = new string(' ', indentLevel * 4);
+                var propertyLines = node.Properties.Select(p => indent + VisitPropertyAssignment(p));
+                result = "{" + Environment.NewLine + string.Join("," + Environment.NewLine, propertyLines) + Environment.NewLine + closingIndent + "}";
+            }
+            finally
+            {
+                _indentLevel = indentLevel;
+            }
         }
         else
         {
@@ -431,8 +440,8 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
                 bodyText = $"({bodyText})";
             return $"{asyncKw}({parameters}){returnType} => {bodyText}";
         }
-        var blockContent = string.Join(" ", node.BodyBlock!.Statements.Select(Visit));
-        return $"{asyncKw}({parameters}){returnType} => {{ {blockContent} }}";
+        var block = Visit(node.BodyBlock!).Trim();
+        return $"{asyncKw}({parameters}){returnType} => {block}";
     }
 
     public override string VisitTemplateLiteralExpression(TemplateLiteralExpressionNode node)
@@ -464,11 +473,8 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
         var condition = Visit(node.Condition);
         CodeFormatter.AppendLine(sb, _indentLevel, $"if ({condition}) {{");
         _indentLevel++;
-        foreach (var stmt in node.ThenBlock.Statements)
-        {
-            var rendered = Visit(stmt);
-            CodeFormatter.AppendLine(sb, _indentLevel, rendered);
-        }
+        foreach (var statement in node.ThenBlock.Statements)
+            AppendStatement(sb, statement);
         _indentLevel = savedIndent;
         CodeFormatter.AppendLine(sb, _indentLevel, "}");
         return sb.ToString();
@@ -481,11 +487,8 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
         var collection = Visit(node.Collection);
         CodeFormatter.AppendLine(sb, _indentLevel, $"for (const {item} of {collection}) {{");
         _indentLevel++;
-        foreach (var stmt in node.Body.Statements)
-        {
-            var rendered = Visit(stmt);
-            CodeFormatter.AppendLine(sb, _indentLevel, rendered);
-        }
+        foreach (var statement in node.Body.Statements)
+            AppendStatement(sb, statement);
         _indentLevel--;
         CodeFormatter.AppendLine(sb, _indentLevel, "}");
         return sb.ToString();
@@ -556,15 +559,25 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
         var sb = new StringBuilder();
         CodeFormatter.AppendLine(sb, _indentLevel, "{");
         _indentLevel++;
-        foreach (var stmt in node.Statements)
-        {
-            var rendered = Visit(stmt);
-            if (rendered.Length == 0) sb.AppendLine();
-            else CodeFormatter.AppendLine(sb, _indentLevel, rendered);
-        }
+        foreach (var statement in node.Statements)
+            AppendStatement(sb, statement);
         _indentLevel--;
         CodeFormatter.AppendLine(sb, _indentLevel, "}");
         return sb.ToString();
+    }
+
+    /// <summary>Appends a statement without indenting an already formatted control-flow block twice.</summary>
+    /// <param name="destination">The buffer receiving the complete statement.</param>
+    /// <param name="statement">The statement at the current indentation level.</param>
+    private void AppendStatement(StringBuilder destination, StatementNode statement)
+    {
+        var rendered = Visit(statement);
+        if (rendered.Length == 0)
+            destination.AppendLine();
+        else if (rendered.EndsWith('\n'))
+            destination.Append(rendered);
+        else
+            CodeFormatter.AppendLine(destination, _indentLevel, rendered);
     }
 
     public override string VisitImport(ImportNode node)
@@ -974,12 +987,8 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
                 {
                     var savedIndent = _indentLevel;
                     _indentLevel = indentLevel + 1;
-                    foreach (var stmt in node.Body.Statements)
-                    {
-                        var rendered = Visit(stmt);
-                        if (rendered.Length == 0) sb.AppendLine();
-                        else CodeFormatter.AppendLine(sb, _indentLevel, rendered);
-                    }
+                    foreach (var statement in node.Body.Statements)
+                        AppendStatement(sb, statement);
                     _indentLevel = savedIndent;
                 }
                 CodeFormatter.AppendLine(sb, indentLevel, "};");
@@ -993,12 +1002,8 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
             {
                 var savedIndent = _indentLevel;
                 _indentLevel = indentLevel + 1;
-                foreach (var stmt in node.Body.Statements)
-                {
-                    var rendered = Visit(stmt);
-                    if (rendered.Length == 0) sb.AppendLine();
-                    else CodeFormatter.AppendLine(sb, _indentLevel, rendered);
-                }
+                foreach (var statement in node.Body.Statements)
+                    AppendStatement(sb, statement);
                 _indentLevel = savedIndent;
             }
             else
@@ -1348,18 +1353,17 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
         return $"const {name}{type}{initializer};";
     }
     
+    /// <inheritdoc />
     public override string VisitTryCatchStatement(TryCatchStatementNode node)
     {
         var sb = new StringBuilder();
         var savedIndent = _indentLevel;
         CodeFormatter.AppendLine(sb, _indentLevel, "try {");
         _indentLevel++;
-        foreach (var stmt in node.TryBlock.Statements)
-        {
-            var rendered = Visit(stmt);
-            CodeFormatter.AppendLine(sb, _indentLevel, rendered);
-        }
+        foreach (var statement in node.TryBlock.Statements)
+            AppendStatement(sb, statement);
         _indentLevel = savedIndent;
+        CodeFormatter.AppendLine(sb, _indentLevel, "}");
         if (node.CatchClauses.Count > 0)
         {
             foreach (var catchClause in node.CatchClauses)
@@ -1372,11 +1376,8 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
         {
             CodeFormatter.AppendLine(sb, _indentLevel, "finally {");
             _indentLevel++;
-            foreach (var stmt in node.FinallyBlock.Statements)
-            {
-                var rendered = Visit(stmt);
-                CodeFormatter.AppendLine(sb, _indentLevel, rendered);
-            }
+            foreach (var statement in node.FinallyBlock.Statements)
+                AppendStatement(sb, statement);
             _indentLevel = savedIndent;
             CodeFormatter.AppendLine(sb, _indentLevel, "}");
         }
@@ -1395,14 +1396,11 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
         var savedIndent = _indentLevel;
         var exceptionVar = node.ExceptionVariable != null ? node.ExceptionVariable.Name : "";
         var exceptionType = node.ExceptionType != null ? $": {RenderType(node.ExceptionType)}" : "";
-        var exception = !string.IsNullOrEmpty(exceptionVar) ? $"({exceptionVar}{exceptionType})" : "";
-        CodeFormatter.AppendLine(sb, _indentLevel, $"catch {exception} {{");
+        var exception = !string.IsNullOrEmpty(exceptionVar) ? $" ({exceptionVar}{exceptionType})" : "";
+        CodeFormatter.AppendLine(sb, _indentLevel, $"catch{exception} {{");
         _indentLevel++;
-        foreach (var stmt in node.Body.Statements)
-        {
-            var rendered = Visit(stmt);
-            CodeFormatter.AppendLine(sb, _indentLevel, rendered);
-        }
+        foreach (var statement in node.Body.Statements)
+            AppendStatement(sb, statement);
         _indentLevel = savedIndent;
         CodeFormatter.AppendLine(sb, _indentLevel, "}");
         return sb.ToString();

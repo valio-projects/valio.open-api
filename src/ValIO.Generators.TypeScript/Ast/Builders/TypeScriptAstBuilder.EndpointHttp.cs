@@ -227,7 +227,10 @@ public partial class TypeScriptAstBuilder
         var baseInit = new ObjectLiteralExpressionNode(initProps.ToImmutableList(), type: null, metadata: null, preferMultilineFormat: true);
         var optionsRef = new IdentifierExpressionNode(new IdentifierNode("options"));
         var emptyObj = new ObjectLiteralExpressionNode(ImmutableList<PropertyAssignmentNode>.Empty);
-        var optionsSpread = new BinaryExpressionNode(optionsRef, BinaryOperator.NullishCoalescing, emptyObj);
+        var parsingPolicy = TypeScriptResponseParsing.Enabled(operation, _options);
+        var emitHook = parsingPolicy && _options!.EmitResponseParseErrorHook;
+        var optionsSpread = new BinaryExpressionNode(TypeScriptResponseParsing.RequestOptions(optionsRef, emitHook),
+            BinaryOperator.NullishCoalescing, emptyObj);
         var placeholder = new IdentifierNode("_");
         var mergedProps = new List<PropertyAssignmentNode>
         {
@@ -279,26 +282,52 @@ public partial class TypeScriptAstBuilder
 
         statements.Add(CreateBlankLineStatement());
 
-        var decodeBody = exactJsonNumbers
-            ? TypeScriptExactJson.DecodeFetchResponse(Id("response"))
-            : new AwaitExpressionNode(new CallExpressionNode(Member(Id("response"), "json"), ImmutableList<ExpressionNode>.Empty));
-        TypeScriptResponseMedia.AddContentTypeGuards(operation, Id("response"),
-            new CallExpressionNode(Member(Member(Id("response"), "headers"), "get"), [Str("content-type")]), statements);
+        var responseRef = Id("response");
+        var includeResponseHeaders = _options?.IncludeResponseHeaders == true;
+        if (parsingPolicy)
+        {
+            if (includeResponseHeaders)
+                statements.AddRange(TypeScriptResponseHeaders.ReadFetch(Member(responseRef, "headers")));
+            TypeScriptResponseParsing.AddFetchParser(operation, _options!, statements, "fetch", Id("init"));
+        }
+        var bodyStart = statements.Count;
+        var preserveFailureMetadata = includeResponseHeaders || parsingPolicy;
+        var decodeBody = parsingPolicy
+            ? TypeScriptResponseParsing.ReadFetchJson(responseRef, exactJsonNumbers)
+            : exactJsonNumbers ? TypeScriptExactJson.DecodeFetchResponse(responseRef)
+                : new AwaitExpressionNode(new CallExpressionNode(Member(responseRef, "json"), []));
+        var binaryStatuses = operation.Responses
+            .Where(response => TypeScriptBinaryResponse.IsBinarySuccess(operation, response))
+            .Select(response => (ExpressionNode)new LiteralExpressionNode(int.Parse(response.StatusCode), LiteralKind.Number))
+            .ToArray();
+        if (binaryStatuses.Length > 0)
+        {
+            var isBinaryStatus = new CallExpressionNode(
+                Member(new ArrayLiteralExpressionNode(binaryStatuses), "includes"), [Member(responseRef, "status")]);
+            var readBlob = new AwaitExpressionNode(new CallExpressionNode(Member(responseRef, "blob"), []));
+            decodeBody = new ConditionalExpressionNode(isBinaryStatus, readBlob, decodeBody);
+        }
+
+        TypeScriptResponseMedia.AddContentTypeGuards(operation, responseRef,
+            new CallExpressionNode(Member(Member(responseRef, "headers"), "get"), [Str("content-type")]), statements, preserveFailureMetadata);
+        var failureFallback = preserveFailureMetadata ? TypeScriptResponseBody.AddFetchFailureFallback(operation, responseRef, statements) : null;
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("responseData"), type: null,
-            initializer: TypeScriptResponseBody.ReadFetch(operation, Id("response"), decodeBody)));
+            initializer: TypeScriptResponseBody.ReadFetch(operation, responseRef, decodeBody, failureFallback, Member(Id("init"), "signal"),
+                preserveFailureMetadata, preserveParseErrors: parsingPolicy)));
         statements.Add(CreateBlankLineStatement());
 
         if (useResultType)
         {
-            var includeResponseHeaders = _options?.IncludeResponseHeaders == true;
-            if (includeResponseHeaders)
+            if (includeResponseHeaders && !parsingPolicy)
                 statements.AddRange(TypeScriptResponseHeaders.ReadFetch(Member(Id("response"), "headers")));
 
-            var responseStatusRef = new MemberAccessExpressionNode(
-                new IdentifierExpressionNode(new IdentifierNode("response")),
-                new IdentifierNode("status"));
+            statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseStatus"),
+                initializer: Member(Id("response"), "status")));
+            var responseStatusRef = Id("responseStatus");
             var responseDataRef = new IdentifierExpressionNode(new IdentifierNode("responseData"));
+            var hasResponseData = TypeScriptResponseBody.AddResponseDataAvailability(operation, responseDataRef,
+                statements, preserveFailureMetadata);
             var responsesWithType = operation.Responses
                 .Where(r => int.TryParse(r.StatusCode, out _))
                 .ToList();
@@ -308,6 +337,15 @@ public partial class TypeScriptAstBuilder
                 var statusCode = int.Parse(resp.StatusCode);
                 var isSuccessful = statusCode >= 200 && statusCode < 300;
                 var parseCall = TypeScriptResponseMedia.SelectBody(operation, resp, variant => BuildStatusResultBody(operation, variant, responseDataRef));
+                if (_validation.IsEnabled && !ReferenceEquals(parseCall, responseDataRef))
+                {
+                    if (parsingPolicy)
+                        parseCall = TypeScriptResponseParsing.Parse("schema", parseCall);
+                    else if (includeResponseHeaders)
+                        parseCall = TypeScriptResponseBody.ValidateFailure(resp, parseCall);
+                }
+                var responseBranch = new List<StatementNode>();
+                parseCall = TypeScriptResponseBody.BindResultBody(parseCall, responseBranch);
 
                 var returnObj = new ObjectLiteralExpressionNode(new[]
                 {
@@ -320,12 +358,12 @@ public partial class TypeScriptAstBuilder
                         new LiteralExpressionNode(!isSuccessful, LiteralKind.Boolean))
                 }.ToImmutableList());
 
-                var statusLiteral = new LiteralExpressionNode(statusCode, LiteralKind.Number);
-                var condition = new BinaryExpressionNode(responseStatusRef, BinaryOperator.Equal, statusLiteral);
+                var condition = TypeScriptResponseBody.MatchStatus(resp, responseStatusRef, hasResponseData);
 
+                responseBranch.Add(new ReturnStatementNode(TypeScriptResponseHeaders.Attach(returnObj, includeResponseHeaders)));
                 statements.Add(new IfStatementNode(
                     condition,
-                    new BlockNode([new ReturnStatementNode(TypeScriptResponseHeaders.Attach(returnObj, includeResponseHeaders))]),
+                    new BlockNode(responseBranch),
                     null));
             }
 
@@ -334,13 +372,14 @@ public partial class TypeScriptAstBuilder
                 {
                     new PropertyAssignmentNode(new IdentifierNode("status"), responseStatusRef),
                     new PropertyAssignmentNode(new IdentifierNode("body"), responseDataRef),
-                    // Undocumented status → catch-all `…ResultOther`, which is typed as a literal failure
-                    // (isSuccessful: false, isFailed: true) to keep the result union discriminable.
+                    // The catch-all is typed as a literal failure to keep the union discriminable.
                     new PropertyAssignmentNode(new IdentifierNode("isSuccessful"),
                         new LiteralExpressionNode(false, LiteralKind.Boolean)),
                     new PropertyAssignmentNode(new IdentifierNode("isFailed"),
                         new LiteralExpressionNode(true, LiteralKind.Boolean))
                 }.ToImmutableList()), includeResponseHeaders)));
+            if (parsingPolicy)
+                TypeScriptResponseParsing.WrapResult(statements, bodyStart, includeResponseHeaders);
         }
         else if (operationReturnType is not SimpleTypeNode { Name.Name: "void" })
         {

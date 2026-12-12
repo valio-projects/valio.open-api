@@ -49,6 +49,9 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
     /// <summary>Whether this client reads and writes JSON using exact numeric tokens.</summary>
     private readonly bool _exactJsonNumbers;
 
+    /// <summary>The selected transport and response parsing options.</summary>
+    private readonly TypeScriptGenerationOptions? _options;
+
     /// <summary>Whether the selected transport uses the native stream result contract.</summary>
     private readonly bool _streamBinaryResponses;
 
@@ -62,6 +65,7 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
         : base(documentContext)
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
+        _options = options;
         _validation = Validation.ClientValidationStrategyFactory.Create(options);
         _uuidFormat = options?.UuidFormat;
 
@@ -165,6 +169,9 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
                 || hasResultType && !operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase))
             && !imports.Any(import => import.From == TypeScriptExactJson.PackageName))
             imports.Add(TypeScriptExactJson.Import());
+
+        if (hasResultType && TypeScriptResponseParsing.Enabled(operation, _options))
+            imports.AddRange(TypeScriptResponseParsing.Imports(fileOrganization, axios: false, emitHook: _options!.EmitResponseParseErrorHook));
 
         if (hasParameters)
             imports.Add(new ImportNode(
@@ -327,9 +334,12 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
                 isRequired: true));
 
         // Next.js fetch options: RequestInit augmented with { next?: { revalidate, tags } }.
+        var optionsType = BuildOptionsType();
+        if (hasResultType && TypeScriptResponseParsing.Enabled(operation, _options) && _options!.EmitResponseParseErrorHook)
+            optionsType = TypeScriptResponseParsing.OptionsType(optionsType, axios: false);
         parameters.Add(new ParameterDeclarationNode(
             name: new IdentifierNode("options"),
-            type: BuildOptionsType(),
+            type: optionsType,
             isRequired: false,
             documentation: new CommentNode("Optional Next.js fetch options (cache, next.revalidate, next.tags, headers, …).", CommentKind.JSDoc)));
 
@@ -385,10 +395,12 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
         var streamingResponses = operation.Responses.Where(response => IsStreamingResponse(operation, response)).ToArray();
         var hasStreams = streamingResponses.Length > 0;
         var includeHeaders = _includeResponseHeaders || hasStreams;
+        var parsingPolicy = hasResultType && TypeScriptResponseParsing.Enabled(operation, _options);
+        var emitHook = parsingPolicy && _options!.EmitResponseParseErrorHook;
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("requestInit"),
             type: null,
-            initializer: BuildFetchInit(operation, sources, requestHeaders, hasParameters, isCacheable, cacheTagsFnName, hasStreams)));
+            initializer: BuildFetchInit(operation, sources, requestHeaders, hasParameters, isCacheable, cacheTagsFnName, hasStreams, emitHook)));
         statements.Add(new BlankLineStatementNode());
 
         var fetchCall = new CallExpressionNode(
@@ -417,25 +429,38 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
             AddStreamingResultBranches(operation, streamingResponses, statements);
         }
 
+        if (parsingPolicy)
+        {
+            if (includeHeaders && !hasStreams)
+                statements.AddRange(TypeScriptResponseHeaders.ReadFetch(Member(Id("response"), "headers")));
+            TypeScriptResponseParsing.AddFetchParser(operation, _options!, statements, "nextjs", Id("requestInit"));
+        }
+        var bodyStart = statements.Count;
+        var preserveFailureMetadata = _includeResponseHeaders || parsingPolicy;
+
         var bodyJson = new CastExpressionNode(
             Simple("unknown", isPrimitive: true),
-            _exactJsonNumbers
-                ? TypeScriptExactJson.DecodeFetchResponse(Id("response"))
-                : new AwaitExpressionNode(new CallExpressionNode(Member(Id("response"), "json"), ImmutableList<ExpressionNode>.Empty)),
+            parsingPolicy ? TypeScriptResponseParsing.ReadFetchJson(Id("response"), _exactJsonNumbers)
+                : _exactJsonNumbers ? TypeScriptExactJson.DecodeFetchResponse(Id("response"))
+                    : new AwaitExpressionNode(new CallExpressionNode(Member(Id("response"), "json"), ImmutableList<ExpressionNode>.Empty)),
             useAsOperator: true);
         TypeScriptResponseMedia.AddContentTypeGuards(operation, Id("response"),
-            new CallExpressionNode(Member(Member(Id("response"), "headers"), "get"), [String("content-type")]), statements);
+            new CallExpressionNode(Member(Member(Id("response"), "headers"), "get"), [String("content-type")]), statements, preserveFailureMetadata);
+        var failureFallback = preserveFailureMetadata ? TypeScriptResponseBody.AddFetchFailureFallback(operation, Id("response"), statements) : null;
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("responseData"),
             type: null,
-            initializer: TypeScriptResponseBody.ReadFetch(operation, Id("response"), bodyJson)));
-        if (includeHeaders && !hasStreams)
+            initializer: TypeScriptResponseBody.ReadFetch(operation, Id("response"), bodyJson, failureFallback, Member(Id("requestInit"), "signal"),
+                preserveFailureMetadata, preserveParseErrors: parsingPolicy)));
+        if (includeHeaders && !hasStreams && !parsingPolicy)
             statements.AddRange(TypeScriptResponseHeaders.ReadFetch(Member(Id("response"), "headers")));
 
         statements.Add(new BlankLineStatementNode());
 
-        AddStatusResultBranches(operation, statements, includeHeaders);
+        AddStatusResultBranches(operation, statements, includeHeaders, parsingPolicy);
         statements.Add(BuildFallbackResult(operation, includeHeaders));
+        if (parsingPolicy)
+            TypeScriptResponseParsing.WrapResult(statements, bodyStart, includeHeaders);
 
         return new BlockNode(statements.ToImmutableList());
     }
@@ -511,14 +536,16 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
     /// <param name="isCacheable">Whether the operation supports Next.js cache configuration.</param>
     /// <param name="cacheTagsFnName">The generated helper that derives cache tags for the operation.</param>
     /// <param name="hasStreams">Whether storing the response would consume or buffer a streaming body.</param>
+    /// <param name="emitHook">Whether to remove the local response parse hook from the native request options.</param>
     /// <returns>The generated <c>RequestInit</c> object literal.</returns>
     private ObjectLiteralExpressionNode BuildFetchInit(IrOperation operation, TypeScriptParameterSources sources,
-        ExpressionNode requestHeaders, bool hasParameters, bool isCacheable, string cacheTagsFnName, bool hasStreams)
+        ExpressionNode requestHeaders, bool hasParameters, bool isCacheable, string cacheTagsFnName, bool hasStreams, bool emitHook)
     {
         var props = new List<PropertyAssignmentNode>
         {
             // Caller options first; the operation-fixed parts below override them.
-            SpreadProperty(new BinaryExpressionNode(Id("options"), BinaryOperator.NullishCoalescing, EmptyObject())),
+            SpreadProperty(new BinaryExpressionNode(TypeScriptResponseParsing.RequestOptions(Id("options"), emitHook),
+                BinaryOperator.NullishCoalescing, EmptyObject())),
             new(new IdentifierNode("method"), String(operation.HttpMethod.ToUpperInvariant())),
         };
 
@@ -614,19 +641,34 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
     /// <param name="operation">The operation whose response contract is generated.</param>
     /// <param name="statements">The function statements receiving the response branches.</param>
     /// <param name="includeHeaders">Whether this operation exposes the received headers.</param>
-    private void AddStatusResultBranches(IrOperation operation, List<StatementNode> statements, bool includeHeaders)
+    /// <param name="parsingPolicy">Whether decoding failures follow the selected parser and hook policy.</param>
+    private void AddStatusResultBranches(IrOperation operation, List<StatementNode> statements, bool includeHeaders, bool parsingPolicy)
     {
-        var responseStatus = Member(Id("response"), "status");
+        statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseStatus"),
+            initializer: Member(Id("response"), "status")));
+        var responseStatus = Id("responseStatus");
         var responseData = Id("responseData");
+        var hasResponseData = TypeScriptResponseBody.AddResponseDataAvailability(operation, responseData,
+            statements, _includeResponseHeaders || parsingPolicy);
 
         foreach (var response in operation.Responses.Where(r => int.TryParse(r.StatusCode, out _) && !IsStreamingResponse(operation, r)))
         {
             var statusCode = int.Parse(response.StatusCode);
             var body = TypeScriptResponseMedia.SelectBody(operation, response, variant => BuildResponseBody(operation, variant, responseData));
+            if (_validation.IsEnabled && !ReferenceEquals(body, responseData))
+            {
+                if (parsingPolicy)
+                    body = TypeScriptResponseParsing.Parse("schema", body);
+                else if (_includeResponseHeaders)
+                    body = TypeScriptResponseBody.ValidateFailure(response, body);
+            }
 
+            var responseBranch = new List<StatementNode>();
+            body = TypeScriptResponseBody.BindResultBody(body, responseBranch);
+            responseBranch.Add(BuildStatusResult(operation, statusCode, body, includeHeaders));
             statements.Add(new IfStatementNode(
-                new BinaryExpressionNode(responseStatus, BinaryOperator.Equal, Number(statusCode)),
-                new BlockNode([BuildStatusResult(operation, statusCode, body, includeHeaders)])));
+                TypeScriptResponseBody.MatchStatus(response, responseStatus, hasResponseData),
+                new BlockNode(responseBranch)));
         }
     }
 
@@ -645,18 +687,18 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
             result, useAsOperator: true));
     }
 
-    /// <summary>Returns an undocumented response as the discriminable fallback failure.</summary>
+    /// <summary>Returns an unmatched response as the discriminable fallback failure.</summary>
     /// <param name="operation">The operation whose fallback result is returned.</param>
     /// <param name="includeHeaders">Whether this operation exposes the received headers.</param>
     /// <returns>The return statement preserving the actual status and decoded body.</returns>
     private ReturnStatementNode BuildFallbackResult(IrOperation operation, bool includeHeaders)
     {
         var resultTypeName = _resultsBuilder.ResultTypeName(operation.MethodName);
-        // Undocumented status → catch-all `…ResultOther`, a literal failure so the union stays discriminable.
+        // The catch-all is typed as a literal failure to keep the union discriminable.
         return new ReturnStatementNode(new CastExpressionNode(
             Simple(resultTypeName),
             TypeScriptResponseHeaders.Attach(Object(
-                ("status", Member(Id("response"), "status")),
+                ("status", Id("responseStatus")),
                 ("body", Id("responseData")),
                 ("isSuccessful", Bool(false)),
                 ("isFailed", Bool(true))), includeHeaders),

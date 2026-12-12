@@ -1147,14 +1147,23 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         var (_, axiosInstanceImport) = GetAxiosInstanceImport();
         result.Add(axiosInstanceImport);
 
+        var parsingPolicy = TypeScriptResponseParsing.Enabled(operation, _options);
+        var emitHook = parsingPolicy && _options!.EmitResponseParseErrorHook;
+        var axiosTypes = new List<IdentifierNode> { new("AxiosRequestConfig"), new("AxiosInstance") };
+        if (emitHook)
+            axiosTypes.Add(new IdentifierNode("AxiosResponse"));
+
         result.Add(new ImportNode(
-            items: new[] { new IdentifierNode("AxiosRequestConfig"), new IdentifierNode("AxiosInstance") }.ToImmutableList(),
+            items: axiosTypes.ToImmutableList(),
             from: "axios",
             kind: ImportKind.Named,
             isTypeOnly: true));
 
         AddCommonEndpointImports(result, operation, fileOrganization);
         AddExactJsonImport(result, operation, needsResponseCodec: HasExactAxiosResponse(operation));
+        if (parsingPolicy)
+            result.AddRange(TypeScriptResponseParsing.Imports(fileOrganization, axios: true, emitHook: emitHook,
+                readsAxiosText: HasExactAxiosResponse(operation)));
         result.AddRange(existingImports);
         return result;
     }
@@ -1172,6 +1181,8 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         AddCommonEndpointImports(result, operation, fileOrganization);
         AddExactJsonImport(result, operation, needsResponseCodec: operation.Responses.Any(r => r.Type != null)
             && !operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase));
+        if (TypeScriptResponseParsing.Enabled(operation, _options))
+            result.AddRange(TypeScriptResponseParsing.Imports(fileOrganization, axios: false, emitHook: _options!.EmitResponseParseErrorHook));
         result.AddRange(existingImports);
         return result;
     }
@@ -1309,7 +1320,9 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             var optionsTypeName = transport == "axios"
                 ? "AxiosRequestConfig"
                 : "RequestInit";
-            var optionsType = new SimpleTypeNode(new IdentifierNode(optionsTypeName), isPrimitive: false, isNullable: false, isOptional: false);
+            TypeNode optionsType = new SimpleTypeNode(new IdentifierNode(optionsTypeName), isPrimitive: false, isNullable: false, isOptional: false);
+            if (TypeScriptResponseParsing.Enabled(operation, _options) && _options!.EmitResponseParseErrorHook)
+                optionsType = TypeScriptResponseParsing.OptionsType(optionsType, axios: transport == "axios");
             var optionsDoc = transport == "axios"
                 ? "Optional Axios request config (headers, timeout, etc.)"
                 : "Optional RequestInit (headers, credentials, etc.)";
@@ -1429,6 +1442,11 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
 
         var useResultType = operation.Responses.Any(r => r.Type != null);
         var negotiatedResponse = TypeScriptResponseMedia.HasAlternatives(operation);
+        var includeResponseHeaders = _options?.IncludeResponseHeaders == true;
+        var parsingPolicy = TypeScriptResponseParsing.Enabled(operation, _options);
+        var emitHook = parsingPolicy && _options!.EmitResponseParseErrorHook;
+        var preserveFailureMetadata = includeResponseHeaders || parsingPolicy;
+        var readsAxiosText = parsingPolicy && HasExactAxiosResponse(operation);
         var operationReturnType = useResultType
             ? new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: false)
             : ExtractReturnType(operation.Responses);
@@ -1441,7 +1459,8 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         var optionsRef = new IdentifierExpressionNode(new IdentifierNode("options"));
         var signalRef = new IdentifierExpressionNode(new IdentifierNode("signal"));
         var emptyObject = new ObjectLiteralExpressionNode(ImmutableList<PropertyAssignmentNode>.Empty);
-        var optionsSpread = new BinaryExpressionNode(optionsRef, BinaryOperator.NullishCoalescing, emptyObject);
+        var optionsSpread = new BinaryExpressionNode(TypeScriptResponseParsing.RequestOptions(optionsRef, emitHook),
+            BinaryOperator.NullishCoalescing, emptyObject);
         var signalSpread = new ConditionalExpressionNode(
             signalRef,
             new ObjectLiteralExpressionNode(new[]
@@ -1471,7 +1490,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         if (exactJsonNumbers && operation.RequestBody is { IsJson: true })
             mergedConfigProps.Add(new PropertyAssignmentNode(new IdentifierNode("transformRequest"),
                 new ArrayLiteralExpressionNode([TypeScriptExactJson.AxiosRequestTransform()])));
-        if (negotiatedResponse)
+        if (negotiatedResponse || readsAxiosText)
         {
             var identityTransform = new ArrowFunctionExpressionNode([new(new IdentifierNode("data"), type: null)], Id("data"));
             mergedConfigProps.Add(new PropertyAssignmentNode(new IdentifierNode("responseType"), Str("text")));
@@ -1482,7 +1501,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         {
             mergedConfigProps.Add(new PropertyAssignmentNode(new IdentifierNode("responseType"), Str("text")));
             mergedConfigProps.Add(new PropertyAssignmentNode(new IdentifierNode("transformResponse"),
-                new ArrayLiteralExpressionNode([TypeScriptExactJson.AxiosResponseTransform()])));
+                new ArrayLiteralExpressionNode([TypeScriptExactJson.AxiosResponseTransform(includeResponseHeaders)])));
         }
 
         if (useResultType)
@@ -1512,25 +1531,42 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
 
         if (useResultType)
         {
-            var includeResponseHeaders = _options?.IncludeResponseHeaders == true;
-            if (includeResponseHeaders || negotiatedResponse)
+            if (preserveFailureMetadata || negotiatedResponse)
                 statements.AddRange(TypeScriptResponseHeaders.ReadAxios(Member(Id("response"), "headers")));
+            if (parsingPolicy)
+                TypeScriptResponseParsing.AddAxiosParser(operation, _options!, statements);
+            var bodyStart = statements.Count;
 
-            ExpressionNode responseDataRef = new MemberAccessExpressionNode(
-                new IdentifierExpressionNode(new IdentifierNode("response")),
-                new IdentifierNode("data"));
-            var responseStatusRef = new MemberAccessExpressionNode(
-                new IdentifierExpressionNode(new IdentifierNode("response")),
-                new IdentifierNode("status"));
-            if (negotiatedResponse)
+            ExpressionNode responseBody = Member(Id("response"), "data");
+            statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseStatus"),
+                initializer: Member(Id("response"), "status")));
+            var responseStatusRef = Id("responseStatus");
+            if (negotiatedResponse || preserveFailureMetadata)
             {
                 var contentType = new CallExpressionNode(Member(Id("Reflect"), "get"), [Id("responseHeaders"), Str("content-type")]);
-                TypeScriptResponseMedia.AddContentTypeGuards(operation, Id("response"), contentType, statements);
-                statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseData"), type: null,
-                    initializer: TypeScriptResponseBody.Read(operation, responseStatusRef,
-                        TypeScriptResponseMedia.DecodeAxiosResponse(responseDataRef, exactJsonNumbers))));
-                responseDataRef = Id("responseData");
+                TypeScriptResponseMedia.AddContentTypeGuards(operation, Id("response"), contentType, statements, preserveFailureMetadata);
+                var failureFallback = preserveFailureMetadata
+                    ? TypeScriptResponseBody.AddFailureFallback(operation, responseStatusRef, contentType, statements)
+                    : null;
+                if (readsAxiosText)
+                {
+                    responseBody = TypeScriptResponseParsing.ReadAxiosJson(responseBody, contentType, exactJsonNumbers);
+                    responseBody = TypeScriptResponseBody.Read(operation, responseStatusRef, responseBody);
+                }
+                else if (negotiatedResponse)
+                {
+                    responseBody = TypeScriptResponseMedia.DecodeAxiosResponse(responseBody, exactJsonNumbers);
+                    if (includeResponseHeaders)
+                        responseBody = TypeScriptResponseBody.DecodeFailure(responseStatusRef, responseBody);
+                    responseBody = TypeScriptResponseBody.Read(operation, responseStatusRef, responseBody);
+                }
+                if (failureFallback is not null)
+                    responseBody = new ConditionalExpressionNode(failureFallback, Id("undefined"), responseBody);
             }
+            statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseData"), initializer: responseBody));
+            var responseDataRef = Id("responseData");
+            var hasResponseData = TypeScriptResponseBody.AddResponseDataAvailability(operation, responseDataRef,
+                statements, preserveFailureMetadata);
             var responsesWithType = operation.Responses
                 .Where(r => int.TryParse(r.StatusCode, out _))
                 .ToList();
@@ -1541,6 +1577,15 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                 var isSuccessful = statusCode >= 200 && statusCode < 300;
                 var parseCall = TypeScriptResponseMedia.SelectBody(operation, resp,
                     variant => BuildStatusResultBody(operation, variant, responseDataRef));
+                if (_validation.IsEnabled && !ReferenceEquals(parseCall, responseDataRef))
+                {
+                    if (parsingPolicy)
+                        parseCall = TypeScriptResponseParsing.Parse("schema", parseCall);
+                    else if (includeResponseHeaders)
+                        parseCall = TypeScriptResponseBody.ValidateFailure(resp, parseCall);
+                }
+                var responseBranch = new List<StatementNode>();
+                parseCall = TypeScriptResponseBody.BindResultBody(parseCall, responseBranch);
 
                 var returnObj = new ObjectLiteralExpressionNode(new[]
                 {
@@ -1553,12 +1598,12 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                         new LiteralExpressionNode(!isSuccessful, LiteralKind.Boolean))
                 }.ToImmutableList());
 
-                var statusLiteral = new LiteralExpressionNode(statusCode, LiteralKind.Number);
-                var condition = new BinaryExpressionNode(responseStatusRef, BinaryOperator.Equal, statusLiteral);
+                var condition = TypeScriptResponseBody.MatchStatus(resp, responseStatusRef, hasResponseData);
 
+                responseBranch.Add(new ReturnStatementNode(TypeScriptResponseHeaders.Attach(returnObj, includeResponseHeaders)));
                 statements.Add(new IfStatementNode(
                     condition,
-                    new BlockNode([new ReturnStatementNode(TypeScriptResponseHeaders.Attach(returnObj, includeResponseHeaders))]),
+                    new BlockNode(responseBranch),
                     null));
             }
 
@@ -1574,6 +1619,8 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                     new PropertyAssignmentNode(new IdentifierNode("isFailed"),
                         new LiteralExpressionNode(true, LiteralKind.Boolean))
                 }.ToImmutableList()), includeResponseHeaders)));
+            if (parsingPolicy)
+                TypeScriptResponseParsing.WrapResult(statements, bodyStart, includeResponseHeaders);
         }
         else if (operationReturnType is not SimpleTypeNode { Name.Name: "void" })
         {

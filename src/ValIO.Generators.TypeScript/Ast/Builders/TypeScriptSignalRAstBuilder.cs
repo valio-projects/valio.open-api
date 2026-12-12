@@ -45,8 +45,9 @@ internal sealed class TypeScriptSignalRAstBuilder(INamingConverter naming)
         var connectionType = new GenericTypeNode(new("Pick"),
             [new ImportTypeNode("@microsoft/signalr", new("HubConnection")), connectionMethods]);
         var factory = new FunctionDeclarationNode(new("create" + hub.Name + "SignalRClient"),
-            parameters: [new(new("connection"), connectionType)], body: new BlockNode([new ReturnStatementNode(client)]),
-            documentation: new CommentNode("Wraps an existing connection with the hub's typed methods and subscriptions.", CommentKind.JSDoc),
+            parameters: [new(new("connection"), connectionType), new(new("subscribe"), SubscriptionType(), isRequired: false)],
+            body: new BlockNode([new ReturnStatementNode(client)]),
+            documentation: new CommentNode("Wraps an existing connection with typed methods and subscriptions. A custom subscriber can validate untrusted wire arguments and returns its unsubscribe function.", CommentKind.JSDoc),
             isExported: true);
         var path = new VariableDeclarationNode(new(naming.ToCamelCase(hub.Name) + "HubPath"),
             initializer: Literal(hub.Path), documentation: new CommentNode("Path declared by the owner for this hub.", CommentKind.JSDoc),
@@ -102,9 +103,24 @@ internal sealed class TypeScriptSignalRAstBuilder(INamingConverter naming)
         var on = new CallExpressionNode(ConnectionMember("on"), [Literal(notification.Name), handler]);
         var off = new CallExpressionNode(ConnectionMember("off"), [Literal(notification.Name), handler]);
         var unsubscribe = new ArrowFunctionExpressionNode([], off);
-        var body = new BlockNode([new ExpressionStatementNode(on), new ReturnStatementNode(unsubscribe)]);
+        var subscribe = new IdentifierExpressionNode(new IdentifierNode("subscribe"));
+        var subscribeWithPolicy = new CallExpressionNode(subscribe, [Literal(notification.Name), handler]);
+        var custom = new IfStatementNode(subscribe, new BlockNode([new ReturnStatementNode(subscribeWithPolicy)]));
+        var body = new BlockNode([custom, new ExpressionStatementNode(on), new ReturnStatementNode(unsubscribe)]);
         return new PropertyAssignmentNode(new(notification.Name),
             new ArrowFunctionExpressionNode([new(new("handler"), handlerType)], body));
+    }
+
+    /// <summary>Derives a wire subscription adapter from SignalR's standard <c>on</c> handler.</summary>
+    /// <returns>A subscriber accepting an event name and the native callback type, then returning its cleanup.</returns>
+    private static FunctionTypeNode SubscriptionType()
+    {
+        var connection = new ImportTypeNode("@microsoft/signalr", new("HubConnection"));
+        var on = new IndexedAccessTypeNode(connection, MethodLiteral("on"));
+        var parameters = new GenericTypeNode(new("Parameters"), [on]);
+        var callback = new IndexedAccessTypeNode(parameters, new SimpleTypeNode(new("number"), literalValue: 1));
+        var cleanup = new FunctionTypeNode([], new SimpleTypeNode(new("void")));
+        return new FunctionTypeNode([new(new("eventName"), new SimpleTypeNode(new("string"))), new(new("handler"), callback)], cleanup);
     }
 
     /// <summary>Builds stable local arguments from the ordered wire signature.</summary>

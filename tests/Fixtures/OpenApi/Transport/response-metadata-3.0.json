@@ -37,6 +37,24 @@
               "text/plain": { "schema": { "type": "string" } },
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/ReportProblem" } }
             }
+          },
+          "403": {
+            "description": "Access is forbidden by report policy.",
+            "content": {
+              "application/problem+json": { "schema": { "$ref": "#/components/schemas/ReportProblem" } }
+            }
+          },
+          "422": {
+            "description": "No applicable report error label is known.",
+            "content": {
+              "application/json": { "schema": { "type": "string", "nullable": true } }
+            }
+          },
+          "503": {
+            "description": "The report owner is temporarily unavailable.",
+            "content": {
+              "application/problem+json": { "schema": { "$ref": "#/components/schemas/ReportProblem" } }
+            }
           }
         }
       }

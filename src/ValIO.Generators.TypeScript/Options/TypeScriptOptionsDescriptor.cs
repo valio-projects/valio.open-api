@@ -102,6 +102,9 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
                 errorList.Add("Option 'exactJsonNumbers' must be a boolean");
         }
 
+        opts.ThrowOnResponseParseError = ReadBoolean(rawOptions, "throwOnResponseParseError", errorList);
+        opts.EmitResponseParseErrorHook = ReadBoolean(rawOptions, "emitResponseParseErrorHook", errorList);
+
         if (rawOptions.TryGetValue("transports", out var transports))
         {
             if (transports.ValueKind == JsonValueKind.Array)
@@ -197,6 +200,21 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         return opts;
     }
 
+    /// <summary>Reads an opt-in Boolean and records invalid configuration values.</summary>
+    /// <param name="options">The supplied generator settings.</param>
+    /// <param name="name">The name of the Boolean option.</param>
+    /// <param name="errors">The configuration diagnostic collection.</param>
+    /// <returns>The configured value or false if it was omitted or invalid.</returns>
+    private static bool ReadBoolean(Dictionary<string, JsonElement> options, string name, List<string> errors)
+    {
+        if (!options.TryGetValue(name, out var value))
+            return false;
+        if (value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            return value.GetBoolean();
+        errors.Add($"Option '{name}' must be a boolean");
+        return false;
+    }
+
     public IReadOnlyList<string> ValidateOptions(object options)
     {
         if (options is not TypeScriptGenerationOptions opts) return ["Invalid options type"];
@@ -236,6 +254,10 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         new(Name: "exactJsonNumbers", Description: "Preserve decimal and int64 JSON numbers with lossless-json. Requires Zod 4.",
             DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
         new(Name: "includeResponseHeaders", Description: "Expose received headers on typed Axios, Fetch, and Next.js results using lowercase names.",
+            DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
+        new(Name: "throwOnResponseParseError", Description: "Throw a diagnostic error when Axios, Fetch, or Next.js cannot decode a typed HTTP failure.",
+            DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
+        new(Name: "emitResponseParseErrorHook", Description: "Expose a per-request hook that receives the parse error and native request and response, and can override the default outcome.",
             DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
         new(
             Name:           "transports",

@@ -4,6 +4,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics.CodeAnalysis;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
@@ -81,6 +82,23 @@ public sealed class ApiResponse<T>
     }
 }
 
+/// <summary>Reports a transport failure after the server status and headers were received.</summary>
+public sealed class ApiResponseBodyException : HttpRequestException
+{
+    /// <summary>Keeps the received metadata before the failed response is disposed.</summary>
+    /// <param name="response">The native response whose body could not be read.</param>
+    /// <param name="error">The transport exception or deadline failure while reading the body.</param>
+    internal ApiResponseBodyException(HttpResponseMessage response, Exception error)
+        : base("The received HTTP response body could not be read.", error, response.StatusCode)
+    {
+        Response = new ApiResponse<object>(response);
+    }
+
+    /// <summary>Gets the observed status, media type, and headers without a confirmed body.</summary>
+    /// <value>The metadata of the failed response.</value>
+    public ApiResponse<object> Response { get; }
+}
+
 /// <summary>Describes a status and one response representation emitted from OpenAPI.</summary>
 internal sealed class ApiResponseContract
 {
@@ -120,6 +138,7 @@ internal static class ApiResponseReader
     /// <param name="contracts">The operation's exact and range response declarations.</param>
     /// <returns>The observed response metadata and any confirmed body.</returns>
     /// <exception cref="HttpRequestException">The transport failed or its timeout expired.</exception>
+    /// <exception cref="ApiResponseBodyException">The body transport failed after the response headers arrived.</exception>
     /// <exception cref="OperationCanceledException">The caller canceled the request.</exception>
     internal static async Task<ApiResponse<T>> SendAsync<T>(HttpClient http, HttpRequestMessage request, int maxBodyBytes,
         CancellationToken cancellationToken, params ApiResponseContract[] contracts)
@@ -129,34 +148,59 @@ internal static class ApiResponseReader
         try
         {
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
-            var status = (int)response.StatusCode;
-            var selector = contracts.Any(contract => contract.Status == status) ? status : -(status / 100);
-            var mediaType = response.Content.Headers.ContentType?.MediaType;
-            foreach (var contract in contracts)
+            try
             {
-                if (contract.Status != selector)
-                    continue;
-
-                if (contract.MediaType is null)
-                {
-                    var empty = request.Method == HttpMethod.Head || status is 204 or 205 or 304 ||
-                        await HasEmptyBodyAsync(response.Content, deadline.Token).ConfigureAwait(false);
-                    return new ApiResponse<T>(response, isBodyless: empty);
-                }
-
-                if (contract.BodyType is { } bodyType && string.Equals(contract.MediaType, mediaType, StringComparison.OrdinalIgnoreCase))
-                {
-                    var body = await ReadJsonAsync(response.Content, bodyType, maxBodyBytes, deadline.Token).ConfigureAwait(false);
-                    return new ApiResponse<T>(response, body);
-                }
+                return await ReadAsync<T>(response, request.Method, maxBodyBytes, deadline.Token, contracts).ConfigureAwait(false);
             }
-
-            return new ApiResponse<T>(response);
+            catch (Exception error) when (error is IOException or HttpRequestException or OperationCanceledException)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new ApiResponseBodyException(response, error);
+            }
         }
         catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
         {
             throw new HttpRequestException("The HTTP response deadline expired.", error);
         }
+    }
+
+    /// <summary>Reads the exact declared response without treating an unknown status or media type as evidence.</summary>
+    /// <typeparam name="T">The primary operation result type.</typeparam>
+    /// <param name="response">The native response that owns the received content.</param>
+    /// <param name="method">The emitted HTTP method, including HEAD with no body.</param>
+    /// <param name="maxBodyBytes">The maximum decodable body size.</param>
+    /// <param name="cancellationToken">The combined request deadline.</param>
+    /// <param name="contracts">The operation's exact and range response declarations.</param>
+    /// <returns>The metadata and the payload confirmed by the operation contract.</returns>
+    /// <exception cref="IOException">The response stream failed while reading.</exception>
+    /// <exception cref="HttpRequestException">The HTTP content reader failed.</exception>
+    /// <exception cref="OperationCanceledException">The response body reading was canceled.</exception>
+    private static async Task<ApiResponse<T>> ReadAsync<T>(HttpResponseMessage response, HttpMethod method, int maxBodyBytes,
+        CancellationToken cancellationToken, IReadOnlyList<ApiResponseContract> contracts)
+    {
+        var status = (int)response.StatusCode;
+        var selector = contracts.Any(contract => contract.Status == status) ? status : -(status / 100);
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        foreach (var contract in contracts)
+        {
+            if (contract.Status != selector)
+                continue;
+
+            if (contract.MediaType is null)
+            {
+                var empty = method == HttpMethod.Head || status is 204 or 205 or 304 ||
+                    await HasEmptyBodyAsync(response.Content, cancellationToken).ConfigureAwait(false);
+                return new ApiResponse<T>(response, isBodyless: empty);
+            }
+
+            if (contract.BodyType is { } bodyType && string.Equals(contract.MediaType, mediaType, StringComparison.OrdinalIgnoreCase))
+            {
+                var body = await ReadJsonAsync(response.Content, bodyType, maxBodyBytes, cancellationToken).ConfigureAwait(false);
+                return new ApiResponse<T>(response, body);
+            }
+        }
+
+        return new ApiResponse<T>(response);
     }
 
     /// <summary>Checks an explicitly bodyless response without buffering an unexpected payload.</summary>

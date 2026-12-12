@@ -121,7 +121,8 @@ Set `options.generateResponseMetadata` to `true` to add a `WithResponse` method 
 ordinary client method. `ApiResponse<T>` captures the observed status, normalized media type
 and headers. `TryGetBody<TBody>` reads the typed payload selected by the declared status and JSON
 media type, including an alternate error schema. `IsBodyless` confirms a declared empty response.
-An unconfirmed response still carries its observed metadata.
+An unconfirmed response still carries its observed metadata. If the transport fails while reading the body after the headers arrive,
+`ApiResponseBodyException.Response` provides the observed metadata. Caller cancellation still raises `OperationCanceledException`.
 
 Metadata methods send once, use paths relative to the injected `HttpClient.BaseAddress`, and apply
 its timeout across headers and body. End a gateway base path with a slash. Configure the client to

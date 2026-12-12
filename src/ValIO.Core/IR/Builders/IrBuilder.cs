@@ -1811,7 +1811,10 @@ public class IrBuilder
             return [];
 
         var primary = content.First();
-        var media = new List<IrResponseMediaType>(content.Count) { new() { Name = primary.Key, Type = primaryType } };
+        var media = new List<IrResponseMediaType>(content.Count)
+        {
+            new() { Name = primary.Key, Type = primaryType, InlineSchema = primary.Value?.Schema as OpenApiSchema }
+        };
         if (content.Count > 1)
         {
             var responseContext = new SchemaBuildContext(_ctx) { Role = SchemaRole.Response, StatusCode = statusCode };
@@ -1823,7 +1826,7 @@ public class IrBuilder
                     var type = schema is null ? null : ReferenceEquals(primary.Value?.Schema, schema)
                         ? primaryType
                         : WithContext(new SchemaBuildContext(responseContext) { ContentType = name }, () => BuildType(schema, document));
-                    media.Add(new IrResponseMediaType { Name = name, Type = type });
+                    media.Add(new IrResponseMediaType { Name = name, Type = type, InlineSchema = schema as OpenApiSchema });
                 }
             });
         }

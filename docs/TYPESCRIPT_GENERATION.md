@@ -455,3 +455,20 @@ Exact numeric values are supported in JSON bodies and as scalar or array path, q
 Set `options.includeResponseHeaders` to `true` to include the received headers on typed Axios, Fetch, and Next.js results. Read a header by its lowercase name, for example `result.headers?.location` for an HTTP 202 response. Missing headers are `undefined`. Header values are strings in the representation exposed by the transport; Axios arrays are joined with a comma and a space. A browser can expose only the headers allowed by its CORS policy.
 
 The option defaults to `false`. It does not change void return types or make other transports return headers. A generated Next.js client returning `Promise<void>` resolves for a successful HTTP response and rejects with the status in the error message for a failed response.
+
+### Response parse errors
+
+Set `options.throwOnResponseParseError` to `true` to reject a malformed typed response with `ValioResponseParseError` on Axios, Fetch, and Next.js. The error includes the original `cause`, `operationId`, HTTP `status`, parse `phase` (`json` or `schema`), and the available response correlation headers. Invalid successful responses throw by default. With both options off, existing clients retain their original behavior.
+
+Set `options.emitResponseParseErrorHook` to `true` to accept a synchronous `onResponseParseError` callback in the existing request options. Its argument contains the error, transport, method and URL along with the native response and effective request options. Axios provides the `AxiosResponse` and its request configuration. Fetch and Next.js provide the `Response` and the `RequestInit` sent to fetch. The callback is removed from the options passed to the HTTP transport.
+
+```typescript
+const result = await getReport({
+    onResponseParseError({ error, method, url }) {
+        reportParseFailure({ operation: error.operationId, method, status: error.status, phase: error.phase });
+        return isRecoverableReportUrl(url) ? "return-undefined" : "throw";
+    },
+});
+```
+
+Return `undefined` from the hook to use the generated policy. Return `"throw"` to reject with the typed error or `"return-undefined"` to receive a failed result with the original status and an undefined body. A hook that throws leaves the configured outcome in effect and preserves the original parse error. Empty contract responses, unsupported failure media, cancellation, and network failures follow the ordinary transport behavior. The request, response, and original exception can contain private details. Select only the fields needed for telemetry.

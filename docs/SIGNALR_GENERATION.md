@@ -48,8 +48,10 @@ OpenAPI document can describe its HTTP operations and hubs together.
 }
 ```
 
-Use unique PascalCase alphanumeric hub names and method/event names. Use a literal rooted endpoint
-path and preserve argument order. Omitting `result` declares a method that can be awaited without a
+Use unique PascalCase alphanumeric hub and method names. Event names start with an ASCII letter and
+keep their declared casing in generated subscriptions and server proxies. Names within each direction
+are checked for duplicates without regard to case. Use a literal rooted endpoint path and preserve
+argument order. Omitting `result` declares a method that can be awaited without a
 return value. Omitting `parameters` declares a zero-argument method or signal. Nullable arguments
 are still positional and receive an explicit JSON null.
 

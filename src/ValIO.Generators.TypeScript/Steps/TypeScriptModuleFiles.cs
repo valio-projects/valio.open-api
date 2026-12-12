@@ -31,7 +31,16 @@ internal static class TypeScriptModuleFiles
             InterfaceDeclarationNode or TypeAliasDeclarationNode => new Symbol(declaration.Name.Name, IsType: true),
             _ => (Symbol?)null,
         }).OfType<Symbol>().DistinctBy(symbol => symbol.Name, StringComparer.Ordinal).ToArray();
-        var source = renderer(module);
+        EmitSource(context, path, renderer(module), exports);
+    }
+
+    /// <summary>Registers a static runtime module with its declared public exports.</summary>
+    /// <param name="context">The current generator request.</param>
+    /// <param name="path">The module path relative to the output root.</param>
+    /// <param name="source">The complete TypeScript source.</param>
+    /// <param name="exports">The names to make available through the barrel.</param>
+    internal static void EmitSource(GenerationContext context, string path, string source, IReadOnlyList<Symbol> exports)
+    {
         if (!context.StepData.TryGetValue(Key, out var value))
             context.StepData[Key] = value = new Dictionary<string, IReadOnlyList<Symbol>>(StringComparer.Ordinal);
 
