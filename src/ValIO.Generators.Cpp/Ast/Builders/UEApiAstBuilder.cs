@@ -948,9 +948,9 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         return parseNode.Body;
     }
 
-    /// <summary>
-    /// Строит Parse-функцию (используется для извлечения тела)
-    /// </summary>
+    /// <summary>Builds a typed result, retaining failed payload decoding on its response copy.</summary>
+    /// <param name="operation">The operation whose declared status codes determine body requirements.</param>
+    /// <returns>The parse function used by the operation library.</returns>
     private CppParseFunctionNode BuildParseFunction(IrOperation operation)
     {
         var parseName = _naming.ParseFunctionName(operation.MethodName);
@@ -991,6 +991,24 @@ public sealed class UEApiAstBuilder : AstBuilderBase
 
         if (hasSuccessBody)
         {
+            // Some operations explicitly return a DTO on one status and no content on another.
+            foreach (var response in operation.Responses.Where(r => r.Type is null && r.StatusCode.StartsWith('2')))
+            {
+                if (!int.TryParse(response.StatusCode, out var statusCode))
+                    continue;
+                statements.Add(new IfStatementNode(
+                    new BinaryExpressionNode(
+                        new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)), new IdentifierNode("StatusCode")),
+                        BinaryOperator.Equal,
+                        new LiteralExpressionNode(statusCode, LiteralKind.Number)),
+                    new BlockNode([new ReturnStatementNode(new IdentifierExpressionNode(new IdentifierNode("Out")))])));
+            }
+
+            var payload = operation.Responses.First(r => r.StatusCode.StartsWith('2') && r.Type is not null);
+            var requiredFields = payload.Type is IrModelReference model && ModelsByName.TryGetValue(model.ModelName, out var dto)
+                ? dto.Properties.Where(p => p.IsRequired && p.Type is not (IrNullableType or IrOptionalType))
+                    .Select(p => UeText(p.OriginalName)).ToImmutableList()
+                : ImmutableList<ExpressionNode>.Empty;
             var successThenStatements = IsSuccessBodyBinaryOrBytes(operation)
                 ? new List<StatementNode>
                 {
@@ -1008,7 +1026,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                         new CppQualifiedTypeNode(new GenericTypeNode(new IdentifierNode("TOptional"), [successBodyType]), isConst: true),
                         new CallExpressionNode(
                             new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)), new IdentifierNode("GetBodyAs")),
-                            Array.Empty<ExpressionNode>().ToImmutableList(),
+                            requiredFields,
                             genericTypeArgument: successBodyType)),
                     new VariableDeclarationStatementNode(
                         new IdentifierNode("bDtoIsSet"),
@@ -1028,7 +1046,14 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                                         new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Dto")), new IdentifierNode("GetValue")),
                                         Array.Empty<ExpressionNode>().ToImmutableList()),
                                     isAssignment: true))
-                        }.ToImmutableList()))
+                        }.ToImmutableList()),
+                        new BlockNode([
+                            new ExpressionStatementNode(new CallExpressionNode(
+                                new MemberAccessExpressionNode(
+                                    new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Out")), new IdentifierNode("Response")),
+                                    new IdentifierNode("MarkDeserializationError")),
+                                ImmutableList<ExpressionNode>.Empty))
+                        ]))
                 };
             var bIsSuccessDecl = new VariableDeclarationStatementNode(
                 new IdentifierNode("bIsSuccess"),
@@ -1037,6 +1062,9 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                     new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)), new IdentifierNode("IsSuccess")),
                     Array.Empty<ExpressionNode>().ToImmutableList()));
             statements.Add(bIsSuccessDecl);
+
+            if (string.Equals(operation.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
+                successThenStatements.Clear();
 
             var successCond = new IdentifierExpressionNode(new IdentifierNode("bIsSuccess"));
 

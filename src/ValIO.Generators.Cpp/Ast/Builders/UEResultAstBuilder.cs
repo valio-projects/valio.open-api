@@ -77,7 +77,7 @@ public sealed class UEResultAstBuilder : AstBuilderBase
                 type: _typeMapper.MapType(successResponse.Type),
                 specifiers: UPropertySpecifiers.ResultField(category),
                 documentation: new CommentNode(
-                    $"@brief Success response body.\n@details Valid when StatusCode is 2xx ({successResponse.StatusCode}).",
+                    $"@brief Success response body.\n@details Check IsSuccess() and the body-bearing status ({successResponse.StatusCode}) before use.",
                     CommentKind.MultiLine)));
         }
 
