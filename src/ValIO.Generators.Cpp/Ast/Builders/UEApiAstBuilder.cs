@@ -294,8 +294,11 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     }
 
     /// <summary>
-    /// Строит Blueprint Async Action класс
+    /// Builds the Blueprint async action and lets the runtime handle expired world contexts.
     /// </summary>
+    /// <param name="clientName">The client that owns the generated operation.</param>
+    /// <param name="operation">The operation to expose to Blueprint.</param>
+    /// <returns>The asynchronous action declaration.</returns>
     private UClassDeclarationNode BuildAsyncActionClass(string clientName, IrOperation operation)
     {
         var className = _naming.AsyncActionClassName(clientName, operation.MethodName);
@@ -367,21 +370,9 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                 new MemberAccessExpressionNode(stateIdent, new IdentifierNode("WorldContext")),
                 new IdentifierNode("Get")),
             ImmutableList<ExpressionNode>.Empty);
-        var worldContextVar = new IdentifierNode("WorldContextObject");
         var getWorldContextBody = new BlockNode(new StatementNode[]
         {
-            new VariableDeclarationStatementNode(
-                worldContextVar,
-                new CppQualifiedTypeNode(new SimpleTypeNode(new IdentifierNode("UObject")), isPointer: true),
-                worldContextGet),
-            new ExpressionStatementNode(new CallExpressionNode(
-                new IdentifierExpressionNode(new IdentifierNode("checkf")),
-                new ExpressionNode[]
-                {
-                    new IdentifierExpressionNode(worldContextVar),
-                    UeText("Invalid WorldContext")
-                }.ToImmutableList())),
-            new ReturnStatementNode(new IdentifierExpressionNode(worldContextVar))
+            new ReturnStatementNode(worldContextGet)
         });
         protectedMembers.Add(new UFunctionDeclarationNode(
             name: new IdentifierNode("GetWorldContext"),

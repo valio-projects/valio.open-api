@@ -141,6 +141,7 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
     // UE Declaration nodes
     // ===================================================================
 
+    /// <inheritdoc />
     public override string VisitUStruct(UStructDeclarationNode node)
     {
         var sb = new StringBuilder();
@@ -168,7 +169,7 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         foreach (var method in node.InlineMethods)
         {
             if (method.Name.Name == "IsSuccess")
-                sb.AppendLine($"{Indent()}bool IsSuccess() const {{ return StatusCode >= 200 && StatusCode < 300; }}");
+                sb.AppendLine($"{Indent()}bool IsSuccess() const {{ return Response.IsSuccess(); }}");
         }
         _indentLevel--;
         sb.AppendLine("};");
@@ -1013,6 +1014,9 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         return $"UCLASS({string.Join(", ", parts)})";
     }
 
+    /// <summary>Renders UFUNCTION metadata in stable order across generator processes.</summary>
+    /// <param name="spec">The function flags and Blueprint metadata.</param>
+    /// <returns>The macro invocation placed above the declaration.</returns>
     private static string RenderUFunctionMacro(UFunctionSpecifiers spec)
     {
         var parts = new List<string>();
@@ -1021,7 +1025,7 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         if (!string.IsNullOrEmpty(spec.Category)) parts.Add($"Category = \"{spec.Category}\"");
         if (spec.Meta.Count > 0)
         {
-            var metaParts = spec.Meta.Select(kv => $"{kv.Key} = \"{kv.Value}\"");
+            var metaParts = spec.Meta.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key} = \"{kv.Value}\"");
             parts.Add($"meta = ({string.Join(", ", metaParts)})");
         }
         return $"UFUNCTION({string.Join(", ", parts)})";
