@@ -849,6 +849,8 @@ public sealed class CSharpGeneratedCompilationTests
     /// <remarks>
     /// The multipart scenario checks repeated fields, metadata, and deferred reads. Success, HTTP failure, cancellation,
     /// and invalid part metadata preserve caller ownership of the upload streams.
+    /// A required 202 receipt must decode or produce a sanitized error. An explicitly optional 200 body and a
+    /// declared bodyless 204 can both be absent.
     /// </remarks>
     /// <param name="traces">Whether emitted spans are collected while the same requests run.</param>
     /// <param name="metrics">Whether request outcomes and durations are collected while the same requests run.</param>
@@ -1121,6 +1123,18 @@ public sealed class CSharpGeneratedCompilationTests
                 ]
             }, new IrOperation
             {
+                MethodName = "ReadOptional", HttpMethod = "GET", Path = "/optional",
+                PathParameters = [], QueryParameters = [], HeaderParameters = [],
+                Responses =
+                [
+                    new IrResponse
+                    {
+                        StatusCode = "200",
+                        Type = new IrOptionalType { InnerType = Primitive(IrPrimitiveKind.Integer) }
+                    }
+                ]
+            }, new IrOperation
+            {
                 MethodName = "SendExactMoney", HttpMethod = "POST", Path = "/money",
                 PathParameters = [],
                 QueryParameters =
@@ -1317,7 +1331,9 @@ public sealed class CSharpGeneratedCompilationTests
             await client.Accept();
             throw new InvalidOperationException("An empty typed 202 was treated as a receipt.");
         }
-        catch (ApiException error) when (error.StatusCode == HttpStatusCode.Accepted && error.Content == "")
+        catch (ApiException error) when (error.StatusCode == HttpStatusCode.Accepted &&
+                                         error.Content is null && error.InnerException is null &&
+                                         error.Message == "Successful response body is required")
         {
         }
         handler.AcceptedResponseContent = "{";
@@ -1326,11 +1342,15 @@ public sealed class CSharpGeneratedCompilationTests
             await client.Accept();
             throw new InvalidOperationException("A malformed typed 202 was treated as a receipt.");
         }
-        catch (JsonException)
+        catch (ApiException error) when (error.StatusCode == HttpStatusCode.Accepted &&
+                                         error.Content is null && error.InnerException is null &&
+                                         error.Message == "Successful response body is invalid JSON")
         {
         }
         handler.AcceptedResponseContent = null;
         await client.Accept();
+        if (await client.ReadOptional() is not null)
+            throw new InvalidOperationException("An omitted optional response body did not return null.");
         var money = await client.SendExactMoney(["a,b", "x y"], ["one", "two"], 999999999999999999.9999999999m);
         if (money != 999999999999999999.9999999999m || handler.Body != "999999999999999999.9999999999" ||
             handler.Uri?.Query != "?filter.names=a%2Cb,x%20y" || handler.ArrayHeader != "one,two" ||
@@ -1422,6 +1442,8 @@ public sealed class CSharpGeneratedCompilationTests
                         Content = new StringContent("999999999999999999.9999999999", System.Text.Encoding.UTF8,
                             "application/vnd.winzone.money+json")
                     };
+                if (Uri?.AbsolutePath == "/optional")
+                    return new HttpResponseMessage(HttpStatusCode.OK);
                 if (Uri?.AbsolutePath == "/accept")
                     return AcceptedResponseContent is { } content
                         ? new HttpResponseMessage(HttpStatusCode.Accepted) { Content = new StringContent(content) }
