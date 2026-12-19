@@ -86,6 +86,11 @@ public sealed class CSharpOptionsDescriptor : IGeneratorOptionsDescriptor
             Kind: OptionKind.Bool, Group: "Clients"),
         new("responseMetadataMaxBodyBytes", "Maximum UTF-8 response body read by a WithResponse method.", "65536", false,
             Kind: OptionKind.Int, Group: "Clients", DependsOn: "generateResponseMetadata"),
+
+        new("generateDependencyInjection", "Generate typed HTTP client IServiceCollection registrations; requires generateInterfaces.", "false", false,
+            Kind: OptionKind.Bool, Group: "Clients"),
+        new("dependencyInjectionName", "C# identifier used by the generated AddName registration extension.", null, false,
+            Kind: OptionKind.String, Group: "Clients"),
         new("interfaceFileStrategy", "Place interfaces in SameFile or SeparateFile.", "SameFile", false,
             Kind: OptionKind.String, Group: "Clients"),
         new("clientAccessModifier", "Access modifier for generated HTTP client classes.", "Public", false,

@@ -1,3 +1,4 @@
+using System.Text;
 using ValIO.Core.Interfaces;
 using ValIO.Core.Plugins;
 using ValIO.Generators.CSharp.Ast.Builders;
@@ -101,6 +102,13 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
                 CSharpRuntimeSource.Render("MultipartFormDataContentFactory.cs", ns)));
         }
 
+        if (opts?.GenerateDependencyInjection == true && context.IrDocument.Clients.Count > 0)
+        {
+            context.GeneratedFiles.Add(new GeneratedFile(
+                "Api/DependencyInjection.cs",
+                BuildDependencyInjection(context, ns, opts.DependencyInjectionName!)));
+        }
+
         return Task.CompletedTask;
     }
 
@@ -110,6 +118,47 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
     internal static bool HasMultipartOperations(GenerationContext context) => context.IrDocument.Clients
         .SelectMany(client => client.Operations)
         .Any(operation => operation.RequestBody?.IsMultipartFormData == true);
+
+    /// <summary>Builds one registration extension for all generated typed HTTP clients.</summary>
+    /// <param name="context">The generation context containing normalized client type names.</param>
+    /// <param name="ns">The namespace shared by clients and their registration extension.</param>
+    /// <param name="name">The validated identifier used by the extension class and method.</param>
+    /// <returns>The generated source requiring Microsoft.Extensions.Http in the client project.</returns>
+    private static string BuildDependencyInjection(GenerationContext context, string ns, string name)
+    {
+        var registrations = new StringBuilder();
+        foreach (var client in context.IrDocument.Clients)
+        {
+            registrations.AppendLine($"        services.AddHttpClient<I{client.Name}, {client.Name}>(configureClient);");
+        }
+
+        return $$$"""
+            using System;
+            using System.Net.Http;
+            using Microsoft.Extensions.DependencyInjection;
+
+            namespace {{{ns}}};
+
+            /// <summary>Registers the generated typed HTTP clients with caller-owned transport settings.</summary>
+            public static class {{{name}}}ServiceCollectionExtensions
+            {
+                /// <summary>Registers every generated API interface using the supplied HttpClient configuration.</summary>
+                /// <param name="services">The service collection receiving the typed clients.</param>
+                /// <param name="configureClient">Configures the base address, timeout, and other HttpClient settings.</param>
+                /// <returns>The same service collection for chained registrations.</returns>
+                /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+                public static IServiceCollection Add{{{name}}}(
+                    this IServiceCollection services,
+                    Action<HttpClient> configureClient)
+                {
+                    ArgumentNullException.ThrowIfNull(services);
+                    ArgumentNullException.ThrowIfNull(configureClient);
+            {{{registrations.ToString().TrimEnd()}}}
+                    return services;
+                }
+            }
+            """;
+    }
 
     /// <summary>Emits the borrowed file descriptor for model-only and client generation.</summary>
     /// <param name="context">The output collection and its schema declarations.</param>

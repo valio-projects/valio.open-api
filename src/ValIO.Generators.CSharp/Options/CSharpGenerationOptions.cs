@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis.CSharp;
+using System.Text.RegularExpressions;
 using ValIO.Core.Ast.Enums;
 using ValIO.Generators.CSharp.Models;
 
@@ -99,6 +100,14 @@ public sealed class CSharpGenerationOptions
     /// <value>Exact operation names and per-operation byte limits, or null to use the profile-wide limit for all operations.</value>
     public IReadOnlyDictionary<string, int>? ResponseMetadataOperations { get; set; }
 
+    /// <summary>Gets or sets whether typed HTTP client registrations are generated.</summary>
+    /// <value>Whether to emit a shared IServiceCollection extension; disabled by default.</value>
+    public bool GenerateDependencyInjection { get; set; }
+
+    /// <summary>Gets or sets the identifier used to distinguish generated client registrations.</summary>
+    /// <value>The suffix in AddName and NameServiceCollectionExtensions when DI generation is enabled.</value>
+    public string? DependencyInjectionName { get; set; }
+
     /// <summary>Gets or sets where generated client interfaces are placed.</summary>
     /// <value>The interface file placement strategy.</value>
     public InterfaceFileStrategy InterfaceFileStrategy { get; set; } = InterfaceFileStrategy.SameFile;
@@ -145,6 +154,15 @@ public sealed class CSharpGenerationOptions
         if (ExternalTypes is null || ExternalTypes.Any(binding => string.IsNullOrWhiteSpace(binding.Key) ||
             string.IsNullOrWhiteSpace(binding.Value) || SyntaxFactory.ParseTypeName(binding.Value).ContainsDiagnostics))
             errors.Add("C# externalTypes values must be valid CLR type expressions keyed by schema identifiers.");
+
+        if (GenerateDependencyInjection)
+        {
+            if (!GenerateInterfaces)
+                errors.Add("C# generateDependencyInjection=true requires generateInterfaces=true.");
+            if (string.IsNullOrWhiteSpace(DependencyInjectionName) ||
+                !Regex.IsMatch(DependencyInjectionName, @"\A[_\p{L}\p{Nl}][_\p{L}\p{Nl}\p{Nd}\p{Pc}\p{Mn}\p{Mc}\p{Cf}]*\z", RegexOptions.CultureInvariant))
+                errors.Add("C# generateDependencyInjection=true requires dependencyInjectionName to be a valid unescaped C# identifier.");
+        }
         return errors;
     }
 }
