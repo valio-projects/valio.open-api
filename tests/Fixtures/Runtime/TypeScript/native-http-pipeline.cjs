@@ -64,13 +64,36 @@ const server = http.createServer((request, response) => {
       return response;
     });
   }
-  const { mixed } = require(path.join(root, 'api', 'mixed', `mixed.${transport}.js`));
+  let configuredCalls = 0;
+  const originalLoad = nativeModuleLoader._load;
   try {
+    if (transport === 'axios') {
+      const configured = axios.create({ baseURL: base });
+      configured.interceptors.request.use(config => {
+        configuredCalls++;
+        config.headers.set('Authorization', 'Bearer refreshed');
+        return config;
+      });
+      configured.interceptors.response.use(response => ({ ...response, data: response.data + '-configured' }));
+      nativeModuleLoader._load = function(name, ...args) {
+        if (name === '@app/native-client') return { apiMutator: configured };
+        return originalLoad.call(this, name, ...args);
+      };
+    }
+    const { mixed } = require(path.join(root, 'api', 'mixed', `mixed.${transport}.js`));
+    nativeModuleLoader._load = originalLoad;
     const result = await mixed({ body: 'input' }, undefined, undefined, client);
     assert.deepEqual(result, { status: 200, body: 'accepted', isSuccessful: true, isFailed: false });
     assert.equal(requests, 2);
     assert.equal(refreshCount, 1);
     assert.deepEqual(events, ['before:expired', 'after:401', 'refresh', 'before:refreshed', 'after:200']);
+    assert.equal(configuredCalls, 0, 'The explicit native client must override the configured default');
+    if (transport === 'axios') {
+      const configuredResult = await mixed({ body: 'input' });
+      assert.equal(configuredResult.body, 'accepted-configured', 'The configured response interceptor must run');
+      assert.equal(configuredCalls, 1);
+      assert.equal(requests, 3);
+    }
 
     events.length = 0;
     requests = 0;
@@ -111,6 +134,7 @@ const server = http.createServer((request, response) => {
     assert.equal(requests, before, 'Request validation must run before the injected transport');
     console.log('native HTTP injection runtime passed');
   } finally {
+    nativeModuleLoader._load = originalLoad;
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   }
