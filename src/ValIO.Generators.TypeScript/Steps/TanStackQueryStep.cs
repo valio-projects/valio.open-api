@@ -38,6 +38,7 @@ public sealed class TanStackQueryStep : ICodeGenerationStep
         return IsTanStackReact(opts?.QueryWrapper);
     }
 
+    /// <inheritdoc />
     public Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
     {
         var opts = context.PluginOptions as TypeScriptGenerationOptions;
@@ -46,13 +47,6 @@ public sealed class TanStackQueryStep : ICodeGenerationStep
         var clientSuffix = TypeScriptClientTransport.ResolveHookClientSuffix(opts);
 
         var astBuilder = new TypeScriptAstBuilder(context.DocumentContext, _namingConverter, opts);
-        var hookBuilder = new TanStackQueryHookAstBuilder(
-            context.DocumentContext,
-            _namingConverter,
-            astBuilder.BuildType,
-            clientSuffix,
-            opts?.ResultTypeSuffix,
-            opts?.ResultTypePrefix);
 
         foreach (var client in context.IrDocument.Clients)
         {
@@ -60,7 +54,11 @@ public sealed class TanStackQueryStep : ICodeGenerationStep
             {
                 ct.ThrowIfCancellationRequested();
 
-                var isMutation = operation.HttpMethod is "POST" or "PUT" or "PATCH" or "DELETE";
+                var isMutation = TypeScriptQueryPolicy.IsMutation(operation, opts);
+                var hookBuilder = new TanStackQueryHookAstBuilder(
+                    context.DocumentContext, _namingConverter, astBuilder.BuildType, clientSuffix,
+                    opts?.ResultTypeSuffix, opts?.ResultTypePrefix, TypeScriptQueryPolicy.PaginationFor(operation, opts),
+                    TypeScriptQueryPolicy.ErrorMessageFor(operation, opts));
                 var fileName = _namingConverter.ToCamelCase(operation.OriginalMethodName);
                 var sourceFile = hookBuilder.BuildHookSourceFile(operation, fileName, isMutation);
                 var relativePath = $"{clientsPath}/{fileName}/{fileName}.query.ts";

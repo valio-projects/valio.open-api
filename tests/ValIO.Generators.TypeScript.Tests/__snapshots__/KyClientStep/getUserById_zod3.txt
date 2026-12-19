@@ -33,7 +33,7 @@ export async function getUserById(
     const httpClient = (client ?? ky);
     const parsedRoute = GetUserByIdRouteParamsSchema.parse(params);
 
-    const requestUrl = `/users/${parsedRoute.id}`;
+    const requestUrl = `/users/${encodeURIComponent(String(parsedRoute.id))}`;
 
     const kyOptions: Options = {
         ...(options ?? {}),

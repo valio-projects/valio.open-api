@@ -27,6 +27,18 @@ public sealed class TypeScriptGenerationOptions
     public string? ValidationLibrary { get; set; }
     public string? QueryWrapper { get; set; }
 
+    /// <summary>Gets or sets exact operation IDs whose POST hooks are explicitly read-only queries.</summary>
+    /// <value>An ordinal list; no operation names or HTTP verbs are inferred as read-only.</value>
+    public List<string> ReadOnlyOperations { get; set; } = [];
+
+    /// <summary>Gets or sets explicit opaque cursor pagination contracts for generated React query hooks.</summary>
+    /// <value>Operation IDs mapped to validated query and successful-response field paths.</value>
+    public Dictionary<string, TypeScriptCursorPaginationOptions> CursorPagination { get; set; } = new(StringComparer.Ordinal);
+
+    /// <summary>Gets or sets fixed safe error messages for explicitly identified generated query operations.</summary>
+    /// <value>Exact operation IDs mapped to nonempty literals of at most 512 UTF-8 bytes.</value>
+    public Dictionary<string, string> QueryErrorMessages { get; set; } = new(StringComparer.Ordinal);
+
     /// <summary>
     /// Which client transport the generated query hooks (TanStack Query / SWR) wrap — one of
     /// <c>ky</c>/<c>axios</c>/<c>fetch</c>. When <see langword="null"/> the transport is resolved from

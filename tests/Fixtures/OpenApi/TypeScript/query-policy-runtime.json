@@ -1,0 +1,95 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Explicit query and opaque cursor policies", "version": "1" },
+  "paths": {
+    "/credentials": {
+      "get": {
+        "operationId": "listCredentials",
+        "parameters": [
+          { "name": "afterId", "in": "query", "schema": { "type": "string" } },
+          { "name": "filter", "in": "query", "schema": { "type": "string" } },
+          { "name": "profile", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Page", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CredentialPage" } } } },
+          "403": { "description": "Forbidden", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Failure" } } } }
+        }
+      }
+    },
+    "/workspaces/{workspaceId}/projects": {
+      "get": {
+        "operationId": "listProjects",
+        "parameters": [
+          { "name": "workspaceId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "afterId", "in": "query", "schema": { "type": "string" } },
+          { "name": "filter", "in": "query", "schema": { "type": "string" } },
+          { "name": "profile", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Page", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProjectPage" } } } }
+        }
+      }
+    },
+    "/graph/{project-id}/query": {
+      "post": {
+        "operationId": "queryScopedGraph",
+        "parameters": [{ "name": "project-id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GraphRequest" } } } },
+        "responses": {
+          "200": { "description": "Answer", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GraphAnswer" } } } }
+        }
+      }
+    },
+    "/body-presence/query": {
+      "post": {
+        "operationId": "queryBodyPresence",
+        "requestBody": { "required": false, "content": { "application/json": { "schema": { "type": ["string", "null"] } } } },
+        "responses": {
+          "200": { "description": "Answer", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GraphAnswer" } } } }
+        }
+      }
+    },
+    "/graph/query": {
+      "post": {
+        "operationId": "queryGraph",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GraphRequest" } } } },
+        "responses": {
+          "200": { "description": "Answer", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GraphAnswer" } } } },
+          "500": { "description": "Failure", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Failure" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "CredentialPage": {
+        "type": "object", "required": ["items", "vaultConfigured"],
+        "properties": {
+          "items": { "type": "array", "items": { "type": "string" } },
+          "nextAfterId": { "type": ["string", "null"] },
+          "vaultConfigured": { "type": "boolean" }
+        }
+      },
+      "ProjectPage": {
+        "type": "object", "required": ["items", "paging"],
+        "properties": {
+          "items": { "type": "array", "items": { "type": "string" } },
+          "paging": { "$ref": "#/components/schemas/Paging" }
+        }
+      },
+      "Paging": {
+        "type": "object", "required": ["hasMore"],
+        "properties": { "nextCursor": { "type": ["string", "null"] }, "hasMore": { "type": "boolean" } }
+      },
+      "GraphRequest": {
+        "type": "object", "required": ["query", "profile"],
+        "properties": { "query": { "type": "string" }, "profile": { "type": "string" } }
+      },
+      "GraphAnswer": {
+        "type": "object", "required": ["query", "profile"],
+        "properties": { "query": { "type": "string" }, "profile": { "type": "string" } }
+      },
+      "Failure": { "type": "object", "required": ["message"], "properties": { "message": { "type": "string" } } }
+    }
+  }
+}

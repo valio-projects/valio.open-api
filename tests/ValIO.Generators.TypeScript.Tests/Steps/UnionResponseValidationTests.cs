@@ -57,11 +57,11 @@ public class UnionResponseValidationTests
 
         // Client references it by name (no inline z.union, no z import).
         client.Should().Contain("import { GetThingResult400Schema } from \"./getThing.results.schemas\"");
-        client.Should().Contain("GetThingResult400Schema.parse(response.data)");
+        client.Should().Contain("const responseData = response.data;").And.Contain("GetThingResult400Schema.parse(responseData)");
         client.Should().NotContain("z.union(");
         client.Should().NotContain("from \"zod");
         // Bare model ref (200) validated directly.
-        client.Should().Contain("ThingSchema.parse(response.data)");
+        client.Should().Contain("ThingSchema.parse(responseData)");
     }
 
     /// <summary>Verifies Valibot response alternatives retain exact-one matching.</summary>
@@ -114,6 +114,6 @@ public class UnionResponseValidationTests
 
         schemas.Should().Contain("z.instanceof(Blob)");
         client.Should().Contain("responseType: \"blob\"");
-        client.Should().Contain("GetBinaryResult200Schema.parse(response.data)");
+        client.Should().Contain("const responseData = response.data;").And.Contain("GetBinaryResult200Schema.parse(responseData)");
     }
 }

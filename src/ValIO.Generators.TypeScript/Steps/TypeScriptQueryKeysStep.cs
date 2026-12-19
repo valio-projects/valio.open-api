@@ -65,7 +65,6 @@ public sealed class TypeScriptQueryKeysStep : ICodeGenerationStep
 
         var includeQueryKeys = IsAnyTanStackWrapper(opts?.QueryWrapper);
         var includeCacheTags = IsNextjsSelected(opts);
-        var builder = new TypeScriptQueryKeysAstBuilder(_namingConverter);
 
         foreach (var client in context.IrDocument.Clients)
         {
@@ -74,7 +73,7 @@ public sealed class TypeScriptQueryKeysStep : ICodeGenerationStep
                 ct.ThrowIfCancellationRequested();
 
                 // Query keys/tags are a read-caching concern: only non-mutation operations get them.
-                var isMutation = operation.HttpMethod is "POST" or "PUT" or "PATCH" or "DELETE";
+                var isMutation = TypeScriptQueryPolicy.IsMutation(operation, opts);
                 if (isMutation)
                     continue;
 
@@ -84,6 +83,7 @@ public sealed class TypeScriptQueryKeysStep : ICodeGenerationStep
                     continue;
 
                 var fileName = _namingConverter.ToCamelCase(operation.OriginalMethodName);
+                var builder = new TypeScriptQueryKeysAstBuilder(_namingConverter, includeOperationBody: operation.HttpMethod == "POST");
                 var sourceFile = builder.BuildQueryKeysSourceFile(operation, fileName, includeQueryKeys, emitCacheTags);
                 var relativePath = $"{clientsPath}/{fileName}/{fileName}.query-keys.ts";
                 TypeScriptModuleFiles.Emit(context, relativePath, sourceFile, _renderer.Render);

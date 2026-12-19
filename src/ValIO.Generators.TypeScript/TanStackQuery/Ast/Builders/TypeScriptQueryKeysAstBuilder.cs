@@ -35,13 +35,17 @@ public sealed class TypeScriptQueryKeysAstBuilder
 {
     /// <summary>Naming converter used to derive PascalCase hook base names.</summary>
     private readonly INamingConverter _namingConverter;
+    /// <summary>Includes explicit read-only POST method/body identity while preserving legacy GET keys.</summary>
+    private readonly bool _includeOperationBody;
 
     /// <summary>Initializes the builder.</summary>
     /// <param name="namingConverter">The naming converter.</param>
+    /// <param name="includeOperationBody">Whether request bodies participate in this operation's query keys.</param>
     /// <exception cref="ArgumentNullException"><paramref name="namingConverter"/> is <see langword="null"/>.</exception>
-    public TypeScriptQueryKeysAstBuilder(INamingConverter namingConverter)
+    public TypeScriptQueryKeysAstBuilder(INamingConverter namingConverter, bool includeOperationBody = false)
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
+        _includeOperationBody = includeOperationBody;
     }
 
     /// <summary>
@@ -112,7 +116,7 @@ public sealed class TypeScriptQueryKeysAstBuilder
         string? paramsTypeName,
         bool includeInfinite)
     {
-        var elements = TypeScriptCacheKey.BuildKeyElements(operation, model, includeInfinite);
+        var elements = TypeScriptCacheKey.BuildKeyElements(operation, model, includeInfinite, _includeOperationBody);
 
         return new FunctionDeclarationNode(
             new IdentifierNode(name),

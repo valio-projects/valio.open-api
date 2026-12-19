@@ -223,15 +223,15 @@ public sealed class TransportRequestSerializationRegressionTests
         var source = new IdentifierExpressionNode(new IdentifierNode("route"));
 
         renderer.VisitTemplateLiteralExpression((ValIO.Generators.TypeScript.Ast.Nodes.Expressions.TemplateLiteralExpressionNode)
-            TypeScriptRequestPath.BuildUrl(operation, source)).Should().Be("`/${route.upper}/${route.lower}/${route.upper}/{missing}`");
+            TypeScriptRequestPath.BuildUrl(operation, source)).Should().Be("`/${encodeURIComponent(String(route.upper))}/${encodeURIComponent(String(route.lower))}/${encodeURIComponent(String(route.upper))}/{missing}`");
     }
 
     /// <summary>Allows a unique casing fallback while retaining exact and ambiguous wire-name identities.</summary>
     /// <param name="path">The path containing original wire tokens.</param>
     /// <param name="wireNames">The declared original parameter names.</param>
     /// <param name="expected">The expected rendered literal or template.</param>
-    [TestCase("/{dictionaryId}/{dictionaryId}", new[] { "DictionaryId" }, "`/${route.value0}/${route.value0}`")]
-    [TestCase("/{ID}/{id}/{iD}", new[] { "ID", "id" }, "`/${route.value0}/${route.value1}/{iD}`")]
+    [TestCase("/{dictionaryId}/{dictionaryId}", new[] { "DictionaryId" }, "`/${encodeURIComponent(String(route.value0))}/${encodeURIComponent(String(route.value0))}`")]
+    [TestCase("/{ID}/{id}/{iD}", new[] { "ID", "id" }, "`/${encodeURIComponent(String(route.value0))}/${encodeURIComponent(String(route.value1))}/{iD}`")]
     [TestCase("/{iD}", new[] { "ID", "id" }, "\"/{iD}\"")]
     public void RequestPath_UsesOnlyUnambiguousCasingFallback(string path, string[] wireNames, string expected)
     {
@@ -248,6 +248,29 @@ public sealed class TransportRequestSerializationRegressionTests
         var expression = TypeScriptRequestPath.BuildUrl(operation, new IdentifierExpressionNode(new IdentifierNode("route")));
 
         new TypeScriptAstRenderer().Visit(expression).Should().Be(expected);
+    }
+
+    /// <summary>Matches cache scope to exact wire identities independently of sanitized identifiers and case.</summary>
+    [Test]
+    public void QueryCacheKeys_ResolveSanitizedCaseDistinctAndRepeatedWireTokens()
+    {
+        var valueType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
+        var operation = new IrOperation
+        {
+            MethodName = "find", HttpMethod = "POST", Path = "/{ID}/{id}/{project-id}/{ID}/{iD}",
+            PathParameters = [
+                new IrParameter { Name = "lower", OriginalName = "id", Type = valueType, IsRequired = true },
+                new IrParameter { Name = "upper", OriginalName = "ID", Type = valueType, IsRequired = true },
+                new IrParameter { Name = "project_id", OriginalName = "project-id", Type = valueType, IsRequired = true }
+            ],
+            QueryParameters = [], HeaderParameters = [], Responses = [],
+            RequestBody = new IrRequestBody { Type = valueType, ContentType = "application/json", IsRequired = false }
+        };
+        var elements = TypeScriptCacheKey.BuildKeyElements(operation, TypeScriptParameterModel.Create(operation), includeInfinite: false, includeOperationBody: true);
+        var key = new TypeScriptAstRenderer().Visit(new ValIO.Generators.TypeScript.Ast.Nodes.Expressions.ArrayLiteralExpressionNode(elements));
+        key.Should().Contain("params.route.upper").And.Contain("params.route.lower").And.Contain("params.route.project_id")
+            .And.Contain("\"{iD}\"").And.Contain("{ body: params.body }");
+        key.Should().NotContain("\"{ID}\"").And.NotContain("\"{id}\"").And.NotContain("\"{project-id}\"");
     }
 
     /// <summary>Checks that model alternatives and sibling properties are represented simultaneously.</summary>

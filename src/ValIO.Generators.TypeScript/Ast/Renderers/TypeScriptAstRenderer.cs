@@ -494,10 +494,14 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
         return sb.ToString();
     }
 
+    /// <inheritdoc />
+    /// <remarks>Arrow operands require their own parentheses before a binary operator can combine them.</remarks>
     public override string VisitBinaryExpression(BinaryExpressionNode node)
     {
         var left = Visit(node.Left);
         var right = Visit(node.Right);
+        if (node.Left is ArrowFunctionExpressionNode) left = $"({left})";
+        if (node.Right is ArrowFunctionExpressionNode) right = $"({right})";
         var op = GetBinaryOperator(node.Operator);
         return $"({left} {op} {right})";
     }

@@ -107,6 +107,7 @@ public class ZodSchemasStepTests
     }
 
     /// <summary>Verifies named schema variants use exact-one validation without assuming concrete Zod object types.</summary>
+    /// <returns>The generation check for non-recursive composition members.</returns>
     [Test]
     public async Task OneOfWithDiscriminator_UsesSafeExclusiveUnion()
     {

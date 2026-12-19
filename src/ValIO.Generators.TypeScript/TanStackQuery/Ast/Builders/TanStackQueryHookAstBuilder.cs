@@ -11,6 +11,7 @@ using ValIO.Generators.TypeScript.Ast.Builders;
 using ValIO.Generators.TypeScript.Ast.JsDoc;
 using ValIO.Generators.TypeScript.Ast.Nodes;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
+using ValIO.Generators.TypeScript.Options;
 namespace ValIO.Generators.TypeScript.TanStackQuery.Ast.Builders;
 
 /// <summary>
@@ -25,6 +26,10 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     private readonly TanStackQueryTypeBuilder _typeBuilder;
     private readonly bool _hookUsesAxios;
     private readonly string _clientSuffix;
+    /// <summary>The validated per-operation opaque-cursor configuration, if selected.</summary>
+    private readonly TypeScriptCursorPaginationOptions? _pagination;
+    /// <summary>The fixed safe error message used before configured query failures enter the cache.</summary>
+    private readonly string? _queryErrorMessage;
 
     /// <summary>Creates a TanStackQueryHookAstBuilder for one finalized IR document.</summary>
     /// <param name="documentContext">The shared immutable indexes of the finalized IR document.</param>
@@ -33,13 +38,17 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     /// <param name="clientSuffix">The selected client transport suffix.</param>
     /// <param name="resultSuffix">The optional operation result type suffix.</param>
     /// <param name="resultPrefix">The optional operation result type prefix.</param>
+    /// <param name="pagination">The validated opaque cursor policy for this operation.</param>
+    /// <param name="queryErrorMessage">The fixed query-error message, or null to retain response-union behavior.</param>
     /// <exception cref="ArgumentNullException">A required context or collaborator is null.</exception>
     public TanStackQueryHookAstBuilder(IrDocumentContext documentContext,
         INamingConverter namingConverter,
         Func<ValIO.Core.IR.Types.IrType, ValIO.Core.Ast.Nodes.TypeNode> typeBuilder,
         string clientSuffix = "axios",
         string? resultSuffix = null,
-        string? resultPrefix = null)
+        string? resultPrefix = null,
+        TypeScriptCursorPaginationOptions? pagination = null,
+        string? queryErrorMessage = null)
         : base(documentContext)
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
@@ -47,7 +56,9 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         _hookUsesAxios = _clientSuffix.Equals("axios", StringComparison.OrdinalIgnoreCase);
         _paramsBuilder = new TypeScriptParamsAstBuilder(documentContext, namingConverter, typeBuilder);
         _resultsBuilder = new TypeScriptResultsAstBuilder(documentContext, namingConverter, typeBuilder, resultSuffix, resultPrefix);
-        _typeBuilder = new TanStackQueryTypeBuilder(namingConverter, _hookUsesAxios);
+        _pagination = pagination;
+        _queryErrorMessage = queryErrorMessage;
+        _typeBuilder = new TanStackQueryTypeBuilder(namingConverter, _hookUsesAxios, pagination != null);
     }
 
     /// <summary>
@@ -358,6 +369,7 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         var optionsRef = new IdentifierExpressionNode(new IdentifierNode("options"));
         var queryOptsRef = new MemberAccessExpressionNode(optionsRef, new IdentifierNode("query"), useOptionalChaining: true);
         var queryKeyFromOpts = new MemberAccessExpressionNode(queryOptsRef, new IdentifierNode("queryKey"), useOptionalChaining: true);
+        var pagination = isInfinite && _pagination != null ? new TanStackCursorPaginationAstBuilder(operation, _pagination) : null;
 
         var queryKeyVar = new VariableDeclarationStatementNode(
             new IdentifierNode("queryKey"),
@@ -373,21 +385,24 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         if (hasParams)
         {
             var requestParameters = new IdentifierExpressionNode(new IdentifierNode("params"));
-            apiCallArgs.Add(isInfinite ? BuildInfinitePageParameters(operation, optionsRef, requestParameters) : requestParameters);
+            apiCallArgs.Add(pagination?.BuildPageParameters() ?? (isInfinite ? BuildInfinitePageParameters(operation, optionsRef, requestParameters) : requestParameters));
         }
         apiCallArgs.Add(new MemberAccessExpressionNode(optionsRef, new IdentifierNode("request"), useOptionalChaining: true));
         apiCallArgs.Add(new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("context")), new IdentifierNode("signal")));
 
-        var queryFnExpr = new CallExpressionNode(
+        ExpressionNode queryFnExpr = new CallExpressionNode(
             new IdentifierExpressionNode(new IdentifierNode(operation.MethodName)),
             apiCallArgs.ToImmutableList());
+        if (pagination != null)
+            queryFnExpr = pagination.BuildValidatedCall(queryFnExpr, dataType);
 
         var contextType = isInfinite
             ? _typeBuilder.BuildQueryFunctionContextForInfiniteType()
             : _typeBuilder.BuildQueryFunctionContextType();
-        var queryFnArrow = new ArrowFunctionExpressionNode(
-            new[] { new ParameterDeclarationNode(new IdentifierNode("context"), contextType, isRequired: true) }.ToImmutableList(),
-            queryFnExpr);
+        var queryParameters = new[] { new ParameterDeclarationNode(new IdentifierNode("context"), contextType, isRequired: true) }.ToImmutableList();
+        var queryFnArrow = _queryErrorMessage == null
+            ? new ArrowFunctionExpressionNode(queryParameters, queryFnExpr)
+            : new ArrowFunctionExpressionNode(queryParameters, TanStackQueryErrorPolicyBuilder.BuildBody(queryFnExpr, _queryErrorMessage), isAsync: true);
 
         // The transport uses the generated query function. An explicit query key overrides the operation key.
         var returnObjProps = new List<PropertyAssignmentNode>
@@ -398,12 +413,16 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         };
         if (isInfinite)
         {
-            var initial = new MemberAccessExpressionNode(queryOptsRef, new IdentifierNode("initialPageParam"), useOptionalChaining: true);
-            var next = new MemberAccessExpressionNode(queryOptsRef, new IdentifierNode("getNextPageParam"), useOptionalChaining: true);
             returnObjProps.Add(new PropertyAssignmentNode(new IdentifierNode("initialPageParam"), new BinaryExpressionNode(
-                initial, BinaryOperator.NullishCoalescing, new LiteralExpressionNode(0, LiteralKind.Number))));
-            returnObjProps.Add(new PropertyAssignmentNode(new IdentifierNode("getNextPageParam"), new ConditionalExpressionNode(
-                next, next, new ArrowFunctionExpressionNode([], new LiteralExpressionNode(null, LiteralKind.Null)))));
+                new MemberAccessExpressionNode(queryOptsRef, new IdentifierNode("initialPageParam"), useOptionalChaining: true),
+                BinaryOperator.NullishCoalescing,
+                pagination?.BuildInitialPageParam() ?? new LiteralExpressionNode(0, LiteralKind.Number))));
+            returnObjProps.Add(new PropertyAssignmentNode(new IdentifierNode("getNextPageParam"), new BinaryExpressionNode(
+                new MemberAccessExpressionNode(queryOptsRef, new IdentifierNode("getNextPageParam"), useOptionalChaining: true),
+                BinaryOperator.NullishCoalescing,
+                pagination?.BuildNextPageParam(dataType) ?? new ArrowFunctionExpressionNode(
+                    ImmutableList<ParameterDeclarationNode>.Empty,
+                    new LiteralExpressionNode(null, LiteralKind.Null)))));
         }
         var returnObj = new ObjectLiteralExpressionNode(returnObjProps.ToImmutableList(), type: null, metadata: null, preferMultilineFormat: true);
 
@@ -428,7 +447,7 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
             isArrowFunction: true,
             documentation: new CommentNode(isInfinite ? "Options for useInfiniteQuery." : "Options for useQuery.", CommentKind.JSDoc),
             isExported: true,
-            genericParameters: TanStackQueryTypeBuilder.BuildQueryDataParameters(dataType, isInfinite));
+            genericParameters: _typeBuilder.BuildQueryDataParameters(dataType, isInfinite));
     }
 
     /// <summary>Builds an ordinary observer hook with the inferred selected result.</summary>
@@ -473,7 +492,7 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
             isArrowFunction: true,
             documentation: new CommentNode("Fetches and caches data.", CommentKind.JSDoc),
             isExported: true,
-            genericParameters: TanStackQueryTypeBuilder.BuildQueryDataParameters(dataType));
+            genericParameters: _typeBuilder.BuildQueryDataParameters(dataType));
     }
 
     /// <summary>Builds an infinite observer hook with the inferred selected result.</summary>
@@ -517,7 +536,7 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
             isArrowFunction: true,
             documentation: new CommentNode("Fetches paginated data.", CommentKind.JSDoc),
             isExported: true,
-            genericParameters: TanStackQueryTypeBuilder.BuildQueryDataParameters(dataType, isInfinite: true));
+            genericParameters: _typeBuilder.BuildQueryDataParameters(dataType, isInfinite: true));
     }
 
     /// <summary>Builds a prefetch helper that caches wire data while accepting the corresponding observer options.</summary>
@@ -573,7 +592,7 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
             isAsync: true,
             documentation: new CommentNode(isInfinite ? "Prefetches infinite query data." : "Prefetches data into cache.", CommentKind.JSDoc),
             isExported: true,
-            genericParameters: TanStackQueryTypeBuilder.BuildQueryDataParameters(dataType, isInfinite));
+            genericParameters: _typeBuilder.BuildQueryDataParameters(dataType, isInfinite));
     }
 
     private FunctionDeclarationNode BuildUseIsFetchingFn(string hookBaseName, TypeNode? paramsType, bool hasParams)
