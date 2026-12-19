@@ -29,6 +29,8 @@ public class CppUePipelineTests
         IsRequired = required,
     };
 
+    /// <summary>Defines an operation with a typed result and an alternate bodyless status.</summary>
+    /// <returns>The shared Unreal pipeline fixture.</returns>
     private static IrDocument BuildDocument()
     {
         var model = new IrModel
@@ -76,6 +78,7 @@ public class CppUePipelineTests
                     Type = new IrModelReference { ModelName = "BuildingModel" },
                 },
                 new IrResponse { StatusCode = "default" },
+                new IrResponse { StatusCode = "204" },
             ],
         };
 
@@ -119,6 +122,24 @@ public class CppUePipelineTests
         };
         await pipeline.ExecuteAsync(context);
         return context.GeneratedFiles.ToDictionary(f => f.RelativePath, f => f.Content);
+    }
+
+    /// <summary>Verifies runtime-owned success and lifetime checks and stable Blueprint metadata.</summary>
+    /// <returns>A task that completes after rendering and checking an Unreal operation.</returns>
+    [Test]
+    public async Task UeOperation_UsesRuntimeSemanticsAndStableMetadata()
+    {
+        var files = await RenderViaPipeline(BuildDocument(), new CppGenerationOptions { Runtime = CppRuntimeProfile.Ue });
+        const string prefix = "Public/Endpoints/GetOrderById/GetOrderById";
+        files[prefix + "Result.h"].Should().Contain("return Response.IsSuccess();");
+        files["Private/Endpoints/GetOrderById.cpp"].Should()
+            .Contain("Response.StatusCode == 204")
+            .And.Contain("GetBodyAs<FBuildingModel>(TEXT(\"buildingId\"))")
+            .And.Contain("Out.Response.MarkDeserializationError();");
+        files[prefix + ".h"].Should().Contain("return State.WorldContext.Get();")
+            .And.NotContain("checkf(")
+            .And.Contain("meta = (BlueprintInternalUseOnly = \"true\", DisplayName = ")
+            .And.Contain(", WorldContext = \"WorldContextObject\"))");
     }
 
     [Test]

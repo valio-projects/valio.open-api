@@ -257,6 +257,9 @@ public static class DoxygenCommentBuilder
     /// <summary>
     /// Builds documentation for Result struct (F{Method}Result).
     /// </summary>
+    /// <param name="operation">The operation whose response is documented.</param>
+    /// <param name="resultTypeName">The generated result type name.</param>
+    /// <returns>The result documentation for the Unreal header.</returns>
     public static string BuildResultStructDocumentation(IrOperation operation, string resultTypeName)
     {
         var sb = new StringBuilder();
@@ -265,7 +268,7 @@ public static class DoxygenCommentBuilder
         AppendLine(sb, "@brief Result of {0} operation.", methodName);
         AppendLine(sb, "");
         AppendLine(sb, "@details Contains StatusCode, Response, SuccessBody, and error bodies.");
-        AppendLine(sb, "Use IsSuccess() to check if StatusCode is 2xx.");
+        AppendLine(sb, "IsSuccess() delegates transport and HTTP status checks to the ValIO response.");
         if (!string.IsNullOrWhiteSpace(operation.Summary))
             AppendLine(sb, operation.Summary);
         AppendLine(sb, "");

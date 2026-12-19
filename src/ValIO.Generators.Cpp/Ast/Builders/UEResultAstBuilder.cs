@@ -59,7 +59,7 @@ public sealed class UEResultAstBuilder : AstBuilderBase
             type: new SimpleTypeNode(new IdentifierNode("int32"), isPrimitive: true),
             specifiers: UPropertySpecifiers.ResultField(category),
             defaultValue: new LiteralExpressionNode(0, LiteralKind.Number),
-            documentation: new CommentNode("@brief HTTP status code.\n@details Use IsSuccess() to check if 2xx.", CommentKind.MultiLine)));
+            documentation: new CommentNode("@brief HTTP status code.\n@details IsSuccess() also checks transport completion.", CommentKind.MultiLine)));
 
         // Response — всегда присутствует (сырой ответ)
         fields.Add(new UPropertyFieldNode(
@@ -77,7 +77,7 @@ public sealed class UEResultAstBuilder : AstBuilderBase
                 type: _typeMapper.MapType(successResponse.Type),
                 specifiers: UPropertySpecifiers.ResultField(category),
                 documentation: new CommentNode(
-                    $"@brief Success response body.\n@details Valid when StatusCode is 2xx ({successResponse.StatusCode}).",
+                    $"@brief Success response body.\n@details Check IsSuccess() and the body-bearing status ({successResponse.StatusCode}) before use.",
                     CommentKind.MultiLine)));
         }
 
