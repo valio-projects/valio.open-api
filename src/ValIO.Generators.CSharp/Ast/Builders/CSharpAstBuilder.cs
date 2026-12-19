@@ -33,7 +33,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <summary>Controls C# declarations and optional generated features.</summary>
     private readonly CSharpGenerationOptions _options;
     /// <summary>Provides the single IR-to-C# type mapping used throughout generation.</summary>
-    private readonly CSharpIrTypeMapper _typeMapper = new();
+    private readonly CSharpIrTypeMapper _typeMapper;
     /// <summary>Identifies the namespace used to qualify enum defaults that can shadow property names.</summary>
     private string? _modelNamespace;
 
@@ -52,6 +52,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
         _options = options ?? new CSharpGenerationOptions();
+        _typeMapper = new CSharpIrTypeMapper(_options.UseDateTimeOffset, _options.ExternalTypes);
         var errors = _options.ValidateSupportedFeatures();
         if (errors.Count > 0)
             throw new ArgumentException(string.Join(" ", errors), nameof(options));
@@ -140,7 +141,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var baseTypes = new List<TypeNode>();
         if (inheritance.BaseModelName is { } baseModelName)
         {
-            baseTypes.Add(BuildSimpleType(baseModelName));
+            baseTypes.Add(BuildSimpleType(_options.ExternalTypes.GetValueOrDefault(baseModelName) ?? baseModelName));
         }
 
         var hasDerivedModels = ModelsByName.Values.Any(candidate =>
@@ -1265,9 +1266,10 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                         Convert.ToString(target, CultureInfo.InvariantCulture), StringComparison.Ordinal)
                     : target is not null && NormalizeRawValue(value.Value) is { } enumValue &&
                         ToInvariantIntegerText(enumValue) is { } integer && integer == ToInvariantIntegerText(target));
-            var enumTypeName = string.IsNullOrEmpty(_modelNamespace)
-                ? $"global::{reference.ModelName}"
-                : $"global::{_modelNamespace}.{reference.ModelName}";
+            var enumTypeName = _options.ExternalTypes.GetValueOrDefault(reference.ModelName)
+                ?? (string.IsNullOrEmpty(_modelNamespace)
+                    ? $"global::{reference.ModelName}"
+                    : $"global::{_modelNamespace}.{reference.ModelName}");
             return member is null ? null : new MemberAccessExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode(enumTypeName)), new IdentifierNode(GetEnumMemberName(member)));
         }
@@ -1885,7 +1887,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <summary>Allocates schema parameters around generated request and cancellation arguments.</summary>
     /// <param name="operation">The operation whose source parameter names are made unique.</param>
     /// <returns>The operation with unchanged wire names and collision-free source identifiers.</returns>
-    private static IrOperation ResolveMethodParameterCollisions(IrOperation operation)
+    private IrOperation ResolveMethodParameterCollisions(IrOperation operation)
     {
         var usedNames = new HashSet<string>(["request", "cancellationToken"], StringComparer.Ordinal);
         IrParameter Resolve(IrParameter parameter)
@@ -1900,7 +1902,9 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         {
             PathParameters = operation.PathParameters.Select(Resolve).ToArray(),
             QueryParameters = operation.QueryParameters.Select(Resolve).ToArray(),
-            HeaderParameters = operation.HeaderParameters.Select(Resolve).ToArray()
+            HeaderParameters = operation.HeaderParameters
+                .Where(header => header.IsRequired || !_options.TransportManagedHeaders.Contains(header.OriginalName, StringComparer.OrdinalIgnoreCase))
+                .Select(Resolve).ToArray()
         };
     }
 
@@ -2040,7 +2044,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         
         // Строим URL по частям, заменяя {param} на значения
         // A relative path retains the gateway prefix for streaming and metadata methods.
-        var basePath = withResponse || streamResponse ? operation.Path.TrimStart('/') : operation.Path;
+        var basePath = operation.Path.TrimStart('/');
         var appendMethod = new MemberAccessExpressionNode(
             @object: new IdentifierExpressionNode(new IdentifierNode(Local("urlBuilder"))),
             member: new IdentifierNode("Append"));

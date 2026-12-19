@@ -44,6 +44,9 @@ public sealed class CSharpEnumsStep : ICodeGenerationStep
 
         foreach (var irEnum in context.IrDocument.Enums)
         {
+            if (opts?.ExternalTypes.ContainsKey(irEnum.Name) == true)
+                continue;
+
             var compilationUnit = builder.BuildCompilationUnit(irEnum, ns);
             var content = _renderer.Render(compilationUnit);
             var relativePath = $"Models/{irEnum.OriginalName}.cs";

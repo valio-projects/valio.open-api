@@ -4,6 +4,7 @@ using ValIO.Generators.CSharp.Ast.Builders;
 using ValIO.Generators.CSharp.Ast.Renderers;
 using ValIO.Generators.CSharp.Options;
 using ValIO.Generators.CSharp.Models;
+using ValIO.Generators.CSharp.Services;
 
 namespace ValIO.Generators.CSharp.Steps;
 
@@ -30,7 +31,8 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
     {
         var opts = context.PluginOptions as CSharpGenerationOptions;
         var ns = opts?.Namespace ?? context.Configuration.Namespace ?? "Generated";
-        var builder = new CSharpAstBuilder(namingConverter, context.DocumentContext, opts);
+        var document = CSharpObjectIntersections.GetDocument(context, namingConverter);
+        var builder = new CSharpAstBuilder(namingConverter, document, opts);
 
         if (opts?.GenerateMetrics == true && context.IrDocument.Clients.Count > 0)
         {
@@ -42,7 +44,7 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
 
         if (opts?.GenerateResponseMetadata == true)
         {
-            var names = context.IrDocument.Models.Select(model => model.Name)
+            var names = document.Document.Models.Select(model => model.Name)
                 .Concat(context.IrDocument.Enums.Select(model => model.Name))
                 .Concat(context.IrDocument.Clients.Select(client => client.Name));
             if (names.Any(name => name is "ApiResponseContract" or "ApiResponseReader"))
@@ -60,7 +62,7 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
             context.GeneratedFiles.Add(new GeneratedFile("Api/ApiResponse.cs", CSharpRuntimeSource.Render("ApiResponse.cs", ns)));
         }
 
-        foreach (var client in context.IrDocument.Clients)
+        foreach (var client in document.Document.Clients)
         {
             var compilationUnit = builder.BuildCompilationUnit(client, ns);
             var content = renderer.Render(compilationUnit);

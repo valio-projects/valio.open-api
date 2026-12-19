@@ -78,24 +78,27 @@ public class AxiosAstBuilder : AstBuilderBase
     public AxiosConfigNode BuildAxiosConfigWithParams(
         IrOperation operation,
         AxiosConfigParamsSource paramsSource,
-        bool exactJsonNumbers = false) => BuildAxiosConfigWithParams(operation, paramsSource, exactJsonNumbers, null);
+        bool exactJsonNumbers = false) =>
+        BuildAxiosConfigWithParams(operation, paramsSource, exactJsonNumbers, null, operation.QueryParameters);
 
     /// <summary>Builds Axios configuration with an optional URL containing encoded form-style arrays.</summary>
-    /// <param name="operation">The operation whose request is generated.</param>
+    /// <param name="operation">The original operation that defines the shape and presence of parameter groups.</param>
     /// <param name="paramsSource">The expressions for route, query, body, and header values.</param>
     /// <param name="exactJsonNumbers">Whether exact numeric DTO values require conversion to wire text.</param>
     /// <param name="requestUrl">The URL with form arrays already serialized, when available.</param>
+    /// <param name="wireQueryParameters">The query parameters still to be serialized by Axios.</param>
     /// <returns>An Axios configuration AST node preserving OpenAPI wire names.</returns>
     internal AxiosConfigNode BuildAxiosConfigWithParams(
         IrOperation operation,
         AxiosConfigParamsSource paramsSource,
         bool exactJsonNumbers,
-        ExpressionNode? requestUrl)
+        ExpressionNode? requestUrl,
+        IReadOnlyList<IrParameter> wireQueryParameters)
     {
         var method = _httpBuilder.BuildHttpMethod(operation.HttpMethod);
         var url = requestUrl ?? BuildUrlWithSource(operation, paramsSource.RouteParamsSource);
 
-        var queryParameters = operation.QueryParameters
+        var queryParameters = wireQueryParameters
             .Select(p => _httpBuilder.BuildQueryParameter(p, _typeBuilder))
             .ToImmutableList();
 
@@ -119,12 +122,12 @@ public class AxiosAstBuilder : AstBuilderBase
 
         var parameterModel = TypeScriptParameterModel.Create(operation);
 
-        if (paramsSource.QueryParamsSource != null && operation.QueryParameters.Count > 0)
+        if (paramsSource.QueryParamsSource != null && wireQueryParameters.Count > 0)
         {
             properties.Add(new PropertyAssignmentNode(
                 new IdentifierNode("params"),
                 TypeScriptWireParameterObject.BuildFromSource(
-                    operation.QueryParameters,
+                    wireQueryParameters,
                     paramsSource.QueryParamsSource,
                     parameterModel.QueryMayBeUndefined,
                     omitUndefinedValues: true,

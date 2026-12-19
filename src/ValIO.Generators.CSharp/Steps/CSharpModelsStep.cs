@@ -4,6 +4,7 @@ using ValIO.Core.Plugins;
 using ValIO.Generators.CSharp.Ast.Builders;
 using ValIO.Generators.CSharp.Ast.Renderers;
 using ValIO.Generators.CSharp.Options;
+using ValIO.Generators.CSharp.Services;
 
 namespace ValIO.Generators.CSharp.Steps;
 
@@ -40,13 +41,17 @@ public sealed class CSharpModelsStep : ICodeGenerationStep
     {
         var opts = context.PluginOptions as CSharpGenerationOptions;
         var ns = opts?.Namespace ?? context.Configuration.Namespace ?? "Generated";
-        var builder = new CSharpAstBuilder(_namingConverter, context.DocumentContext, opts)
+        var document = CSharpObjectIntersections.GetDocument(context, _namingConverter);
+        var builder = new CSharpAstBuilder(_namingConverter, document, opts)
         {
             UsePascalCaseProperties = context.Configuration.NamingConvention.Properties == NamingConvention.PascalCase
         };
 
-        foreach (var model in context.DocumentContext.ModelsInDependencyOrder)
-            AddModelFile(context, builder, model, ns);
+        foreach (var model in document.ModelsInDependencyOrder)
+        {
+            if (opts?.ExternalTypes.ContainsKey(model.Name) != true)
+                AddModelFile(context, builder, model, ns);
+        }
 
         if (CSharpClientStep.HasMultipartOperations(context))
             CSharpClientStep.AddMultipartFileType(context, ns);
