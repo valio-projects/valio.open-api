@@ -23,7 +23,7 @@ export default defineConfig({
     starlight({
       title: "ValIO Docs",
       description:
-        "Type-safe HTTP clients, models and schemas for 12 languages from OpenAPI 3.x.",
+        "Type-safe HTTP clients, models and schemas for 13 languages from OpenAPI 3.x.",
 
       // Social links (Starlight ≥0.33 expects array form).
       social: [

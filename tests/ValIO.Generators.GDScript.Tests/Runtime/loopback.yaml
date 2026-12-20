@@ -1,0 +1,118 @@
+openapi: 3.0.3
+info:
+  title: Godot loopback
+  version: "1"
+  description: Edit items and attach files.
+paths:
+  /items/{item-id}:
+    post:
+      operationId: changeItem
+      summary: Change an item.
+      description: |
+        Replaces the item label.
+        The original identifier is retained.
+      parameters:
+        - name: item-id
+          in: path
+          required: true
+          description: The original item identifier.
+          schema: { type: string }
+        - name: search.term
+          in: query
+          required: true
+          description: A phrase to match before saving.
+          schema: { type: string }
+        - name: notify
+          in: query
+          schema: { type: boolean }
+        - name: X-Client-ID
+          in: header
+          required: true
+          description: The editor making this change.
+          schema: { type: string }
+        - name: X-Retry-Attempt
+          in: header
+          schema: { type: integer }
+      requestBody:
+        required: true
+        description: The submitted changes.
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ItemRequest" }
+      responses:
+        "200":
+          description: The stored item revision.
+          headers:
+            X-Revision:
+              description: The assigned revision number.
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemResult" }
+        "409":
+          description: Another editor changed the item.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EditConflict" }
+  /form:
+    post:
+      operationId: submitForm
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema: { $ref: "#/components/schemas/SubmitForm" }
+      responses:
+        "204": { description: Form accepted. }
+  /upload:
+    post:
+      operationId: uploadItem
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [name, file, tags]
+              properties:
+                name: { type: string }
+                file: { type: string, format: binary }
+                tags: { type: array, items: { type: string } }
+      responses:
+        "204": { description: File received. }
+components:
+  schemas:
+    ItemRequest:
+      type: object
+      description: Editable item properties.
+      required: [displayName, active]
+      properties:
+        displayName:
+          type: string
+          description: The new display name.
+        active: { type: boolean }
+        state: { $ref: "#/components/schemas/ItemState" }
+    ItemState:
+      type: string
+      description: Publication status.
+      enum: [draft, ready]
+      x-enum-descriptions:
+        draft: Visible to the author.
+        ready: Ready to publish.
+    EditConflict:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string}
+    ItemResult:
+      type: object
+      required: [revision]
+      properties:
+        revision: { type: integer }
+    SubmitForm:
+      type: object
+      required: [name, count, tags]
+      properties:
+        name: { type: string }
+        count: { type: integer }
+        tags: { type: array, items: { type: string } }

@@ -1,0 +1,259 @@
+using ValIO.Core.Ast.Builders;
+using ValIO.Core.Ast.Enums;
+using ValIO.Core.Ast.Nodes;
+using ValIO.Core.Ast.Nodes.Expressions;
+using ValIO.Core.Ast.Nodes.Statements;
+using ValIO.Core.Interfaces;
+using ValIO.Core.IR;
+using ValIO.Core.IR.Enums;
+using ValIO.Core.IR.Types;
+using ValIO.Core.IR.Utilities;
+using ValIO.Core.Plugins;
+using ValIO.Generators.GDScript.Ast.Nodes;
+using ValIO.Generators.GDScript.Options;
+using static ValIO.Generators.GDScript.Ast.Builders.GodotRequestBodyAstBuilder;
+using static ValIO.Generators.GDScript.Ast.Nodes.Gd;
+
+namespace ValIO.Generators.GDScript.Ast.Builders;
+
+/// <summary>Projects OpenAPI operations onto a single client with an injected Godot transport.</summary>
+/// <param name="naming">The naming rules used by the generated models.</param>
+/// <param name="typeMapper">The shared GDScript type mapper.</param>
+/// <param name="context">The document indexes, output switches and generation diagnostics.</param>
+/// <param name="document">The composition-aware declaration and operation index.</param>
+internal sealed class GodotClientAstBuilder(
+    INamingConverter naming,
+    GDScriptIrTypeMapper typeMapper,
+    GenerationContext context,
+    IrDocumentContext document)
+{
+    /// <summary>Collects the model scripts actually used by the generated methods.</summary>
+    private readonly Dictionary<string, GDScriptConstantNode> _imports = new(StringComparer.Ordinal);
+
+    /// <summary>Builds one client and the requested per-operation contract resources.</summary>
+    /// <param name="options">The configured transport and contract generation switch.</param>
+    /// <param name="ct">Cancellation checked before each operation.</param>
+    /// <returns>Script ASTs keyed by their paths relative to the generated API root.</returns>
+    /// <exception cref="OperationCanceledException">Generation was cancelled.</exception>
+    public Dictionary<string, GDScriptFileNode> BuildFiles(GDScriptGenerationOptions options, CancellationToken ct)
+    {
+        var files = new Dictionary<string, GDScriptFileNode>(StringComparer.Ordinal);
+        var json = new GDScriptJsonAstBuilder(document, model => Id(Import(model)));
+        var bodies = new GodotRequestBodyAstBuilder(document, typeMapper, context.Configuration.GenerateModels,
+            json, model => Id(Import(model)));
+        var methods = new List<MethodDeclarationNode>();
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        var contracts = new List<(string Name, IrOperation Operation, IReadOnlyList<GodotArgument> Arguments)>();
+        var needsRequestError = false;
+        foreach (var operation in document.Document.Clients.SelectMany(client => client.Operations))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (UnsupportedFeature(operation) is { } feature)
+            {
+                context.Warnings.Add($"Godot skipped {operation.HttpMethod} {operation.Path} ({operation.MethodName}): unsupported {feature}.");
+                continue;
+            }
+
+            var name = GDScriptNames.Unique(GDScriptNames.Identifier(naming, operation.MethodName), names);
+            var arguments = GodotArgument.Bind(operation, naming, document);
+            methods.Add(BuildMethod(name, operation, arguments, json, bodies));
+            needsRequestError |= options.GenerateContracts || operation.RequestBody is not null;
+            if (options.GenerateContracts)
+                contracts.Add((name, operation, arguments));
+        }
+
+        // Reserve all original methods and type aliases before allocating the new overloads.
+        var aliases = new HashSet<string>(_imports.Keys, StringComparer.Ordinal);
+        var requests = new GodotRequestAstBuilder(naming, typeMapper, context, document);
+        var responses = new GodotResponseAstBuilder(naming, typeMapper, context, document);
+        foreach (var (name, operation, arguments) in contracts)
+        {
+            ct.ThrowIfCancellationRequested();
+            var folder = $"operations/{name}/";
+            var prefix = naming.SanitizeIdentifier(naming.ToPascalCase(name));
+            var request = GDScriptNames.Unique(prefix + "Request", aliases);
+            var response = GDScriptNames.Unique(prefix + "Response", aliases);
+            _imports.Add(request, Preload(request, folder + "request.gd"));
+            _imports.Add(response, Preload(response, folder + "response.gd"));
+            foreach (var (file, node) in requests.BuildFiles(operation, arguments))
+                files.Add(folder + file, node);
+            files.Add(folder + "response.gd", responses.BuildFile(operation, options.TransportPath));
+
+            var wrapper = GDScriptNames.Unique(name + "_request", names);
+            methods.Add(GodotRequestAstBuilder.BuildMethod(name, wrapper, request, response, operation, arguments));
+        }
+
+        if (needsRequestError)
+            methods.Add(InvalidRequest());
+
+        files.Add("api_client.gd", new GDScriptFileNode([
+            Preload("Transport", options.TransportPath),
+            .. _imports.Values,
+            new PropertyDeclarationNode(new("_transport"), TypeOf("Transport")),
+            new MethodDeclarationNode(new("_init"), TypeOf("void"),
+                [new ParameterDeclarationNode(new("transport"), TypeOf("Transport"))],
+                new BlockNode([Assign(Id("_transport"), Id("transport"))]),
+                documentation: new CommentNode("Uses a transport managed by the caller's scene tree.")),
+            .. methods
+        ], documentation: GodotOperationDocumentation.Client(document.Document.Metadata)));
+        return files;
+    }
+
+    /// <summary>Builds the direct method used by both positional callers and the typed request wrapper.</summary>
+    /// <param name="name">The unique method name within this script.</param>
+    /// <param name="operation">The normalized operation contract.</param>
+    /// <param name="arguments">Bound arguments in their public positional order.</param>
+    /// <param name="json">Shared conversion logic for models and their containers.</param>
+    /// <param name="bodies">The outgoing payload preparation and validation rules.</param>
+    /// <returns>The coroutine and its typed signature.</returns>
+    private MethodDeclarationNode BuildMethod(string name, IrOperation operation, IReadOnlyList<GodotArgument> arguments,
+        GDScriptJsonAstBuilder json, GodotRequestBodyAstBuilder bodies)
+    {
+        var parameters = new List<ParameterDeclarationNode>();
+        foreach (var argument in arguments)
+        {
+            var type = argument.Parameter is null && IsBinary(operation.RequestBody!)
+                ? TypeOf(RequiresValue(operation.RequestBody!) ? "PackedByteArray" : "Variant")
+                : ArgumentType(argument.Type, argument.Required);
+            parameters.Add(new ParameterDeclarationNode(new(argument.Name), type, argument.Required,
+                defaultValue: argument.Required ? null : argument.DefaultValue ?? Null()));
+        }
+
+        var statements = new List<StatementNode>();
+        var body = bodies.Build(operation.RequestBody, statements);
+        var paths = arguments.Where(argument => argument.Group == "path")
+            .ToDictionary<GodotArgument, IrParameter, string>(argument => argument.Parameter!, argument => argument.Name, ReferenceEqualityComparer.Instance);
+        var pathExpression = OpenApiPathExpressionBuilder.Build(operation,
+            parameter => Invoke(Id("Transport"), "encode_path_segment", Id(paths[parameter])));
+        var query = WireValues(arguments, "query");
+        var headers = WireValues(arguments, "headers");
+        if (operation.RequestBody is { } requestBody && !GDScriptFormAstBuilder.IsForm(requestBody) &&
+            !operation.HeaderParameters.Any(p => p.OriginalName.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)))
+        {
+            var mime = Str(requestBody.ContentType ?? (IsBinary(requestBody) ? "application/octet-stream" : "application/json"));
+            headers.Add((Str("Content-Type"), requestBody.IsRequired ? mime : IfBodyPresent(mime, Null())));
+        }
+
+        var method = Member(Id("HTTPClient"), "METHOD_" + operation.HttpMethod.ToUpperInvariant());
+        var send = new AwaitExpressionNode(Invoke(Id("_transport"), "request", method, pathExpression,
+            new GDScriptDictionaryExpressionNode(query), new GDScriptDictionaryExpressionNode(headers), body));
+        var conversions = BuildResponseConversions(operation, json).ToList();
+        if (conversions.Count == 0)
+        {
+            statements.Add(new ReturnStatementNode(send));
+        }
+        else
+        {
+            statements.Add(new VariableDeclarationStatementNode(new("response"), TypeOf("Transport.Response"), send));
+            statements.AddRange(conversions);
+            statements.Add(new ReturnStatementNode(Id("response")));
+        }
+
+        return new MethodDeclarationNode(new(name), TypeOf("Transport.Response"), parameters, new BlockNode(statements),
+            isAsync: true, documentation: GodotOperationDocumentation.Method(operation, arguments, grouped: false));
+    }
+
+    /// <summary>Keeps nullable object references typed and uses Variant for omittable value types.</summary>
+    /// <param name="type">The declared parameter or body schema.</param>
+    /// <param name="required">Whether the argument must be supplied.</param>
+    /// <returns>A hint compatible with both the wire value and its default.</returns>
+    private TypeNode ArgumentType(IrType type, bool required)
+    {
+        if (IrTypeQueries.UnwrapNullableOptional(type) is IrModelReference reference &&
+            document.ModelsByName.TryGetValue(reference.ModelName, out var model) &&
+            model.ScalarType is null && context.Configuration.GenerateModels)
+        {
+            return TypeOf(Import(model));
+        }
+
+        if (!required || type is IrNullableType or IrOptionalType)
+            return TypeOf("Variant");
+        if (type is IrModelReference named)
+        {
+            if (document.EnumsByName.TryGetValue(named.ModelName, out var enumeration))
+                return TypeOf(enumeration.BaseType == IrEnumBaseType.Integer ? "int" : "String");
+            if (document.ModelsByName.TryGetValue(named.ModelName, out var schema))
+                return schema.ScalarType is null ? TypeOf("Dictionary") : typeMapper.MapType(schema.ScalarType);
+        }
+        return typeMapper.MapType(type);
+    }
+
+    /// <summary>Centralizes the response returned by failed request validation.</summary>
+    /// <returns>The private helper used by both request entry points.</returns>
+    private static MethodDeclarationNode InvalidRequest() =>
+        new(new("_invalid_request"), TypeOf("Transport.Response"), body: new BlockNode([
+            new VariableDeclarationStatementNode(new("response"), TypeOf("Transport.Response"),
+                Invoke(Member(Id("Transport"), "Response"), "new")),
+            Assign(Member(Id("response"), "error"), Str("INVALID_REQUEST")),
+            new ReturnStatementNode(Id("response"))
+        ]), isStatic: true, documentation: new CommentNode("Rejects an invalid request before sending any bytes."));
+
+    /// <summary>Decodes only declared successful JSON representations, preserving error and raw response data.</summary>
+    /// <param name="operation">The operation declaring the status codes and representations.</param>
+    /// <param name="json">The model conversion builder.</param>
+    /// <returns>Guarded in-place assignments to the response data.</returns>
+    private IEnumerable<StatementNode> BuildResponseConversions(IrOperation operation, GDScriptJsonAstBuilder json)
+    {
+        var data = Member(Id("response"), "data");
+        StatementNode[] invalid = [
+            Assign(Member(Id("response"), "ok"), Bool(false)),
+            Assign(Member(Id("response"), "error"), Str("INVALID_RESPONSE")),
+            new ReturnStatementNode(Id("response"))
+        ];
+        foreach (var response in operation.Responses)
+        {
+            var type = GodotResponseSelection.JsonType(response);
+            var condition = GodotResponseSelection.Condition(operation, response, Id("response"));
+            if (type is null || condition is null ||
+                !context.Configuration.GenerateModels && typeMapper.GetImportTarget(type) is not null)
+                continue;
+
+            if (json.DecodeInPlace(type, data, invalid) is { } conversion)
+            {
+                if (response.ContentTypes.Any(media => !GodotResponseSelection.IsJson(media)))
+                    condition = new BinaryExpressionNode(condition, BinaryOperator.LogicalAnd,
+                        new UnaryExpressionNode(UnaryOperator.LogicalNot, Is(data, "PackedByteArray")));
+                yield return new IfStatementNode(condition, conversion);
+            }
+        }
+    }
+
+    /// <summary>Preloads a model once under a local name distinct from Godot built-in types.</summary>
+    /// <param name="model">The generated declaration.</param>
+    /// <returns>The alias available to signatures and response decoders.</returns>
+    private string Import(IrModel model)
+    {
+        var name = "Model" + naming.SanitizeIdentifier(model.Name);
+        _imports.TryAdd(name, Preload(name, GDScriptNames.ModelPath(naming, model)));
+        return name;
+    }
+
+    /// <summary>Uses the original HTTP names including punctuation and casing.</summary>
+    /// <param name="arguments">The bound argument list.</param>
+    /// <param name="group">The HTTP parameter location.</param>
+    /// <returns>Entries whose null values are omitted by the transport.</returns>
+    private static List<(ExpressionNode Key, ExpressionNode Value)> WireValues(IReadOnlyList<GodotArgument> arguments, string group)
+    {
+        var entries = new List<(ExpressionNode, ExpressionNode)>();
+        foreach (var argument in arguments.Where(argument => argument.Group == group))
+        {
+            var parameter = argument.Parameter!;
+            var value = Id(argument.Name);
+            entries.Add((Str(parameter.OriginalName), group == "query" ? GDScriptParameterAstBuilder.QueryValue(parameter, value) : value));
+        }
+        return entries;
+    }
+
+    /// <summary>Prevents emitting operations that would silently use the wrong wire format.</summary>
+    /// <param name="operation">The HTTP operation under consideration.</param>
+    /// <returns>The unsupported feature, or null when the operation can be emitted.</returns>
+    private string? UnsupportedFeature(IrOperation operation)
+    {
+        if (operation.HttpMethod.ToUpperInvariant() is not ("GET" or "POST" or "PUT" or "PATCH" or "DELETE" or "HEAD" or "OPTIONS" or "TRACE" or "CONNECT"))
+            return "HTTP method";
+        if (operation.RequestBody is { ContentType: { } media } request && !GodotResponseSelection.IsJson(media) &&
+            !GDScriptFormAstBuilder.IsForm(request) && !IsBinary(request))
+            return $"request media type '{media}'";
+        return new GDScriptParameterAstBuilder(document).UnsupportedFeature(operation);
+    }
+}

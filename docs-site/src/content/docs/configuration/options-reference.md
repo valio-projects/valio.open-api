@@ -350,6 +350,17 @@ Source: `src/ValIO.Generators.Dart/Options/DartOptionsDescriptor.cs`
 }
 ```
 
+## GDScript
+
+Select `gdscript` for Godot 4.5 or newer. Copy the full `godot/addons/valio` directory into your project alongside the generated files. The generated API accepts a transport instance in its constructor.
+
+| Key | Kind | Default | Description |
+| --- | --- | --- | --- |
+| `stack` | EnumSingle | `godot` | Use the Godot scripting API. |
+| `transport` | EnumSingle | `httprequest` | Use the supplied HTTP adapter. |
+| `transportPath` | String | `res://addons/valio/valio_transport.gd` | Preload a project-local transport contract. |
+| `generateContracts` | Bool | `true` | Generate separate request, response and parameter types alongside direct methods. |
+
 ## F#
 
 Source: `src/ValIO.Generators.FSharp/Options/FSharpOptionsDescriptor.cs`

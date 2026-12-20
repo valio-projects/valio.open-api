@@ -1,6 +1,6 @@
 # valio
 
-Generate type-safe HTTP clients for 12 languages from any OpenAPI spec.
+Generate type-safe HTTP clients for 13 languages from OpenAPI.
 
 ## Install
 

@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <IsPackable>false</IsPackable>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <FrameworkReference Include="Microsoft.AspNetCore.App" />
+        <PackageReference Include="FluentAssertions" />
+        <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+        <PackageReference Include="Microsoft.Extensions.Http" />
+        <PackageReference Include="Microsoft.OpenApi" />
+        <PackageReference Include="NUnit" />
+        <PackageReference Include="NUnit3TestAdapter" />
+        <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\src\ValIO.Application\ValIO.Application.csproj" />
+        <ProjectReference Include="..\..\src\ValIO.Core\ValIO.Core.csproj" />
+        <ProjectReference Include="..\..\src\ValIO.Generators.GDScript\ValIO.Generators.GDScript.csproj" />
+        <ProjectReference Include="..\..\src\ValIO.Output\ValIO.Output.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <None Include="..\..\godot\addons\valio\*.gd" Link="addons\valio\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+        <None Update="Runtime\*.yaml" TargetPath="Fixtures\OpenApi\GDScript\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+        <None Update="Runtime\*.gd" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+
+</Project>

@@ -1,0 +1,250 @@
+using FluentAssertions;
+using NUnit.Framework;
+using ValIO.Core.IR;
+using ValIO.Core.IR.Enums;
+using ValIO.Core.IR.Types;
+using ValIO.Core.Plugins;
+using ValIO.Core.Services;
+using ValIO.Generators.GDScript.Ast.Renderers;
+using ValIO.Generators.GDScript.Options;
+using ValIO.Generators.GDScript.Steps;
+
+namespace ValIO.Generators.GDScript.Tests;
+
+/// <summary>Checks operation lowering independently of the parser and the optional Godot executable.</summary>
+[TestFixture]
+public sealed class ClientTests
+{
+    /// <summary>Represents a JSON string or HTTP text parameter.</summary>
+    private static readonly IrPrimitiveType Text = new() { PrimitiveKind = IrPrimitiveKind.String };
+
+    /// <summary>References the object declared by the generation fixture.</summary>
+    private static readonly IrModelReference Entry = new() { ModelName = "Entry" };
+
+    /// <summary>Checks that model-only requests and empty API documents never require the HTTP runtime.</summary>
+    [Test]
+    public void ClientStepRequiresBothEnabledOutputAndOperations()
+    {
+        var step = new GodotClientStep(new NamingConverter(), new GDScriptAstRenderer(), new GDScriptIrTypeMapper());
+        var context = Context(Operation());
+        step.ShouldExecute(context).Should().BeTrue();
+        context.Configuration.GenerateClients = false;
+        step.ShouldExecute(context).Should().BeFalse();
+        step.ShouldExecute(Context()).Should().BeFalse();
+    }
+
+    /// <summary>Exercises argument collisions, original wire names and a nullable typed request body.</summary>
+    /// <returns>A task that completes after rendering the client.</returns>
+    [Test]
+    public async Task OptionalBodyFollowsRequiredHeadersAndPreservesWireNames()
+    {
+        var operation = new IrOperation(Operation())
+        {
+            Path = "/items/{item-id}/parts/{item-id}",
+            PathParameters = [new() { Name = "item_id", OriginalName = "item-id", Type = Text, IsRequired = true }],
+            RequestBody = new() { Type = Entry, IsRequired = false, ContentType = "application/merge-patch+json" },
+            QueryParameters = [new() { Name = "body", Type = Text, IsRequired = false }],
+            HeaderParameters = [new() { Name = "response", OriginalName = "X-Request-ID", Type = Text, IsRequired = true }]
+        };
+
+        var code = await GenerateAsync(Context(operation));
+        code.Should().Contain("func update_entry(item_id: String, response_2: String, body: ModelEntry = null, body_2: Variant = null) -> Transport.Response")
+            .And.Contain("Transport.encode_path_segment(item_id) + \"/parts/\" + Transport.encode_path_segment(item_id)")
+            .And.Contain("\"body\": body_2")
+            .And.Contain("\"X-Request-ID\": response_2")
+            .And.Contain("\"Content-Type\": \"application/merge-patch+json\" if body != null else null")
+            .And.Contain("body.to_dict() if body != null else null");
+    }
+
+    /// <summary>Distinguishes a required JSON null literal from an omitted optional request body.</summary>
+    /// <returns>A task that completes after rendering the nullable signature and wire representation.</returns>
+    [Test]
+    public async Task RequiredNullableBodySendsExplicitJsonNull()
+    {
+        var operation = new IrOperation(Operation())
+        {
+            RequestBody = new() { Type = new IrNullableType { InnerType = Entry }, IsRequired = true }
+        };
+        var code = await GenerateAsync(Context(operation));
+        code.Should().Contain("func update_entry(body: ModelEntry)")
+            .And.Contain("\"Content-Type\": \"application/json\"")
+            .And.Contain("body.to_dict() if body != null else \"null\".to_utf8_buffer()")
+            .And.NotContain("if body == null");
+    }
+
+    /// <summary>Ensures request validation is shared even when only the direct API is requested.</summary>
+    /// <returns>A task that completes once the outgoing payload has been checked in the generated script.</returns>
+    [Test]
+    public async Task OutgoingJsonUsesTheModelReaderBeforeDispatch()
+    {
+        var operation = new IrOperation(Operation()) { Responses = [new() { StatusCode = "204" }] };
+        var context = new GenerationContext
+        {
+            Configuration = new(),
+            IrDocument = Context(operation).IrDocument,
+            PluginOptions = new GDScriptGenerationOptions { GenerateContracts = false }
+        };
+        var code = await GenerateAsync(context);
+        code.Should().Contain("body.to_dict()", Exactly.Once()).And.Contain("ModelEntry.from_dict(payload)", Exactly.Once())
+            .And.Contain("return _invalid_request()").And.Contain("response.error = \"INVALID_REQUEST\"");
+        code.IndexOf("ModelEntry.from_dict(payload)", StringComparison.Ordinal)
+            .Should().BeLessThan(code.IndexOf("_transport.request(", StringComparison.Ordinal));
+        context.GeneratedFiles.Should().ContainSingle();
+    }
+
+    /// <summary>Ensures status ranges cannot overwrite explicit success values or decode HTTP failures.</summary>
+    /// <returns>A task that completes after rendering the client.</returns>
+    [Test]
+    public async Task ResponseConversionGivesExplicitStatusPrecedenceOverRange()
+    {
+        var operation = new IrOperation(Operation())
+        {
+            Responses = [
+                new() { StatusCode = "2XX", Type = new IrArrayType { ElementType = Entry } },
+                new() { StatusCode = "201", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer } },
+                new() { StatusCode = "204" },
+                new() { StatusCode = "400", Type = Entry }
+            ]
+        };
+
+        var code = await GenerateAsync(Context(operation));
+        code.Should().Contain("response.ok").And.Contain("response.status != 201").And.Contain("response.status != 204")
+            .And.Contain("response.status == 201").And.Contain("int(response.data)")
+            .And.Contain("ModelEntry.from_dict(").And.NotContain("response.status == 400")
+            .And.NotContain("response.data = response.data");
+    }
+
+    /// <summary>Ensures disabling models leaves no references to missing script files.</summary>
+    /// <returns>A task that completes after rendering the client.</returns>
+    [Test]
+    public async Task ModelsDisabledUsesWireValuesAndInjectedResourcePath()
+    {
+        var context = Context(Operation());
+        context.Configuration.GenerateModels = false;
+        var code = await GenerateAsync(context);
+        code.Should().Contain("const Transport = preload(\"res://custom/http.gd\")")
+            .And.Contain("body: Dictionary").And.Contain("return await _transport.request(HTTPClient.METHOD_PATCH")
+            .And.NotContain("models/").And.NotContain(".to_dict()").And.NotContain(".from_dict(");
+        context.GeneratedFiles.Should().OnlyContain(file => !file.Content.Contains("models/", StringComparison.Ordinal));
+        context.GeneratedFiles.Single(file => file.RelativePath == "operations/update_entry/request.gd")
+            .Content.Should().Contain("var body: Dictionary");
+        context.GeneratedFiles.Single(file => file.RelativePath == "operations/update_entry/response.gd")
+            .Content.Should().Contain("const Transport = preload(\"res://custom/http.gd\")");
+    }
+
+    /// <summary>Checks binary uploads and unsupported representations across multiple tags in one script.</summary>
+    /// <returns>A task that completes after checking the generated source and warnings.</returns>
+    [Test]
+    public async Task MultipleClientsUniquifyMethodsAndReportUnsupportedOperations()
+    {
+        var upload = new IrOperation(Operation())
+        {
+            MethodName = "update_entry",
+            RequestBody = new() { Type = Text, ContentType = "application/octet-stream", IsRequired = true }
+        };
+        var form = new IrOperation(Operation())
+        {
+            MethodName = "submitForm",
+            RequestBody = new() { Type = Entry, ContentType = "application/xml", IsRequired = true }
+        };
+        var query = new IrOperation(Operation())
+        {
+            MethodName = "filterEntries",
+            QueryParameters = [new() { Name = "filter", IsRequired = false, Type = Entry, Style = IrParameterStyle.DeepObject }]
+        };
+        var context = Context(Operation(), upload, form, query);
+        var code = await GenerateAsync(context);
+        code.Should().Contain("func update_entry(body: ModelEntry)").And.Contain("func update_entry_2(body: PackedByteArray)")
+            .And.Contain("\"Content-Type\": \"application/octet-stream\"")
+            .And.NotContain("submit_form").And.NotContain("filter_entries")
+            .And.Contain("const ModelEntry = preload(\"models/entry.gd\")", Exactly.Once());
+        context.Warnings.Should().HaveCount(2);
+        context.Warnings[0].Should().Contain("submitForm").And.Contain("application/xml");
+        context.Warnings[1].Should().Contain("filterEntries").And.Contain("query parameter 'filter'");
+    }
+
+    /// <summary>Exercises the shared positional binding, typed defaults and operation-local script layout.</summary>
+    /// <returns>A task that completes after all request and response scripts are checked.</returns>
+    [Test]
+    public async Task ContractsReuseDirectMethodsAndSeparateParameterScopes()
+    {
+        var operation = new IrOperation(Operation())
+        {
+            Path = "/items/{id}",
+            PathParameters = [new() { Name = "id", Type = Text, IsRequired = true }],
+            QueryParameters = [
+                new() { Name = "id", Type = Text, IsRequired = true },
+                new() { Name = "filter", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Boolean }, IsRequired = false },
+                new() { Name = "limit", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer }, IsRequired = false, DefaultValue = 15 }
+            ],
+            HeaderParameters = [new() { Name = "revision", Type = Text, IsRequired = true }],
+            Responses = [new() { StatusCode = "200", Type = new IrArrayType { ElementType = Entry } }]
+        };
+        var context = Context(operation);
+        var code = await GenerateAsync(context);
+        var scripts = context.GeneratedFiles.ToDictionary(file => file.RelativePath, file => file.Content);
+        code.Should().Contain("func update_entry_request(request: UpdateEntryRequest) -> UpdateEntryResponse")
+            .And.Contain("await self.update_entry(request.path.id, request.body, request.query.id, request.headers.revision, ")
+            .And.Contain("request.query.filter if request.query.has_value(\"filter\") else null")
+            .And.Contain("_transport.request(", Exactly.Once());
+        scripts["operations/update_entry/request.gd"].Should().Contain("var path: Path = Path.new()")
+            .And.Contain("var query: Query = Query.new()").And.Contain("var headers: Headers = Headers.new()")
+            .And.Contain("var body: ModelEntry").And.Contain("preload(\"../../models/entry.gd\")");
+        scripts["operations/update_entry/query.gd"].Should().Contain("var filter: bool")
+            .And.Contain("_present[\"filter\"] = true").And.Contain("var limit: int = 15");
+        scripts["operations/update_entry/response.gd"].Should().Contain("var data: Array[ModelEntry]")
+            .And.Contain("var response: Transport.Response").And.Contain("var has_data: bool");
+    }
+
+    /// <summary>Prevents an object method from stealing an existing positional operation's name.</summary>
+    /// <returns>A task that completes after checking both original methods and the renamed wrapper.</returns>
+    [Test]
+    public async Task DirectNamesTakePrecedenceOverObjectOverloads()
+    {
+        var context = Context(Operation(), new IrOperation(Operation()) { MethodName = "updateEntryRequest" });
+        var code = await GenerateAsync(context);
+        code.Should().Contain("func update_entry_request(body: ModelEntry) -> Transport.Response")
+            .And.Contain("func update_entry_request_2(request: UpdateEntryRequest) -> UpdateEntryResponse");
+    }
+
+    /// <summary>Supplies a typical typed JSON operation whose slots are varied per test.</summary>
+    /// <returns>A patch endpoint with a model request and a model response.</returns>
+    private static IrOperation Operation() => new()
+    {
+        MethodName = "updateEntry",
+        Path = "/items",
+        HttpMethod = "PATCH",
+        PathParameters = [],
+        QueryParameters = [],
+        HeaderParameters = [],
+        RequestBody = new() { Type = Entry, IsRequired = true, ContentType = "application/json" },
+        Responses = [new() { StatusCode = "200", Type = Entry }]
+    };
+
+    /// <summary>Places each operation in a separate IR client to exercise cross-tag naming.</summary>
+    /// <param name="operations">The endpoint contracts to lower together.</param>
+    /// <returns>The generation request and document-local indexes.</returns>
+    private static GenerationContext Context(params IrOperation[] operations) => new()
+    {
+        Configuration = new(),
+        PluginOptions = new GDScriptGenerationOptions { TransportPath = "res://custom/http.gd" },
+        IrDocument = new()
+        {
+            Metadata = new(),
+            Models = [new() { Name = "Entry", Properties = [new() { Name = "id", OriginalName = "id", Type = Text, IsRequired = true }] }],
+            Enums = [],
+            Clients = operations.Select((op, index) => new IrClient { Name = $"Group{index}", Operations = [op] }).ToList(),
+            TypeDependencies = new() { Dependencies = new Dictionary<string, IReadOnlyList<string>>(), TopologicalOrder = [] }
+        }
+    };
+
+    /// <summary>Runs the client step and selects its public API script.</summary>
+    /// <param name="context">The fixture containing the operation groups.</param>
+    /// <returns>The rendered API source.</returns>
+    private static async Task<string> GenerateAsync(GenerationContext context)
+    {
+        var step = new GodotClientStep(new NamingConverter(), new GDScriptAstRenderer(), new GDScriptIrTypeMapper());
+        await step.ExecuteAsync(context);
+        return context.GeneratedFiles.Single(file => file.RelativePath == "api_client.gd").Content;
+    }
+}

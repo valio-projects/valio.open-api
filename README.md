@@ -1,6 +1,6 @@
 # ValIO
 
-> ValIO — type-safe HTTP clients, models, and validation schemas for 12 languages, generated from any OpenAPI 3.x schema.
+> ValIO generates typed HTTP clients, models and validation schemas for 13 languages from OpenAPI.
 
 [![CI](https://github.com/valio-projects/valio.open-api/actions/workflows/ci.yml/badge.svg)](https://github.com/valio-projects/valio.open-api/actions/workflows/ci.yml)
 [![Release](https://github.com/valio-projects/valio.open-api/actions/workflows/release.yml/badge.svg)](https://github.com/valio-projects/valio.open-api/actions/workflows/release.yml)
@@ -34,7 +34,7 @@ dotnet run --project src/ValIO.Cli -- generate -s ./openapi.yaml -o ./out -l typ
 
 ## Why ValIO
 
-- **12 target languages** — TypeScript, C#, Java, Kotlin, Python, PHP, C++, Swift, Rust, Ruby, F#, Dart.
+- **13 target languages** — TypeScript, C#, Java, Kotlin, Python, PHP, C++, Swift, Rust, Ruby, F#, Dart and GDScript.
 - **Three frontends, one engine** — `ValIO.Cli` (System.CommandLine), `ValIO.Web` (Blazor Server + MudBlazor), `ValIO.Desktop` (Avalonia 11).
 - **Plugin architecture** — every language ships as an `IGeneratorPlugin`; drop in your own without touching the core.
 - **Pluggable outputs** — `IGenerationOutputSink` writes to disk, packs a zip file, streams a zip over HTTP, or stays in memory.
@@ -56,6 +56,7 @@ dotnet run --project src/ValIO.Cli -- generate -s ./openapi.yaml -o ./out -l typ
 | Ruby       | Faraday                                                                   | None                          | Ruby 3+                              |
 | F#         | RestSharp                                                                 | None                          | discriminated unions                 |
 | Dart       | http                                                                      | None                          | null-safe                            |
+| [GDScript](godot/README.md) | Godot HTTPRequest, injectable abstract transport                             | Generated decoders             | Godot 4.5+, typed operation contracts |
 
 ## Examples
 
@@ -191,7 +192,7 @@ ValIO.sln
 │   ├── ValIO.Output/              — Disk / Zip / Stream / InMemory sinks
 │   ├── ValIO.Localization/        — en/ru/de/zh-CN resources
 │   ├── ValIO.Plugins.Bootstrap/   — AddAllGeneratorPlugins() DI helper
-│   ├── ValIO.Generators.*/        — 12 language plugins
+│   ├── ValIO.Generators.*/        — 13 language plugins
 │   ├── ValIO.Cli/                 — `valio` global tool
 │   ├── ValIO.Web/                 — Blazor Server + REST API
 │   └── ValIO.Desktop/             — Avalonia 11 app

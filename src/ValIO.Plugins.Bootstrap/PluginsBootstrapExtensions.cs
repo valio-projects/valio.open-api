@@ -4,6 +4,7 @@ using ValIO.Generators.Cpp;
 using ValIO.Generators.CSharp;
 using ValIO.Generators.Dart;
 using ValIO.Generators.FSharp;
+using ValIO.Generators.GDScript;
 using ValIO.Generators.Java;
 using ValIO.Generators.Kotlin;
 using ValIO.Generators.Php;
@@ -37,6 +38,7 @@ public static class PluginsBootstrapExtensions
         services.AddGeneratorPlugin<SwiftGeneratorPlugin>();
         services.AddGeneratorPlugin<DartGeneratorPlugin>();
         services.AddGeneratorPlugin<FSharpGeneratorPlugin>();
+        services.AddGeneratorPlugin<GDScriptGeneratorPlugin>();
         services.AddGeneratorPlugin<RubyGeneratorPlugin>();
         services.AddGeneratorPlugin<RustGeneratorPlugin>();
         return services;
