@@ -131,10 +131,13 @@ public class CppUePipelineTests
     {
         var files = await RenderViaPipeline(BuildDocument(), new CppGenerationOptions { Runtime = CppRuntimeProfile.Ue });
         const string prefix = "Public/Endpoints/GetOrderById/GetOrderById";
-        files[prefix + "Result.h"].Should().Contain("return Response.IsSuccess();");
+        files[prefix + "Result.h"].Should().Contain("return Response.IsSuccess();")
+            .And.Contain("FString ValidationError;");
         files["Private/Endpoints/GetOrderById.cpp"].Should()
             .Contain("Response.StatusCode == 204")
-            .And.Contain("GetBodyAs<FBuildingModel>(TEXT(\"buildingId\"))")
+            .And.Contain("JsonObject->TryGetField(TEXT(\"buildingId\"))")
+            .And.Contain("response.SuccessBody.buildingId.missing")
+            .And.Contain("FValIOJsonSerializer::JsonObjectToStruct(JsonObject, FBuildingModel::StaticStruct(), &DecodedBody)")
             .And.Contain("Out.Response.MarkDeserializationError();");
         files[prefix + ".h"].Should().Contain("return State.WorldContext.Get();")
             .And.NotContain("checkf(")

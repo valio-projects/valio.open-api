@@ -115,6 +115,10 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
             isInitializer: true);
     }
 
+    /// <summary>Builds a public async method and records imports required by its types.</summary>
+    /// <param name="op">The source operation.</param>
+    /// <param name="importScan">The imports collected for this client.</param>
+    /// <returns>The Swift method declaration.</returns>
     private SwiftFunctionDeclarationNode BuildOperationMethod(
         IrOperation op,
         SwiftTypeImportScanner.Result importScan)
@@ -169,7 +173,7 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
             };
         }
 
-        var body = BuildMethodBody(op, returnType, isVoidReturn, isBinaryReturn);
+        var body = BuildMethodBody(op, methodName, returnType, isVoidReturn, isBinaryReturn);
 
         return new SwiftFunctionDeclarationNode(
             new IdentifierNode(methodName),
@@ -200,12 +204,19 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
 
     /// <summary>Builds URL construction, request execution and typed response decoding.</summary>
     /// <param name="op">The operation and its ordered wire parameters.</param>
+    /// <param name="methodName">The emitted method name used in diagnostics.</param>
     /// <param name="returnType">The mapped response type, when declared.</param>
     /// <param name="isVoidReturn">Whether the method returns no body.</param>
     /// <param name="isBinaryReturn">Whether the method returns raw data.</param>
     /// <returns>The operation's executable Swift block.</returns>
-    private BlockNode BuildMethodBody(IrOperation op, TypeNode? returnType, bool isVoidReturn, bool isBinaryReturn)
+    private BlockNode BuildMethodBody(IrOperation op, string methodName, TypeNode? returnType, bool isVoidReturn, bool isBinaryReturn)
     {
+        var statements = new List<StatementNode>();
+        foreach (var parameter in op.PathParameters)
+            AddLengthChecks(statements, parameter, $"{methodName}.path", isOptional: false);
+        foreach (var parameter in op.QueryParameters)
+            AddLengthChecks(statements, parameter, $"{methodName}.query", isOptional: !parameter.IsRequired);
+
         var route = OpenApiPathExpressionBuilder.Build(op, parameter => Ref(ParameterName(parameter)));
         var path = route.Parts.ToList();
         if (path.Count > 0 && path[0] is LiteralExpressionNode { Value: string leading })
@@ -214,7 +225,7 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
         var appendPath = Call(Member(Ref("baseURL"), "appendingPathComponent"), new InterpolatedStringExpressionNode(path));
         var createUrl = Call(Ref("URLComponents"), Argument("url", appendPath),
             Argument("resolvingAgainstBaseURL", new LiteralExpressionNode(false, LiteralKind.Boolean)));
-        var statements = new List<StatementNode> { Bind("components", createUrl, mutable: op.QueryParameters.Count > 0) };
+        statements.Add(Bind("components", createUrl, mutable: op.QueryParameters.Count > 0));
         var components = Ref("components");
         if (op.QueryParameters.Count > 0)
         {
@@ -236,7 +247,7 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
         }
 
         var urlBinding = new SwiftOptionalBindingNode(new("url"), Member(components, "url", optional: true));
-        statements.Add(new SwiftGuardNode([urlBinding], UrlError("badURL")));
+        statements.Add(new SwiftGuardNode([urlBinding], UrlError("badURL", $"{methodName}.request could not construct a URL")));
         var request = Ref("request");
         statements.Add(Bind("request", Call(Ref("URLRequest"), Argument("url", Ref("url"))), mutable: true));
         statements.Add(Assign(Member(request, "httpMethod"), Text(op.HttpMethod.ToUpperInvariant())));
@@ -258,8 +269,12 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
         var status = Member(Ref("httpResponse"), "statusCode");
         var minimum = new BinaryExpressionNode(status, BinaryOperator.GreaterThanOrEqual, new LiteralExpressionNode(200, LiteralKind.Number));
         var maximum = new BinaryExpressionNode(status, BinaryOperator.LessThan, new LiteralExpressionNode(300, LiteralKind.Number));
-        statements.Add(new SwiftGuardNode([httpResponse, new BinaryExpressionNode(minimum, BinaryOperator.LogicalAnd, maximum)],
-            UrlError("badServerResponse")));
+        statements.Add(new SwiftGuardNode([httpResponse],
+            UrlError("badServerResponse", $"{methodName}.response expected an HTTP response")));
+        statements.Add(new SwiftGuardNode([minimum],
+            UrlError("badServerResponse", $"{methodName}.response.status expected a final status of at least 200")));
+        statements.Add(new SwiftGuardNode([maximum],
+            UrlError("badServerResponse", $"{methodName}.response.status expected a success status below 300")));
 
         var data = Ref("data");
         if (isVoidReturn)
@@ -272,6 +287,11 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
         }
         else if (returnType is not null)
         {
+            var context = Call(Member(Ref("DecodingError"), "Context"), Argument("codingPath", new SwiftArrayExpressionNode([])),
+                Argument("debugDescription", Text($"{methodName}.response.body expected non-empty JSON")));
+            var failure = new ThrowStatementNode(Call(Member(Ref("DecodingError"), "dataCorrupted"), context));
+            statements.Add(new SwiftGuardNode([new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(data, "isEmpty"))],
+                new BlockNode([failure])));
             var decode = Call(Member(Ref("decoder"), "decode"), new SwiftMetatypeExpressionNode(returnType), Argument("from", data));
             statements.Add(new ReturnStatementNode(new SwiftTryExpressionNode(decode)));
         }
@@ -279,11 +299,51 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
         return new BlockNode(statements);
     }
 
+    /// <summary>Checks each declared string length bound using Unicode code points.</summary>
+    /// <param name="statements">The operation body before constructing its URL.</param>
+    /// <param name="parameter">The constrained path or query argument.</param>
+    /// <param name="location">The method and parameter location.</param>
+    /// <param name="isOptional">Whether omission of the argument is permitted.</param>
+    private void AddLengthChecks(List<StatementNode> statements, IrParameter parameter, string location, bool isOptional)
+    {
+        if (parameter.Constraints is not { } constraints)
+            return;
+        var type = typeMapper.MapType(parameter.Type);
+        var inner = type is NullableTypeNode nullable ? nullable.InnerType : type;
+        if (inner is not SimpleTypeNode { Name.Name: "String" })
+            return;
+
+        var name = ParameterName(parameter);
+        var length = Member(Member(Ref(name), "unicodeScalars"), "count");
+        var path = $"{location}.{parameter.OriginalName}";
+        var checks = new List<StatementNode>();
+        if (constraints.MinLength is > 0 and var minimum)
+            checks.Add(new SwiftGuardNode([new BinaryExpressionNode(length, BinaryOperator.GreaterThanOrEqual,
+                new LiteralExpressionNode(minimum, LiteralKind.Number))],
+                UrlError("badURL", $"{path} requires at least {minimum} characters")));
+        if (constraints.MaxLength is { } maximum)
+            checks.Add(new SwiftGuardNode([new BinaryExpressionNode(length, BinaryOperator.LessThanOrEqual,
+                new LiteralExpressionNode(maximum, LiteralKind.Number))],
+                UrlError("badURL", $"{path} allows at most {maximum} characters")));
+
+        if (checks.Count == 0)
+            return;
+        if (isOptional || type is NullableTypeNode)
+            statements.Add(new IfStatementNode(new SwiftOptionalBindingNode(new(name), Ref(name)), new BlockNode(checks)));
+        else
+            statements.AddRange(checks);
+    }
+
     /// <summary>Creates an exit block for an invalid transport outcome.</summary>
     /// <param name="code">The URLError case to throw.</param>
+    /// <param name="message">A diagnostic without runtime values or the URL.</param>
     /// <returns>A block containing one throw statement.</returns>
-    private static BlockNode UrlError(string code) =>
-        new([new ThrowStatementNode(Call(Ref("URLError"), new SwiftImplicitMemberNode(new(code))))]);
+    private static BlockNode UrlError(string code, string message)
+    {
+        var info = new SwiftDictionaryExpressionNode([(Ref("NSLocalizedDescriptionKey"), Text(message))]);
+        var error = Call(Ref("URLError"), new SwiftImplicitMemberNode(new(code)), Argument("userInfo", info));
+        return new BlockNode([new ThrowStatementNode(error)]);
+    }
 
     /// <summary>Gets the emitted identifier shared by a parameter and its references.</summary>
     /// <param name="parameter">The source parameter.</param>

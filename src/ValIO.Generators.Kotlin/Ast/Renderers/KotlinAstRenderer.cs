@@ -524,30 +524,32 @@ public sealed class KotlinAstRenderer : KotlinAstVisitorBase<string>, IKotlinAst
         // Kotlin uses .use{} extension; pass-through scope.
         $"{Visit(node.Resource)}.use {{\n{Visit(node.Body)}\n}}";
 
+    /// <inheritdoc/>
     public override string VisitTryCatchStatement(TryCatchStatementNode node)
     {
         var sb = new StringBuilder();
         sb.AppendLine("try {");
-        sb.AppendLine(Visit(node.TryBlock));
+        sb.AppendLine(IndentLines(Visit(node.TryBlock), 1));
         sb.Append("}");
         foreach (var c in node.CatchClauses)
         {
-            sb.AppendLine(" " + Visit(c));
+            sb.Append(" ").Append(Visit(c));
         }
         if (node.FinallyBlock != null)
         {
             sb.AppendLine(" finally {");
-            sb.AppendLine(Visit(node.FinallyBlock));
+            sb.AppendLine(IndentLines(Visit(node.FinallyBlock), 1));
             sb.Append("}");
         }
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitCatchClause(CatchClauseNode node)
     {
         var exType = node.ExceptionType != null ? RenderType(node.ExceptionType) : "Throwable";
         var exVar = node.ExceptionVariable?.Name ?? "e";
-        return $"catch ({exVar}: {exType}) {{\n{Visit(node.Body)}\n}}";
+        return $"catch ({exVar}: {exType}) {{\n{IndentLines(Visit(node.Body), 1)}\n}}";
     }
 
     public override string VisitTypeDeclaration(TypeDeclarationNode node) =>

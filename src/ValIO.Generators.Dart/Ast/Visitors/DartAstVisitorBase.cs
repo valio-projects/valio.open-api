@@ -73,4 +73,7 @@ public abstract class DartAstVisitorBase<TResult> : BaseAstVisitor<TResult>, IDa
 
     /// <inheritdoc/>
     public virtual TResult VisitDartNamedArgument(DartNamedArgumentNode node) => VisitDefault(node);
+
+    /// <inheritdoc/>
+    public virtual TResult VisitDartTypeExpression(DartTypeExpressionNode node) => VisitDefault(node);
 }

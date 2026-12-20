@@ -7,7 +7,9 @@ using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
+using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
+using ValIO.Core.IR.Utilities;
 using ValIO.Generators.Php.Ast.Nodes;
 
 namespace ValIO.Generators.Php.Ast.Builders;
@@ -67,6 +69,9 @@ public sealed class GuzzleClientAstBuilder
             declarations: new DeclarationNode[] { cls }.ToImmutableList());
     }
 
+    /// <summary>Builds a Guzzle call with independent parameter checks before dispatch.</summary>
+    /// <param name="op">The source operation and its schema constraints.</param>
+    /// <returns>The generated method returning the original PSR response.</returns>
     private MethodDeclarationNode BuildOperationMethod(IrOperation op)
     {
         var methodName = _namingConverter.ToCamelCase(op.MethodName);
@@ -101,8 +106,12 @@ public sealed class GuzzleClientAstBuilder
                 pathExpr,
             }.ToImmutableList());
 
-        var returnStmt = new ReturnStatementNode(requestCall);
-        var body = new BlockNode(new StatementNode[] { returnStmt }.ToImmutableList());
+        var body = new BlockNode([
+            .. op.PathParameters.SelectMany(p => NumberChecks(methodName, "path", p)),
+            .. op.QueryParameters.SelectMany(p => NumberChecks(methodName, "query", p)),
+            .. op.HeaderParameters.SelectMany(p => NumberChecks(methodName, "header", p)),
+            new ReturnStatementNode(requestCall)
+        ]);
 
         var doc = BuildOperationDoc(op);
 
@@ -113,6 +122,57 @@ public sealed class GuzzleClientAstBuilder
             body: body,
             accessModifier: AccessModifier.Public,
             documentation: doc);
+    }
+
+    /// <summary>Emits one guard per numeric constraint and skips checks for absent optional values.</summary>
+    /// <param name="method">The generated method name.</param>
+    /// <param name="location">The parameter location in the HTTP request.</param>
+    /// <param name="parameter">The parameter and its original wire name.</param>
+    /// <returns>Standalone guards or a single presence check containing them.</returns>
+    private static IReadOnlyList<StatementNode> NumberChecks(string method, string location, IrParameter parameter)
+    {
+        if (IrTypeQueries.UnwrapNullableOptional(parameter.Type) is not IrPrimitiveType
+            { PrimitiveKind: IrPrimitiveKind.Integer or IrPrimitiveKind.Long or IrPrimitiveKind.Number } number)
+            return [];
+
+        var checks = new List<StatementNode>();
+        var value = new IdentifierExpressionNode(new("$" + parameter.Name));
+        var label = $"{method}: {location} parameter '{parameter.OriginalName}'";
+        if (number.PrimitiveKind == IrPrimitiveKind.Number)
+        {
+            var finite = new CallExpressionNode(new IdentifierExpressionNode(new(@"\is_finite")), [value]);
+            checks.Add(Reject(new BinaryExpressionNode(finite, BinaryOperator.Equal,
+                new LiteralExpressionNode(false, LiteralKind.Boolean)), $"{label} must be finite."));
+        }
+        var bounds = parameter.Constraints ?? parameter.Type.Constraints ?? number.Constraints;
+        if (bounds?.Min is { } min)
+            checks.Add(Reject(new BinaryExpressionNode(value, BinaryOperator.LessThan,
+                new LiteralExpressionNode(min, LiteralKind.Number)), $"{label} is below its minimum."));
+        if (bounds?.Max is { } max)
+            checks.Add(Reject(new BinaryExpressionNode(value, BinaryOperator.GreaterThan,
+                new LiteralExpressionNode(max, LiteralKind.Number)), $"{label} exceeds its maximum."));
+        if (bounds?.ExclusiveMin is { } exclusiveMin)
+            checks.Add(Reject(new BinaryExpressionNode(value, BinaryOperator.LessThanOrEqual,
+                new LiteralExpressionNode(exclusiveMin, LiteralKind.Number)), $"{label} must exceed its exclusive minimum."));
+        if (bounds?.ExclusiveMax is { } exclusiveMax)
+            checks.Add(Reject(new BinaryExpressionNode(value, BinaryOperator.GreaterThanOrEqual,
+                new LiteralExpressionNode(exclusiveMax, LiteralKind.Number)), $"{label} must be below its exclusive maximum."));
+
+        if (checks.Count == 0 || (parameter.IsRequired && parameter.Type is not IrNullableType))
+            return checks;
+        var present = new BinaryExpressionNode(value, BinaryOperator.NotEqual, new LiteralExpressionNode(null, LiteralKind.Null));
+        return [new IfStatementNode(present, new BlockNode(checks))];
+    }
+
+    /// <summary>Rejects an invalid argument with a static diagnostic and no runtime value.</summary>
+    /// <param name="condition">The failing constraint.</param>
+    /// <param name="message">The operation, parameter and reason for rejection.</param>
+    /// <returns>The exception guard.</returns>
+    private static IfStatementNode Reject(ExpressionNode condition, string message)
+    {
+        var exception = new CallExpressionNode(new IdentifierExpressionNode(new(@"\InvalidArgumentException")),
+            [new LiteralExpressionNode(message, LiteralKind.String)], isNewExpression: true);
+        return new IfStatementNode(condition, new BlockNode([new ThrowStatementNode(exception)]));
     }
 
     private ParameterDeclarationNode BuildParam(IrParameter p)

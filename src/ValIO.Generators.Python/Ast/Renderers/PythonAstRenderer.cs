@@ -460,9 +460,6 @@ public sealed class PythonAstRenderer : PythonAstVisitorBase<string>, IPythonAst
     {
         var condition = Visit(node.Condition);
         var then = VisitBlock(node.ThenBlock);
-        if (node.ElseBlock is null && node.ThenBlock.Statements.Count == 1 && !then.Contains('\n'))
-            return $"if {condition}: {then}";
-
         var sb = new StringBuilder();
         sb.AppendLine($"if {condition}:");
         sb.Append(IndentLines(then, 1));
@@ -493,26 +490,28 @@ public sealed class PythonAstRenderer : PythonAstVisitorBase<string>, IPythonAst
     public override string VisitUsingStatement(UsingStatementNode node) =>
         $"with {Visit(node.Resource)}:\n{Visit(node.Body)}";
 
+    /// <inheritdoc/>
     public override string VisitTryCatchStatement(TryCatchStatementNode node)
     {
         var sb = new StringBuilder();
         sb.AppendLine("try:");
-        sb.AppendLine(Visit(node.TryBlock));
+        sb.Append(IndentLines(Visit(node.TryBlock), 1));
         foreach (var c in node.CatchClauses)
-            sb.AppendLine(Visit(c));
+            sb.AppendLine().Append(Visit(c));
         if (node.FinallyBlock != null)
         {
-            sb.AppendLine("finally:");
-            sb.AppendLine(Visit(node.FinallyBlock));
+            sb.AppendLine().AppendLine("finally:");
+            sb.Append(IndentLines(Visit(node.FinallyBlock), 1));
         }
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitCatchClause(CatchClauseNode node)
     {
         var exType = node.ExceptionType != null ? " " + RenderType(node.ExceptionType) : "";
         var exVar = node.ExceptionVariable != null ? $" as {node.ExceptionVariable.Name}" : "";
-        return $"except{exType}{exVar}:\n{Visit(node.Body)}";
+        return $"except{exType}{exVar}:\n{IndentLines(Visit(node.Body), 1)}";
     }
 
     public override string VisitTypeDeclaration(TypeDeclarationNode node) =>

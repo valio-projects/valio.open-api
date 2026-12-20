@@ -191,10 +191,7 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
             return sb.ToString();
         }
 
-        sb.AppendLine(" {");
-        foreach (var statement in node.Body.Statements)
-            sb.AppendLine(Pad(indent + 1) + Visit(statement));
-        sb.AppendLine(Pad(indent) + "}");
+        sb.AppendLine(" " + VisitBlock(node.Body).Replace("\n", "\n" + Pad(indent), StringComparison.Ordinal));
         return sb.ToString();
     }
 
@@ -281,6 +278,43 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
 
     /// <inheritdoc/>
     public override string VisitExpressionStatement(ExpressionStatementNode node) => $"{Visit(node.Expression)};";
+
+    /// <inheritdoc/>
+    public override string VisitBlock(BlockNode node)
+    {
+        var result = new StringBuilder().AppendLine("{");
+        foreach (var statement in node.Statements)
+            result.Append(Indent).AppendLine(Visit(statement).Replace("\n", "\n" + Indent, StringComparison.Ordinal));
+        return result.Append('}').ToString();
+    }
+
+    /// <inheritdoc/>
+    public override string VisitIfStatement(IfStatementNode node) =>
+        $"if ({Visit(node.Condition)}) {VisitBlock(node.ThenBlock)}" +
+        (node.ElseBlock is null ? "" : $" else {VisitBlock(node.ElseBlock)}");
+
+    /// <inheritdoc/>
+    public override string VisitThrowStatement(ThrowStatementNode node) =>
+        node.Expression is null ? "rethrow;" : $"throw {Visit(node.Expression)};";
+
+    /// <inheritdoc/>
+    /// <exception cref="NotSupportedException">The operator has no Dart rendering.</exception>
+    public override string VisitBinaryExpression(BinaryExpressionNode node)
+    {
+        var op = node.Operator switch
+        {
+            BinaryOperator.Equal => "==",
+            BinaryOperator.NotEqual => "!=",
+            BinaryOperator.LessThan => "<",
+            BinaryOperator.GreaterThan => ">",
+            BinaryOperator.IsNot => "is!",
+            _ => throw new NotSupportedException($"Unsupported Dart binary operator {node.Operator}."),
+        };
+        return $"{Visit(node.Left)} {op} {Visit(node.Right)}";
+    }
+
+    /// <inheritdoc/>
+    public override string VisitDartTypeExpression(DartTypeExpressionNode node) => RenderType(node.ReferencedType);
 
     /// <inheritdoc/>
     public override string VisitDartNamedArgument(DartNamedArgumentNode node) => $"{node.Name.Name}: {Visit(node.Value)}";

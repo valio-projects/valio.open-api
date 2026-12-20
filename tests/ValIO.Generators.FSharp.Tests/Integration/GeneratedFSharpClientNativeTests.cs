@@ -13,7 +13,7 @@ namespace ValIO.Generators.FSharp.Tests.Integration;
 [NonParallelizable]
 public sealed class GeneratedFSharpClientNativeTests
 {
-    /// <summary>Verifies typed decoding, injected authentication/retry hooks, headers, HTTP errors and transport cancellation.</summary>
+    /// <summary>Verifies typed decoding, request guards, safe error messages, injected hooks and transport cancellation.</summary>
     /// <returns>The native F# consumer execution.</returns>
     [Test]
     public async Task GeneratedClient_UsesInjectedPipelineAndPropagatesCancellation()
@@ -47,6 +47,45 @@ public sealed class GeneratedFSharpClientNativeTests
                 script.AppendLine($"#load @\"{path.Replace("\"", "\"\"")}\"");
             }
             script.AppendLine(OpenApiFixture.Read("NativeClients/fsharp-consumer.fsx"));
+            script.AppendLine("""
+                let checkFailures () =
+                    let mutable sent = 0
+                    use handler =
+                        { new HttpMessageHandler() with
+                            override _.SendAsync(request, _) =
+                                sent <- sent + 1
+                                let status, content =
+                                    match request.RequestUri.AbsolutePath with
+                                    | "/entries/malformed" -> HttpStatusCode.OK, "private-content"
+                                    | "/entries/empty" -> HttpStatusCode.OK, " "
+                                    | "/entries/null" -> HttpStatusCode.OK, "null"
+                                    | _ -> HttpStatusCode.BadRequest, "private-content"
+                                let response = new HttpResponseMessage(status)
+                                response.RequestMessage <- request
+                                response.Content <- new StringContent(content, Encoding.UTF8, "application/json")
+                                Task.FromResult(response) }
+                    use http = new HttpClient(handler)
+                    http.BaseAddress <- Uri("https://native.invalid/")
+                    use client = new RestClient(http, false)
+                    let invoke id =
+                        let call = getEntry client id None None CancellationToken.None
+                        call.GetAwaiter().GetResult() |> ignore
+                        failwith "Invalid input was accepted."
+                    try invoke null
+                    with :? ArgumentNullException as error ->
+                        check (sent = 0 && error.ParamName = "entry-id") "Missing path argument reached the transport."
+                    for id, status, reason in [("bad", HttpStatusCode.BadRequest, "HTTP 400"); ("malformed", HttpStatusCode.OK, "deserialize")] do
+                        try invoke id
+                        with :? HttpRequestException as error ->
+                            check (error.StatusCode = Nullable(status) && error.Message.Contains(reason)) "Incorrect response classification."
+                            check (error.Message.Contains("getEntry") && not (error.ToString().Contains("private-content"))) "Unsafe error message."
+                            check (isNull error.InnerException) "The parser exception may contain the original body."
+                    for id, reason in [("empty", "non-empty"); ("null", "non-nullable")] do
+                        try invoke id
+                        with :? System.IO.InvalidDataException as error ->
+                            check (error.Message.Contains(reason)) "Unexpected missing payload diagnostic."
+                checkFailures ()
+                """);
             var scriptPath = Path.Combine(workspace, "consumer.fsx");
             await File.WriteAllTextAsync(scriptPath, script.ToString(), new UTF8Encoding(false));
             if (compiler.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
