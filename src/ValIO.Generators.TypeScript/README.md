@@ -14,7 +14,8 @@ HTTP clients, validation schemas, query-wrapper hooks, and MSW mocks. Every file
 - **SignalR:** Typed hub invocations and subscriptions on an existing Microsoft SignalR connection.
   The client factory accepts an optional subscriber that validates event arguments and returns a cleanup function.
 - **Options:** `transports`, `validation`, `queryWrapper`, `mocks`, `enumFormat`, `resultTypeSuffix`,
-  `uuidFormat`, custom axios instance — see `Options/` and `docs-site/.../configuration/options-reference.md`.
+  `uuidFormat`, custom axios instance, TanStack Query result unwrap (`tanstack.resultUnwrapPath`/`resultUnwrapName`)
+  — see `Options/` and `docs-site/.../configuration/options-reference.md`.
 
 Zod model-to-model references use `z.lazy` so mutually recursive schema modules
 can be imported in any order. This applies through arrays, dictionaries and

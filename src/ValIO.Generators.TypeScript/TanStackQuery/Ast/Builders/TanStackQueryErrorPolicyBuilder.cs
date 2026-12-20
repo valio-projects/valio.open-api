@@ -18,10 +18,11 @@ public static class TanStackQueryErrorPolicyBuilder
     /// <summary>Builds the body of an asynchronous generated query function with a fixed safe failure message.</summary>
     /// <param name="clientCall">The asynchronous generated transport invocation to await.</param>
     /// <param name="message">The validated, nonempty application-owned failure message.</param>
+    /// <param name="finishCall">An optional projection applied after checking the original HTTP status.</param>
     /// <returns>A query-function body that retains no original exception, response body, request, or configuration.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="clientCall"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="message"/> is null, empty, or whitespace.</exception>
-    public static BlockNode BuildBody(ExpressionNode clientCall, string message)
+    public static BlockNode BuildBody(ExpressionNode clientCall, string message, Func<ExpressionNode, ExpressionNode>? finishCall = null)
     {
         ArgumentNullException.ThrowIfNull(clientCall);
         ArgumentException.ThrowIfNullOrWhiteSpace(message);
@@ -40,7 +41,7 @@ public static class TanStackQueryErrorPolicyBuilder
             new ThrowStatementNode(BuildSafeError(message, new LiteralExpressionNode(0, LiteralKind.Number))),
         ]));
         var handled = new CallExpressionNode(Member(clientCall, "then"), [fulfilled, rejected]);
-        return new BlockNode([new ReturnStatementNode(new AwaitExpressionNode(handled))]);
+        return new BlockNode([new ReturnStatementNode(new AwaitExpressionNode(finishCall?.Invoke(handled) ?? handled))]);
     }
 
     /// <summary>Preserves cancellation observed before handling either fulfillment or rejection.</summary>

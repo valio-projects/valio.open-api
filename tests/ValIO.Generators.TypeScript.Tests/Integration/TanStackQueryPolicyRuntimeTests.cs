@@ -1,6 +1,7 @@
 using ValIO.Tests.Fixtures;
 using FluentAssertions;
 using NUnit.Framework;
+using ValIO.Core.Plugins;
 using ValIO.Generators.TypeScript.Options;
 using ValIO.Generators.TypeScript.Tests.TestHelpers;
 
@@ -63,6 +64,54 @@ public sealed class TanStackQueryPolicyRuntimeTests
         var document = await OpenApiFixture.LoadAsync("TypeScript/query-policy-runtime.json");
         var generated = await harness.RunAsync(document, Options());
         await GeneratedTypeScriptCompiler.Compile(generated.GeneratedFiles, "explicit query policies");
+    }
+
+    /// <summary>Checks cursor validation and safe HTTP errors before exposing a projected page to TanStack.</summary>
+    /// <returns>A task completed after compilation and execution with a local Axios adapter.</returns>
+    [Test]
+    [Category("NodeIntegration")]
+    public async Task UnwrappedQueriesRetainCursorsAndSafeFailures()
+    {
+        using var harness = new PipelineTestHarness();
+        var document = await OpenApiFixture.LoadAsync("TypeScript/query-policy-runtime.json");
+        var options = Options();
+        options.TanStack = new TypeScriptTanStackOptions
+        {
+            ResultUnwrapName = "unwrap",
+            ResultUnwrapPath = "../../unwrap.ts",
+        };
+        var generated = await harness.RunAsync(document, options);
+        generated.GeneratedFiles.Add(new GeneratedFile("unwrap.ts", """
+            type Success<R> = Extract<R, { isSuccessful: true }>;
+            export function unwrap<R extends { isSuccessful: boolean; body?: unknown }>(response: R): Success<R>["body"] {
+              if (!response.isSuccessful) throw new Error("failed response reached unwrap");
+              return response.body as Success<R>["body"];
+            }
+            """));
+        await GeneratedTypeScriptCompiler.Compile(generated.GeneratedFiles, "projected pages with cursor and error policies");
+        var output = await GeneratedTypeScriptRuntime.Run(generated, """
+            const hooks = require(path.join(root, 'api/listCredentials/listCredentials.query.js'));
+            const page = { items: ['row'], vaultConfigured: true, nextAfterId: 'cursor/+?#%' };
+            const context = { signal: new AbortController().signal, client: { getQueryData: () => undefined } };
+            const options = (status, data) => hooks.getListCredentialsInfiniteQueryOptions({}, {
+              request: { adapter: async config => ({ status, data, config, headers: {} }) }
+            });
+            (async () => {
+              const valid = options(200, page);
+              const body = await valid.queryFn(context);
+              assert.deepEqual(body, page);
+              assert.equal(valid.getNextPageParam(body, [body], undefined, []), page.nextAfterId);
+              assert.equal(valid.getNextPageParam(body, [body], page.nextAfterId, []), undefined);
+              await assert.rejects(valid.queryFn({ ...context, pageParam: page.nextAfterId }), {
+                message: 'Credential metadata could not be loaded.', status: 0
+              });
+              await assert.rejects(options(403, { message: 'sensitive body' }).queryFn(context), {
+                message: 'Credential metadata could not be loaded.', status: 403
+              });
+              console.log('projected query policies passed');
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """, "axios", "@tanstack/react-query");
+        output.Should().Contain("projected query policies passed");
     }
 
     /// <summary>Executes cache, refetch, pagination, cancellation and safe failure behavior against local HTTP.</summary>

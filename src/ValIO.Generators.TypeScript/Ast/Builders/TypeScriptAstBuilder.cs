@@ -1121,10 +1121,16 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
     }
 
     /// <summary>
-    /// Превращает сконфигурированный путь в TS import specifier: нормализует разделители и
-    /// убирает завершающее расширение <c>.ts</c>/<c>.tsx</c> (specifier'ы в TS пишутся без него).
+    /// Turns a configured path into a TypeScript import specifier: normalises separators and strips a trailing
+    /// <c>.ts</c>/<c>.tsx</c> extension (TypeScript specifiers are written without it).
     /// </summary>
-    private static string NormalizeModuleSpecifier(string path)
+    /// <remarks>
+    /// Shared by every option that imports a user-provided module (the custom axios instance, the TanStack Query
+    /// result-unwrap function) so they all emit the same specifier for the same configured path.
+    /// </remarks>
+    /// <param name="path">The configured module path, e.g. <c>@shared/api/api-mutator.ts</c>.</param>
+    /// <returns>The import specifier, e.g. <c>@shared/api/api-mutator</c>.</returns>
+    internal static string NormalizeModuleSpecifier(string path)
     {
         var specifier = path.Trim().Replace('\\', '/');
         if (specifier.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase))
