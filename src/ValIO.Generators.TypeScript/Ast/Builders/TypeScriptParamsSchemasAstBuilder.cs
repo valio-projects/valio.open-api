@@ -2,6 +2,7 @@ using ValIO.Core.Ast.Builders;
 using System.Collections.Immutable;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
+using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Types;
@@ -14,15 +15,15 @@ using ValIO.Generators.TypeScript.Validation;
 namespace ValIO.Generators.TypeScript.Ast.Builders;
 
 /// <summary>
-/// Строит <c>{operation}.params.schema.ts</c> — именованные схемы валидации route/query параметров,
-/// которые иначе пришлось бы строить inline в каждом клиенте. Каждая объявляется один раз как
-/// <c>export const {Op}RouteParamsSchema = ...;</c> / <c>{Op}QueryParamsSchema = ...;</c> и импортируется
-/// всеми транспортами. Библиотека (zod/valibot/typebox) выбирается стратегией — файл от неё не зависит.
+/// Builds the shared route, query and header validators used by the selected transports.
 /// </summary>
 public sealed class TypeScriptParamsSchemasAstBuilder : AstBuilderBase
 {
+    /// <summary>Converts operation names to TypeScript symbols and relative paths.</summary>
     private readonly INamingConverter _namingConverter;
+    /// <summary>Builds schema expressions for the chosen runtime library.</summary>
     private readonly IClientValidationStrategy _validation;
+    /// <summary>Selects shared UUID imports when the schema needs them.</summary>
     private readonly string _uuidFormat;
     /// <summary>Creates a TypeScriptParamsSchemasAstBuilder for one finalized IR document.</summary>
     /// <param name="documentContext">The shared immutable indexes of the finalized IR document.</param>
@@ -39,15 +40,42 @@ public sealed class TypeScriptParamsSchemasAstBuilder : AstBuilderBase
         _uuidFormat = TypeScriptOptionIds.UuidFormat.Resolve(uuidFormat);
     }
 
-    /// <summary>Имя константы схемы route-параметров: <c>{Op}RouteParamsSchema</c>.</summary>
+    /// <summary>Names the shared route parameter schema.</summary>
+    /// <param name="operationName">The operation identifier.</param>
+    /// <returns>The exported constant name.</returns>
     public string RouteParamsSchemaName(string operationName)
         => $"{_namingConverter.ToPascalCase(operationName)}RouteParamsSchema";
 
-    /// <summary>Имя константы схемы query-параметров: <c>{Op}QueryParamsSchema</c>.</summary>
+    /// <summary>Names the shared query parameter schema.</summary>
+    /// <param name="operationName">The operation identifier.</param>
+    /// <returns>The exported constant name.</returns>
     public string QueryParamsSchemaName(string operationName)
         => $"{_namingConverter.ToPascalCase(operationName)}QueryParamsSchema";
 
-    /// <summary>Builds the route and query validation schemas and imports the constants they reference.</summary>
+    /// <summary>Lists only the runtime exports needed by the operation's validation statements.</summary>
+    /// <param name="operation">The operation declaring the parameter groups.</param>
+    /// <param name="opName">The PascalCase operation name used by all transports.</param>
+    /// <returns>Named imports from the sibling parameter schema module.</returns>
+    internal static IReadOnlyList<IdentifierNode> SchemaNames(IrOperation operation, string opName)
+    {
+        var names = new List<IdentifierNode>();
+        if (operation.PathParameters.Count > 0)
+            names.Add(new IdentifierNode($"{opName}RouteParamsSchema"));
+        if (operation.QueryParameters.Count > 0)
+            names.Add(new IdentifierNode($"{opName}QueryParamsSchema"));
+        if (operation.HeaderParameters.Count > 0)
+            names.Add(new IdentifierNode($"validate{opName}Headers"));
+        return names;
+    }
+
+    /// <summary>Checks declared header parameters before a transport converts their values to strings.</summary>
+    /// <param name="opName">The PascalCase operation name.</param>
+    /// <param name="headers">The flat parameter object or nested headers group.</param>
+    /// <returns>A call to the operation's shared header validator.</returns>
+    internal static StatementNode ValidateHeaders(string opName, ExpressionNode headers) =>
+        new ExpressionStatementNode(ValidationAst.Call(ValidationAst.Id($"validate{opName}Headers"), headers));
+
+    /// <summary>Builds the parameter validators and imports the constants they reference.</summary>
     /// <param name="operation">The operation whose input is validated.</param>
     /// <param name="fileOrganization">The configured output directories and grouping.</param>
     /// <returns>The schema source file, or <see langword="null"/> when no parameter schemas are generated.</returns>
@@ -58,20 +86,13 @@ public sealed class TypeScriptParamsSchemasAstBuilder : AstBuilderBase
 
         var hasRoute = operation.PathParameters.Count > 0;
         var hasQuery = operation.QueryParameters.Count > 0;
-        if (!hasRoute && !hasQuery)
+        var hasHeaders = operation.HeaderParameters.Count > 0;
+        if (!hasRoute && !hasQuery && !hasHeaders)
             return null;
 
 
-        // Each param-schema const is annotated with the corresponding params interface (e.g.
-        // `: ZodSchema<{Op}QueryParams>`) so it reads like a model schema. The Route/Query sub-interfaces
-        // are only emitted when the params model is split into more than one group (route/query/body/
-        // form/headers); with a single group only the flat {Op}Params interface exists. Re-derive that
-        // group decision (mirrors TypeScriptParamsAstBuilder) so we never annotate against a missing type.
-        var rb = operation.RequestBody;
-        var groupCount = (hasRoute ? 1 : 0) + (hasQuery ? 1 : 0)
-            + (rb != null && !rb.IsForm ? 1 : 0) + (rb != null && rb.IsForm ? 1 : 0)
-            + (operation.HeaderParameters.Count > 0 ? 1 : 0);
-        var useFlatOnly = groupCount <= 1;
+        // A single group has only the flat {Op}Params interface.
+        var useFlatOnly = TypeScriptParameterModel.Create(operation).IsFlat;
         var opPascal = _namingConverter.ToPascalCase(operation.MethodName);
 
         var annotatedInterfaces = new SortedSet<string>(StringComparer.Ordinal);
@@ -110,16 +131,32 @@ public sealed class TypeScriptParamsSchemasAstBuilder : AstBuilderBase
                 "Query parameter validation schema.", queryInterface, $"{opPascal}QueryParamsConstraints");
         }
 
-        var paramTypes = operation.PathParameters.Concat(operation.QueryParameters).Select(p => p.Type).ToList();
+        if (hasHeaders)
+        {
+            var headerInterface = useFlatOnly ? $"{opPascal}Params" : $"{opPascal}HeaderParams";
+            annotatedInterfaces.Add(headerInterface);
+            declarations.AddRange(TypeScriptHeaderValidation.Build(operation, opPascal, headerInterface, _validation));
+        }
+
+        var paramTypes = operation.PathParameters.Concat(operation.QueryParameters).Concat(operation.HeaderParameters)
+            .Select(p => p.Type).ToList();
         var fileBase = _namingConverter.ToCamelCase(operation.OriginalMethodName);
-        var imports = BuildImports(paramTypes, fileOrganization, annotatedInterfaces, fileBase, constraintConstNames);
+        var imports = BuildImports(paramTypes, fileOrganization, annotatedInterfaces, fileBase, constraintConstNames,
+            hasGroupSchemas: hasQuery || hasRoute);
+        if (hasHeaders)
+        {
+            foreach (var import in _validation.RuntimeImports([], hasParams: true, hasNamedSchemaParse: false))
+                if (!imports.Any(existing => existing.From == import.From && !existing.IsTypeOnly))
+                    imports.Add(import);
+        }
         return new SourceFileNode(
             imports: imports,
             declarations: declarations,
             fileDocumentation: TypeScriptDoc.FileHeader(
                 $"{fileBase}.params.schema.ts",
                 $"{fileBase}.params.schema",
-                $"Route/query parameter validation schemas for {operation.MethodName}."));
+                hasHeaders ? $"Parameter validation for {operation.MethodName}."
+                    : $"Route/query parameter validation schemas for {operation.MethodName}."));
     }
 
     /// <summary>Builds an exported <c>export const {schemaName}[: annotation] = {schema};</c> declaration.</summary>
@@ -127,8 +164,9 @@ public sealed class TypeScriptParamsSchemasAstBuilder : AstBuilderBase
     /// <param name="parameters">The parameters whose object schema is the initializer.</param>
     /// <param name="summary">The JSDoc summary for the declaration.</param>
     /// <param name="annotation">The optional typed annotation (e.g. <c>ZodSchema&lt;{Op}QueryParams&gt;</c>), or <see langword="null"/>.</param>
+    /// <param name="constraintsRefPrefix">The optional name of the constants object for the validation rules.</param>
     /// <returns>The variable declaration node.</returns>
-    private DeclarationNode BuildParamsSchemaDeclaration(string schemaName, IReadOnlyList<IrParameter> parameters, string summary, TypeNode? annotation, string? constraintsRefPrefix = null)
+    private VariableDeclarationNode BuildParamsSchemaDeclaration(string schemaName, IReadOnlyList<IrParameter> parameters, string summary, TypeNode? annotation, string? constraintsRefPrefix = null)
         => new VariableDeclarationNode(
             name: new IdentifierNode(schemaName),
             declarationKind: VariableDeclarationKind.Const,
@@ -137,23 +175,25 @@ public sealed class TypeScriptParamsSchemasAstBuilder : AstBuilderBase
             documentation: new CommentNode(summary, CommentKind.JSDoc),
             isExported: true);
 
-    /// <summary>Создаёт импорты для файла схем параметров: библиотеку схем, аннотированные интерфейсы параметров
-    /// (только типы, соседний файл <c>./{op}.params</c>), общую константу UUID и схемы моделей.</summary>
-    /// <param name="paramTypes">Типы параметров маршрута и запроса, представленные в этом файле.</param>
-    /// <param name="fileOrganization">Структура генерируемых файлов.</param>
-    /// <param name="annotatedInterfaces">Интерфейсы для аннотирования схем.</param>
-    /// <param name="fileBase">Основа имени файла операции.</param>
-    /// <param name="constraintConstNames">Генерируемые константы ограничений валидации.</param>
-    /// <returns>Импорты, необходимые генерируемым схемам.</returns>
-    private IReadOnlyList<ImportNode> BuildImports(
+    /// <summary>Imports schema dependencies, parameter interfaces and shared validation constants.</summary>
+    /// <param name="paramTypes">The route, query and header parameter types.</param>
+    /// <param name="fileOrganization">The generated directory layout.</param>
+    /// <param name="annotatedInterfaces">The interfaces referenced by generated type annotations.</param>
+    /// <param name="fileBase">The operation's file name stem.</param>
+    /// <param name="constraintConstNames">The constraint constants used by parameter schemas.</param>
+    /// <param name="hasGroupSchemas">Whether schema annotations can reference validator types.</param>
+    /// <returns>Imports required by the schema declarations.</returns>
+    private List<ImportNode> BuildImports(
         IReadOnlyList<IrType> paramTypes,
         FileOrganization? fileOrganization,
-        IReadOnlyCollection<string> annotatedInterfaces,
+        SortedSet<string> annotatedInterfaces,
         string fileBase,
-        IReadOnlyCollection<string> constraintConstNames)
+        List<string> constraintConstNames,
+        bool hasGroupSchemas)
     {
         var imports = new List<ImportNode>();
-        imports.AddRange(_validation.SchemaDefinitionImports(paramTypes));
+        imports.AddRange(_validation.SchemaDefinitionImports(paramTypes)
+            .Where(import => hasGroupSchemas || !import.IsTypeOnly));
 
         // Runtime import of the constraint constants object(s) referenced by the schema (Zod: e.g.
         // `.min({Op}QueryParamsConstraints.limit.min)`). Value import (not type-only), sibling ./{op}.params.

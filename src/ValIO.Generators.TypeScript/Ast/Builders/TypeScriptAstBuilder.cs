@@ -1221,10 +1221,10 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         AddValidationSchemaImports(result, operation, fileOrganization);
     }
 
-    /// <summary>Добавляет импорты валидации, необходимые генерируемому клиенту операции.</summary>
-    /// <param name="result">Список импортов для дополнения.</param>
-    /// <param name="operation">Операция, входные данные и ответы которой проверяются.</param>
-    /// <param name="fileOrganization">Настроенные пути выходных файлов.</param>
+    /// <summary>Imports the request and response validators used by the generated HTTP client.</summary>
+    /// <param name="result">The client module's imports.</param>
+    /// <param name="operation">The endpoint whose inputs and outputs need validation.</param>
+    /// <param name="fileOrganization">The generated directory layout.</param>
     private void AddValidationSchemaImports(
         List<ImportNode> result,
         IrOperation operation,
@@ -1239,12 +1239,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         var modelsPath = fileOrganization?.ModelsPath ?? "models";
         var hasParams = operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0;
 
-        // Params: единообразно для всех библиотек импортируем именованные схемы из {op}.params.schema.ts.
-        var paramsSchemaImports = new List<IdentifierNode>();
-        if (operation.PathParameters.Count > 0)
-            paramsSchemaImports.Add(new IdentifierNode($"{opName}RouteParamsSchema"));
-        if (operation.QueryParameters.Count > 0)
-            paramsSchemaImports.Add(new IdentifierNode($"{opName}QueryParamsSchema"));
+        var paramsSchemaImports = TypeScriptParamsSchemasAstBuilder.SchemaNames(operation, opName);
 
         if (paramsSchemaImports.Count > 0)
         {

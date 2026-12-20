@@ -94,7 +94,10 @@ public partial class TypeScriptAstBuilder
                 // The validated local is always defined; no optional chaining on its field access.
                 queryMayBeUndefined = false;
             }
-            // Тело запроса валидируется схемой, построенной из типа тела (модель/union/...) выбранной библиотекой.
+            if (headersSource != null)
+                ctx.LeadingStatements.Add(TypeScriptParamsSchemasAstBuilder.ValidateHeaders(opName, headersSource));
+
+            // Validate a supplied body using the selected library's schema for its declared type.
             if (hasBody && ValidationTypes.IsValidatable(rb!.Type))
             {
                 var validatedBody = _validation.Validate(rb.Type, model.BodyObject()!);

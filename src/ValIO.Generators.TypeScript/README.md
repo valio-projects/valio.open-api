@@ -27,6 +27,14 @@ parameter values: a literal `%2F` is data and becomes `%252F`, while `/`, `?`, `
 spaces and `%` cannot escape the substituted path component. Literal path
 separators and independently serialized query parameters are left intact.
 
+With request validation enabled, the client checks each declared header before
+serializing the request. A missing required header or invalid value raises a
+`TypeError` with an `issues` array. Each issue records the original header name
+in `path` and either `REQUIRED` or `INVALID_HEADER` in `code`. The error omits
+header values and the validator's underlying exception. This check covers the
+generated parameter object. Headers added through native transport options
+remain under the caller's control.
+
 ## Explicit TanStack React query policies
 
 Configure operation IDs from the OpenAPI document when HTTP verbs alone do not

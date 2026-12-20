@@ -125,8 +125,9 @@ public sealed class GotClientAstBuilder : AstBuilderBase
 
         if (_validation.IsEnabled)
         {
-            // Схемы параметров (route/query) импортируются из {op}.params.schema.ts.
-            AddParamsSchemaImports(imports, operation, operationFileName);
+            var schemas = TypeScriptParamsSchemasAstBuilder.SchemaNames(operation, _namingConverter.ToPascalCase(operation.MethodName));
+            if (schemas.Count > 0)
+                imports.Add(new ImportNode(schemas, $"./{operationFileName}.params.schema"));
 
             // Model-схемы тела/голых-ответов (рекурсивно). Члены union/array constructed-ответов
             // импортируются файлом {op}.results.schemas.ts.
@@ -154,21 +155,6 @@ public sealed class GotClientAstBuilder : AstBuilderBase
             imports.Add(uuidImport);
 
         return imports.ToImmutable();
-    }
-
-    private void AddParamsSchemaImports(ImmutableList<ImportNode>.Builder imports, IrOperation operation, string operationFileName)
-    {
-        var opName = _namingConverter.ToPascalCase(operation.MethodName);
-        var names = new List<IdentifierNode>();
-        if (operation.PathParameters.Count > 0)
-            names.Add(new IdentifierNode($"{opName}RouteParamsSchema"));
-        if (operation.QueryParameters.Count > 0)
-            names.Add(new IdentifierNode($"{opName}QueryParamsSchema"));
-        if (names.Count > 0)
-            imports.Add(new ImportNode(
-                items: names.ToImmutableList(),
-                from: $"./{operationFileName}.params.schema",
-                kind: ImportKind.Named));
     }
 
     private static IReadOnlyCollection<IrType> ClientInlineConstructedTypes(IrOperation operation) =>
@@ -307,6 +293,9 @@ public sealed class GotClientAstBuilder : AstBuilderBase
             sources.QuerySource = Id("parsedQuery");
             sources.QuerySourceMayBeUndefined = false;
         }
+
+        if (sources.HeadersSource is { } headers)
+            statements.Add(TypeScriptParamsSchemasAstBuilder.ValidateHeaders(opName, headers));
 
         // Тело запроса валидируется схемой выбранной библиотеки (модель/union/array/...) — inline.
         if (operation.RequestBody != null

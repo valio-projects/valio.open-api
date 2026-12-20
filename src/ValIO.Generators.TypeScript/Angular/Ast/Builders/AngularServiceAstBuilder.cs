@@ -440,6 +440,8 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             sources.QuerySource = Id("parsedQuery");
             sources.QuerySourceMayBeUndefined = false;
         }
+        if (sources.HeadersSource is { } headers)
+            statements.Add(TypeScriptParamsSchemasAstBuilder.ValidateHeaders(operationName, headers));
         if (sources.BodySource != null && operation.RequestBody != null && ValidationTypes.IsValidatable(operation.RequestBody.Type))
         {
             var parsed = _validation.Validate(operation.RequestBody.Type, sources.BodySource);
@@ -647,11 +649,7 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             {
                 var operationName = _namingConverter.ToPascalCase(operation.MethodName);
                 var operationFile = _namingConverter.ToCamelCase(operation.OriginalMethodName);
-                var paramsSchemas = new List<IdentifierNode>();
-                if (operation.PathParameters.Count > 0)
-                    paramsSchemas.Add(new IdentifierNode($"{operationName}RouteParamsSchema"));
-                if (operation.QueryParameters.Count > 0)
-                    paramsSchemas.Add(new IdentifierNode($"{operationName}QueryParamsSchema"));
+                var paramsSchemas = TypeScriptParamsSchemasAstBuilder.SchemaNames(operation, operationName);
                 if (paramsSchemas.Count > 0)
                     imports.Add(new ImportNode(paramsSchemas, $"./{operationFile}/{operationFile}.params.schema"));
                 foreach (var modelName in ClientResponseSchemas.ModelSchemaNames(operation))

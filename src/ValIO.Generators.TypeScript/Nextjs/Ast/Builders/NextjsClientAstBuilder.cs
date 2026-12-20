@@ -117,14 +117,14 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
                 $"Next.js (App Router) fetch client for the {operation.MethodName} operation."));
     }
 
-    /// <summary>Импортирует типы транспорта, модели и схемы проверки операции.</summary>
-    /// <param name="operation">Операция, для которой создаются импорты.</param>
-    /// <param name="operationFileName">Исходное имя файла операции.</param>
-    /// <param name="fileOrganization">Настроенная структура выходных файлов.</param>
-    /// <param name="hasParameters">Требуется ли сгенерированный тип параметров.</param>
-    /// <param name="hasResultType">Требуется ли сгенерированный тип объединения результатов.</param>
-    /// <param name="isCacheable">Использует ли операция теги кэша Next.js.</param>
-    /// <returns>Импорты, необходимые операции клиента транспорта.</returns>
+    /// <summary>Imports the request and response types, validators and Next.js cache helpers for one operation.</summary>
+    /// <param name="operation">The operation whose imports are generated.</param>
+    /// <param name="operationFileName">The operation module's original base name.</param>
+    /// <param name="fileOrganization">The configured output layout.</param>
+    /// <param name="hasParameters">Whether a generated parameter type is needed.</param>
+    /// <param name="hasResultType">Whether a generated result union is needed.</param>
+    /// <param name="isCacheable">Whether the operation uses Next.js cache tags.</param>
+    /// <returns>The imports required by this client operation.</returns>
     private IReadOnlyList<ImportNode> BuildImports(
         IrOperation operation,
         string operationFileName,
@@ -189,7 +189,9 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
 
         if (_validation.IsEnabled)
         {
-            AddParamsSchemaImports(imports, operation, operationFileName);
+            var schemas = TypeScriptParamsSchemasAstBuilder.SchemaNames(operation, _namingConverter.ToPascalCase(operation.MethodName));
+            if (schemas.Count > 0)
+                imports.Add(new ImportNode(schemas, $"./{operationFileName}.params.schema"));
 
             foreach (var modelName in Validation.ClientResponseSchemas.ModelSchemaNames(operation, includeAlternatives: true))
                 imports.Add(new ImportNode(
@@ -211,21 +213,6 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
             imports.Add(uuidImport);
 
         return imports.ToImmutable();
-    }
-
-    private void AddParamsSchemaImports(ImmutableList<ImportNode>.Builder imports, IrOperation operation, string operationFileName)
-    {
-        var opName = _namingConverter.ToPascalCase(operation.MethodName);
-        var names = new List<IdentifierNode>();
-        if (operation.PathParameters.Count > 0)
-            names.Add(new IdentifierNode($"{opName}RouteParamsSchema"));
-        if (operation.QueryParameters.Count > 0)
-            names.Add(new IdentifierNode($"{opName}QueryParamsSchema"));
-        if (names.Count > 0)
-            imports.Add(new ImportNode(
-                items: names.ToImmutableList(),
-                from: $"./{operationFileName}.params.schema",
-                kind: ImportKind.Named));
     }
 
     private static IReadOnlyCollection<IrType> ClientInlineConstructedTypes(IrOperation operation) =>
@@ -504,6 +491,9 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
             sources.QuerySource = Id("parsedQuery");
             sources.QuerySourceMayBeUndefined = false;
         }
+
+        if (sources.HeadersSource is { } headers)
+            statements.Add(TypeScriptParamsSchemasAstBuilder.ValidateHeaders(opName, headers));
 
         if (operation.RequestBody != null
             && Validation.ValidationTypes.IsValidatable(operation.RequestBody.Type)
