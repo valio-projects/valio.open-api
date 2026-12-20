@@ -29,7 +29,7 @@ public sealed class AstTests
             new GDScriptPropertyNode(new("value"), TypeOf("Variant"),
                 new BlockNode([Assign(Id("value"), Id("incoming"))]), parameter: new("incoming"))
         };
-        var file = new GDScriptFileNode(members, className: new("Record"), documentation: new("Example"));
+        var file = new GDScriptFileNode(members, className: new("Record"), documentation: new("Example"), isTool: true);
         items.Clear();
         entries.Clear();
         members.Clear();
@@ -37,6 +37,7 @@ public sealed class AstTests
         var copy = file.Clone();
         CheckClone(file, copy);
         _renderer.Render(copy).Should().Be(_renderer.Render(file))
+            .And.StartWith("@tool\nclass_name Record\nextends RefCounted\n")
             .And.Contain("const DEFAULTS = {\"items\": [\"first\"]}")
             .And.Contain("var value: Variant:\n\tset(incoming):\n\t\tvalue = incoming\n");
     }

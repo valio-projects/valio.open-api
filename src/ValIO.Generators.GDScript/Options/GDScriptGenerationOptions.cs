@@ -6,6 +6,13 @@ public sealed class GDScriptGenerationOptions
     /// <summary>Defines the default runtime location relative to the Godot project.</summary>
     public const string DefaultTransportPath = "res://addons/valio/valio_transport.gd";
 
+    /// <summary>Defines the default model validation resource shared with the transport.</summary>
+    public const string DefaultValidationPath = "res://addons/valio/valio_validation.gd";
+
+    /// <summary>Gets the diagnostics resource for generated models, including model-only packages.</summary>
+    /// <value>The absolute resource path inside the Godot project.</value>
+    public string ValidationPath { get; init; } = DefaultValidationPath;
+
     /// <summary>Gets the target engine API family.</summary>
     /// <value>Godot 4.</value>
     public string Stack { get; init; } = "godot";

@@ -24,7 +24,7 @@ public sealed class UnionTests
             .ToDictionary(file => file.RelativePath, file => file.Content);
         files["models/animal.gd"].Should().Contain("var as_cat: ModelCat")
             .And.Contain("var as_dog: ModelDog").And.Contain("func has_cat() -> bool:")
-            .And.Contain("model._matches.size() != 1");
+            .And.Contain("model._matches.size() == 0").And.Contain("model._matches.size() > 1");
         files["models/both.gd"].Should().Contain("model._matches.size() == 0");
         files["models/tagged.gd"].Should().Contain("data.get(\"species\")").And.Contain("\"feline\"")
             .And.Contain("\"canine\"");
@@ -35,6 +35,25 @@ public sealed class UnionTests
             .And.Contain("var detail: ModelBucketDetail").And.Contain("var entries: Array[ModelScalar]");
         files["models/bucket_mixed.gd"].Should().Contain("var as_array: Array[ModelCat]");
         files["models/pet_with_identity.gd"].Should().Contain("model._matches.size() != 2");
+    }
+
+    /// <summary>Exercises generated diagnostics and isolated branch probes even when Godot is unavailable.</summary>
+    /// <returns>A task completed after checking all matching rules and discriminator paths.</returns>
+    [Test]
+    public async Task ValidationDistinguishesFailedAmbiguousAndConflictingViews()
+    {
+        var files = (await PipelineTests.GenerateAsync("GDScript/union.yaml"))
+            .ToDictionary(file => file.RelativePath, file => file.Content);
+        files["models/animal.gd"].Should().Contain("validation.add(path, \"ONE_OF_NO_MATCH\", \"oneOf(Cat, Dog)\")")
+            .And.Contain("validation.add(path, \"ONE_OF_AMBIGUOUS\", \"oneOf(Cat, Dog)\")")
+            .And.Contain("var validation: Validation = rejected.fork()")
+            .And.Contain("validation.merge(_rejected)")
+            .And.Contain("func _same_value(");
+        files["models/both.gd"].Should().Contain("validation.add(path, \"ANY_OF_NO_MATCH\", \"anyOf(Cat, Dog)\")")
+            .And.Contain("validation.add(child_path, \"COMPOSITION_CONFLICT\"");
+        files["models/tagged.gd"].Should().Contain("Validation.field(path, \"species\"), \"DISCRIMINATOR_REQUIRED\"")
+            .And.Contain("Validation.field(path, \"species\"), \"DISCRIMINATOR_INVALID\"");
+        files["models/pet_with_identity.gd"].Should().Contain("validation.add(path, \"ALL_OF_MISMATCH\", \"allOf(Identity, Animal)\")");
     }
 
     /// <summary>Checks status-specific return types on mixed success and fallback contracts.</summary>
@@ -59,7 +78,7 @@ public sealed class UnionTests
             .ToDictionary(file => file.RelativePath, file => file.Content);
         files.Keys.Should().Contain(["models/choose_request.gd", "models/choose_response_200.gd"]);
         files["api_client.gd"].Should().Contain("func choose(body: ModelChooseRequest)")
-            .And.Contain("ModelChooseResponse200.from_dict(response.data)");
+            .And.Contain("ModelChooseResponse200.from_dict(response.data");
         files["operations/choose/request.gd"].Should().Contain("var body: ModelChooseRequest");
         files["operations/choose/response.gd"].Should().Contain("var data: ModelChooseResponse200");
     }

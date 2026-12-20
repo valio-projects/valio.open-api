@@ -30,6 +30,8 @@ public sealed class GDScriptAstRenderer : BaseAstVisitor<string>, IGDScriptAstVi
     public string VisitFile(GDScriptFileNode node)
     {
         var source = new StringBuilder();
+        if (node.IsTool)
+            source.Append("@tool\n");
         if (node.ClassName is not null)
             source.Append("class_name ").Append(Visit(node.ClassName)).Append('\n');
         source.Append("extends ").Append(Visit(node.BaseType)).Append('\n');
@@ -37,8 +39,11 @@ public sealed class GDScriptAstRenderer : BaseAstVisitor<string>, IGDScriptAstVi
             source.Append(Visit(node.Documentation)).Append('\n');
 
         DeclarationNode? previous = null;
-        foreach (var member in node.Members)
+        // Keep relative initialization order within a section, including dependent preloads.
+        foreach (var member in node.Members.OrderBy(Section))
         {
+            if (member is MethodDeclarationNode && previous is not null)
+                source.Append('\n');
             if (previous?.GetType() != member.GetType() ||
                 member is MethodDeclarationNode or EnumDeclarationNode or GDScriptPropertyNode)
                 source.Append('\n');
@@ -47,6 +52,19 @@ public sealed class GDScriptAstRenderer : BaseAstVisitor<string>, IGDScriptAstVi
         }
         return source.ToString();
     }
+
+    /// <summary>Groups declarations following the GDScript style guide.</summary>
+    /// <param name="member">A top-level script declaration.</param>
+    /// <returns>Its stable sort priority within the script.</returns>
+    private static int Section(DeclarationNode member) => member switch
+    {
+        GDScriptSignalNode => 0,
+        EnumDeclarationNode => 1,
+        GDScriptConstantNode or PropertyDeclarationNode { IsConstant: true } => 2,
+        MethodDeclarationNode { Name.Name: "_init" } => 4,
+        MethodDeclarationNode method => method.Name.Name.StartsWith('_') ? 6 : 5,
+        _ => 3
+    };
 
     /// <inheritdoc/>
     public override string VisitComment(CommentNode node) =>
@@ -62,6 +80,10 @@ public sealed class GDScriptAstRenderer : BaseAstVisitor<string>, IGDScriptAstVi
     /// <inheritdoc/>
     public string VisitConstant(GDScriptConstantNode node) =>
         Documentation(node) + "const " + Binding(node.Name, node.Type, node.Value);
+
+    /// <inheritdoc/>
+    public string VisitSignal(GDScriptSignalNode node) =>
+        $"{Documentation(node)}signal {Visit(node.Name)}({string.Join(", ", node.Parameters.Select(Visit))})";
 
     /// <inheritdoc/>
     public override string VisitFieldDeclaration(FieldDeclarationNode node) =>
@@ -108,6 +130,10 @@ public sealed class GDScriptAstRenderer : BaseAstVisitor<string>, IGDScriptAstVi
     /// <returns>The binding without a leading declaration keyword.</returns>
     private string Binding(IdentifierNode name, TypeNode? type, ExpressionNode? value) =>
         Visit(name) + (type is null ? "" : ": " + Visit(type)) + (value is null ? "" : " = " + Visit(value));
+
+    /// <inheritdoc/>
+    public string VisitStatementBlock(GDScriptStatementBlockNode node) =>
+        string.Join('\n', node.Statements.Select(Visit));
 
     /// <inheritdoc/>
     public override string VisitBlock(BlockNode node)

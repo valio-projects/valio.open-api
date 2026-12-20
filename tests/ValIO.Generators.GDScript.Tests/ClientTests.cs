@@ -1,10 +1,12 @@
 using FluentAssertions;
 using NUnit.Framework;
+using ValIO.Core.Ast.Nodes;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Core.Plugins;
 using ValIO.Core.Services;
+using ValIO.Generators.GDScript.Ast.Nodes;
 using ValIO.Generators.GDScript.Ast.Renderers;
 using ValIO.Generators.GDScript.Options;
 using ValIO.Generators.GDScript.Steps;
@@ -33,6 +35,38 @@ public sealed class ClientTests
         step.ShouldExecute(Context()).Should().BeFalse();
     }
 
+    /// <summary>Checks that signal arguments participate in ordinary AST traversal and deep cloning.</summary>
+    [Test]
+    public void SignalDeclarationRetainsItsTypedArgumentsAndDocumentation()
+    {
+        var node = new GDScriptSignalNode(new("rejected"), [
+            new ParameterDeclarationNode(new("status"), Gd.TypeOf("int"))
+        ], new CommentNode("Validation failure."));
+        var clone = (GDScriptSignalNode)node.Clone();
+        clone.Children.Should().Contain(clone.Parameters[0]);
+        clone.Parameters[0].Should().NotBeSameAs(node.Parameters[0]);
+        new GDScriptAstRenderer().Render(clone).Should().Be("## Validation failure.\nsignal rejected(status: int)");
+    }
+
+    /// <summary>Checks one detached event source shared by all entry points, including a colliding operation name.</summary>
+    /// <returns>A task completing after the client has been generated and inspected.</returns>
+    [Test]
+    public async Task ValidationSignalUsesOperationMetadataAndCopiesOnlyIssues()
+    {
+        var operation = new IrOperation(Operation())
+        {
+            MethodName = "validationFailed",
+            OriginalMethodName = "saveEntry"
+        };
+        var code = await GenerateAsync(Context(operation));
+        code.Should().Contain("signal validation_failed(operation: String, error: String, status: int, issues: Array[Validation.Issue])", Exactly.Once())
+            .And.Contain("func validation_failed_2(body: ModelEntry)")
+            .And.Contain("var _operation: String = \"saveEntry\"", Exactly.Times(2))
+            .And.Contain("snapshot.merge(response.validation)")
+            .And.Contain("validation_failed.emit(operation, response.error, response.status, snapshot.issues)")
+            .And.Contain("validation_failed.emit(", Exactly.Once());
+    }
+
     /// <summary>Exercises argument collisions, original wire names and a nullable typed request body.</summary>
     /// <returns>A task that completes after rendering the client.</returns>
     [Test]
@@ -52,8 +86,9 @@ public sealed class ClientTests
             .And.Contain("Transport.encode_path_segment(item_id) + \"/parts/\" + Transport.encode_path_segment(item_id)")
             .And.Contain("\"body\": body_2")
             .And.Contain("\"X-Request-ID\": response_2")
-            .And.Contain("\"Content-Type\": \"application/merge-patch+json\" if body != null else null")
-            .And.Contain("body.to_dict() if body != null else null");
+            .And.Contain("if body != null:")
+            .And.Contain("_headers[\"Content-Type\"] = \"application/merge-patch+json\"")
+            .And.Contain("payload = body.to_dict(validation, \"request.body\")");
     }
 
     /// <summary>Distinguishes a required JSON null literal from an omitted optional request body.</summary>
@@ -68,7 +103,9 @@ public sealed class ClientTests
         var code = await GenerateAsync(Context(operation));
         code.Should().Contain("func update_entry(body: ModelEntry)")
             .And.Contain("\"Content-Type\": \"application/json\"")
-            .And.Contain("body.to_dict() if body != null else \"null\".to_utf8_buffer()")
+            .And.Contain("if body != null:")
+            .And.Contain("payload = body.to_dict(validation, \"request.body\")")
+            .And.Contain("payload = \"null\".to_utf8_buffer()")
             .And.NotContain("if body == null");
     }
 
@@ -85,9 +122,15 @@ public sealed class ClientTests
             PluginOptions = new GDScriptGenerationOptions { GenerateContracts = false }
         };
         var code = await GenerateAsync(context);
-        code.Should().Contain("body.to_dict()", Exactly.Once()).And.Contain("ModelEntry.from_dict(payload)", Exactly.Once())
-            .And.Contain("return _invalid_request()").And.Contain("response.error = \"INVALID_REQUEST\"");
-        code.IndexOf("ModelEntry.from_dict(payload)", StringComparison.Ordinal)
+        code.Should().Contain("const Validation = Transport.Validation")
+            .And.Contain("body.to_dict(validation, \"request.body\")", Exactly.Once())
+            .And.Contain("if not validation.ok:")
+            .And.Contain("ModelEntry.from_dict(payload, validation, \"request.body\")", Exactly.Once())
+            .And.Contain("return _invalid_request(_operation, validation)").And.Contain("response.error = \"INVALID_REQUEST\"")
+            .And.Contain("response.validation = validation");
+        code.IndexOf("if not validation.ok:", StringComparison.Ordinal)
+            .Should().BeLessThan(code.IndexOf("ModelEntry.from_dict(payload,", StringComparison.Ordinal));
+        code.IndexOf("ModelEntry.from_dict(payload,", StringComparison.Ordinal)
             .Should().BeLessThan(code.IndexOf("_transport.request(", StringComparison.Ordinal));
         context.GeneratedFiles.Should().ContainSingle();
     }
@@ -108,10 +151,71 @@ public sealed class ClientTests
         };
 
         var code = await GenerateAsync(Context(operation));
-        code.Should().Contain("response.ok").And.Contain("response.status != 201").And.Contain("response.status != 204")
+        code.Should().Contain("if not response.ok:").And.Contain("if response.status == 204:")
             .And.Contain("response.status == 201").And.Contain("int(response.data)")
             .And.Contain("ModelEntry.from_dict(").And.NotContain("response.status == 400")
-            .And.NotContain("response.data = response.data");
+            .And.NotContain("response.data = response.data")
+            .And.Contain("validation = response.validation")
+            .And.Contain("return _invalid_response(_operation, response)")
+            .And.Contain("response.error = \"INVALID_RESPONSE\"", Exactly.Once())
+            .And.Contain("validation.add(\"response.body\", \"INVALID_INTEGER\", \"int\")");
+        code.IndexOf("if response.status == 204:", StringComparison.Ordinal)
+            .Should().BeLessThan(code.LastIndexOf("ModelEntry.from_dict(", StringComparison.Ordinal));
+        code.Split('\n').Where(line => line.Contains("response.status", StringComparison.Ordinal))
+            .Should().OnlyContain(line => !line.Contains(" and ") && !line.Contains(" or "));
+    }
+
+    /// <summary>Validates parameter-local constraints and avoids collisions with client diagnostic locals.</summary>
+    /// <returns>A task that completes after rendering checks for both HTTP parameter locations.</returns>
+    [Test]
+    public async Task ArgumentConstraintsUseContractPathsEvenWhenNamesCollide()
+    {
+        var operation = new IrOperation(Operation())
+        {
+            RequestBody = null,
+            QueryParameters = [
+                new() { Name = "validation", Type = Text, IsRequired = false, Constraints = new() { MinLength = 1 } }
+            ],
+            HeaderParameters = [
+                new() { Name = "form", OriginalName = "X-Form", Type = Text, IsRequired = true, Constraints = new() { MaxLength = 64 } }
+            ]
+        };
+        var code = await GenerateAsync(Context(operation));
+        code.Should().Contain("func update_entry(form_2: String, validation_2: Variant = null)")
+            .And.Contain("validation.add(\"request.query.validation\", \"MIN_LENGTH\", \"String\")")
+            .And.Contain("validation.add(\"request.headers.x_form\", \"MAX_LENGTH\", \"String\")");
+    }
+
+    /// <summary>Separates byte payload errors from JSON conversion and assigns exact error statuses before ranges.</summary>
+    /// <returns>A task that completes after checking the direct client and typed response script.</returns>
+    [Test]
+    public async Task BinaryPayloadsAndErrorReadersHaveSeparateGuards()
+    {
+        var operation = new IrOperation(Operation())
+        {
+            RequestBody = new() { Type = Text, ContentType = "application/octet-stream", IsRequired = false },
+            Responses = [
+                new() { StatusCode = "200", ContentTypes = ["application/octet-stream"] },
+                new() { StatusCode = "204" },
+                new() { StatusCode = "2XX", Type = Entry },
+                new() { StatusCode = "409", Type = Entry },
+                new() { StatusCode = "4XX", Type = Entry },
+                new() { StatusCode = "default", Type = Entry }
+            ]
+        };
+        var context = Context(operation);
+        var code = await GenerateAsync(context);
+        code.Should().Contain("validation.add(\"request.body\", \"TYPE_MISMATCH\", \"PackedByteArray\")")
+            .And.Contain("validation.add(\"response.body\", \"TYPE_MISMATCH\", \"PackedByteArray\")")
+            .And.Contain("ModelEntry.from_dict(response.data, validation, \"response.body\")");
+        var response = context.GeneratedFiles.Single(file => file.RelativePath == "operations/update_entry/response.gd").Content;
+        response.Should().Contain("func as_http_409()").And.Contain("if status != 409:")
+            .And.Contain("func as_http_4xx()").And.Contain("if status == 409:")
+            .And.Contain("func as_http_default()").And.Contain("if status < 500:")
+            .And.Contain("if status > 599:").And.Contain("if not validation.ok:", Exactly.Times(3))
+            .And.Contain("ModelEntry.from_dict(response.data, validation, \"response.body\")", Exactly.Times(3));
+        response.Split('\n').Where(line => line.TrimStart().StartsWith("if ", StringComparison.Ordinal))
+            .Should().OnlyContain(line => !line.Contains(" and ") && !line.Contains(" or "));
     }
 
     /// <summary>Ensures disabling models leaves no references to missing script files.</summary>
@@ -123,7 +227,7 @@ public sealed class ClientTests
         context.Configuration.GenerateModels = false;
         var code = await GenerateAsync(context);
         code.Should().Contain("const Transport = preload(\"res://custom/http.gd\")")
-            .And.Contain("body: Dictionary").And.Contain("return await _transport.request(HTTPClient.METHOD_PATCH")
+            .And.Contain("body: Dictionary").And.Contain("await _transport.request(HTTPClient.METHOD_PATCH")
             .And.NotContain("models/").And.NotContain(".to_dict()").And.NotContain(".from_dict(");
         context.GeneratedFiles.Should().OnlyContain(file => !file.Content.Contains("models/", StringComparison.Ordinal));
         context.GeneratedFiles.Single(file => file.RelativePath == "operations/update_entry/request.gd")
@@ -185,7 +289,12 @@ public sealed class ClientTests
         var scripts = context.GeneratedFiles.ToDictionary(file => file.RelativePath, file => file.Content);
         code.Should().Contain("func update_entry_request(request: UpdateEntryRequest) -> UpdateEntryResponse")
             .And.Contain("await self.update_entry(request.path.id, request.body, request.query.id, request.headers.revision, ")
-            .And.Contain("request.query.filter if request.query.has_value(\"filter\") else null")
+            .And.Contain("if request.query.has_value(\"filter\"):")
+            .And.Contain("_arg_filter = request.query.filter")
+            .And.Contain("validation.add(\"request.path.id\", \"REQUIRED\", \"assigned value\")")
+            .And.Contain("validation.add(\"request.query.id\", \"REQUIRED\", \"assigned value\")")
+            .And.Contain("validation.add(\"request.headers.revision\", \"REQUIRED\", \"assigned value\")")
+            .And.Contain("validation.add(\"request.query.filter\", \"TYPE_MISMATCH\", \"bool\")")
             .And.Contain("_transport.request(", Exactly.Once());
         scripts["operations/update_entry/request.gd"].Should().Contain("var path: Path = Path.new()")
             .And.Contain("var query: Query = Query.new()").And.Contain("var headers: Headers = Headers.new()")
@@ -193,7 +302,14 @@ public sealed class ClientTests
         scripts["operations/update_entry/query.gd"].Should().Contain("var filter: bool")
             .And.Contain("_present[\"filter\"] = true").And.Contain("var limit: int = 15");
         scripts["operations/update_entry/response.gd"].Should().Contain("var data: Array[ModelEntry]")
-            .And.Contain("var response: Transport.Response").And.Contain("var has_data: bool");
+            .And.Contain("var response: Transport.Response").And.Contain("var has_data: bool")
+            .And.Contain("var validation: Transport.Validation").And.Contain("validation = source.validation");
+        foreach (var guard in new[] { "request == null", "request.path == null", "request.query == null", "request.headers == null",
+            "not request.path.has_value(\"id\")", "not request.query.has_value(\"id\")", "not request.headers.has_value(\"revision\")" })
+        {
+            code.Should().Contain($"if {guard}:");
+        }
+        code.Should().Contain("return UpdateEntryResponse.new(_invalid_request(_operation, validation))", Exactly.Times(8));
     }
 
     /// <summary>Prevents an object method from stealing an existing positional operation's name.</summary>

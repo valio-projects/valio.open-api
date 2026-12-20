@@ -1,6 +1,8 @@
 extends RefCounted
 ## Encoding primitives shared by the wire codec and the form serializer.
 
+const Validation := preload("valio_validation.gd")
+
 ## A non-exploded query array. Snapshot the scalar items before asynchronous middleware runs.
 class QueryList extends RefCounted:
 	var _items: Variant
@@ -25,9 +27,11 @@ static func encode_path_segment(value: Variant) -> String:
 
 
 ## Repeated keys represent exploded arrays. Delimited lists keep their separators outside item escaping.
-static func append_query(output: PackedStringArray, query: Dictionary) -> bool:
+static func append_query(output: PackedStringArray, query: Dictionary,
+		validation: Validation = Validation.new()) -> bool:
 	for key: Variant in query:
 		if not (key is String or key is StringName):
+			validation.add("request.query", "INVALID_QUERY_KEY", "string")
 			return false
 		var prefix := str(key).uri_encode() + "="
 		var value: Variant = query[key]
@@ -36,12 +40,17 @@ static func append_query(output: PackedStringArray, query: Dictionary) -> bool:
 			separator = value._separator
 			value = value._items
 			if separator not in [",", "%20", "%7C"] or (value != null and not value is Array):
+				validation.add(Validation.field("request.query", str(key)), "INVALID_QUERY_LIST", "delimited array")
 				return false
 		var parts := PackedStringArray()
-		for item: Variant in (value if value is Array else [value]):
+		var items: Array = value if value is Array else [value]
+		for position in items.size():
+			var item: Variant = items[position]
 			if item == null:
 				continue
 			if not is_scalar(item):
+				var path := Validation.field("request.query", str(key))
+				validation.add(Validation.index(path, position) if value is Array else path, "TYPE_MISMATCH", "scalar")
 				return false
 			var encoded := stringify(item).uri_encode()
 			if separator.is_empty():

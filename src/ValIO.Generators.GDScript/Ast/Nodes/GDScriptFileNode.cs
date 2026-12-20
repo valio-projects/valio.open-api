@@ -10,12 +10,18 @@ namespace ValIO.Generators.GDScript.Ast.Nodes;
 /// <param name="className">The global class name, omitted for scripts referenced only by path.</param>
 /// <param name="baseType">The inherited Godot type, defaulting to RefCounted.</param>
 /// <param name="documentation">Optional documentation for the script.</param>
+/// <param name="isTool">Whether this script can be instantiated from the editor.</param>
 public sealed class GDScriptFileNode(
     IReadOnlyList<DeclarationNode> members,
     IdentifierNode? className = null,
     TypeNode? baseType = null,
-    CommentNode? documentation = null) : AstNode
+    CommentNode? documentation = null,
+    bool isTool = false) : AstNode
 {
+    /// <summary>Indicates that this script is safe to run in the editor.</summary>
+    /// <value>True for pure data models and enum declarations.</value>
+    public bool IsTool { get; } = isTool;
+
     /// <summary>Gets the declarations owned by this script.</summary>
     /// <value>An immutable snapshot in source order.</value>
     public IReadOnlyList<DeclarationNode> Members { get; } = members.ToImmutableArray();
@@ -53,5 +59,5 @@ public sealed class GDScriptFileNode(
     /// <inheritdoc/>
     public override AstNode Clone() => new GDScriptFileNode(
         Members.Select(member => (DeclarationNode)member.Clone()).ToArray(),
-        (IdentifierNode?)ClassName?.Clone(), (TypeNode)BaseType.Clone(), (CommentNode?)Documentation?.Clone());
+        (IdentifierNode?)ClassName?.Clone(), (TypeNode)BaseType.Clone(), (CommentNode?)Documentation?.Clone(), IsTool);
 }

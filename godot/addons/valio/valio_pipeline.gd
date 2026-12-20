@@ -37,7 +37,7 @@ func start() -> void:
 	var anonymous := request.skip_auth
 	for handler in _before:
 		if not handler.is_valid() or handler.get_argument_count() != 1:
-			finish(Response.new("INVALID_REQUEST"))
+			finish(Response.new("INVALID_REQUEST", "transport.before_request", "INVALID_HANDLER", "one argument"))
 			return
 		await handler.call(request)
 		if response != null:
@@ -47,18 +47,19 @@ func start() -> void:
 	var token := ""
 	if not anonymous and not _provider.is_null():
 		if not _provider.is_valid() or _provider.get_argument_count() != 0:
-			finish(Response.new("INVALID_REQUEST"))
+			finish(Response.new("INVALID_REQUEST", "transport.bearer_token_provider", "INVALID_HANDLER", "no arguments"))
 			return
 		var supplied: Variant = await _provider.call()
 		if response != null:
 			return
 		if not (supplied is String or supplied is StringName):
-			finish(Response.new("INVALID_REQUEST"))
+			finish(Response.new("INVALID_REQUEST", "transport.bearer_token_provider", "TYPE_MISMATCH", "string"))
 			return
 		token = str(supplied)
-	var message := Codec.encode(request, _base_url, _headers, token)
+	var invalid := Response.new("INVALID_REQUEST")
+	var message := Codec.encode(request, _base_url, _headers, token, invalid.validation)
 	if message == null:
-		finish(Response.new("INVALID_REQUEST"))
+		finish(invalid)
 	else:
 		prepared.emit(message)
 
@@ -68,6 +69,7 @@ func accept(reply: Response) -> void:
 	for handler in _after:
 		if not handler.is_valid() or handler.get_argument_count() != 2:
 			reply.error = "INVALID_RESPONSE"
+			reply.validation.add("transport.after_response", "INVALID_HANDLER", "two arguments")
 			break
 		await handler.call(request, reply)
 		if response != null:

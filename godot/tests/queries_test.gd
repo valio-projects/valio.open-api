@@ -17,11 +17,16 @@ class Delayed extends Transport:
 		reply.ok = true
 		reply.status = 200
 		reply.data = {"items":[number]}
+		if number == 1:
+			reply.ok = false
+			reply.error = "INVALID_RESPONSE"
+			reply.validation.add("response.body.items[0]", "TYPE_MISMATCH", "string")
 		return reply
 
 var _source := Delayed.new()
 var _reads := Queries.new(_source)
 var _results: Dictionary[String, int] = {}
+var _issues: Dictionary[String, String] = {}
 
 func _initialize() -> void:
 	_run.call_deferred()
@@ -30,6 +35,9 @@ func _record(tag: String, method := HTTPClient.METHOD_GET, page := 1, headers :=
 	var result := await _reads.request(method, "/items", {"page":page}, headers)
 	_results[tag] = result.data.items[0]
 	result.data.items[0] = 0
+	if not result.validation.ok:
+		_issues[tag] = result.validation.issues[0].code
+		result.validation.issues[0].code = "changed"
 
 func _run() -> void:
 	root.add_child(_source)
@@ -49,5 +57,6 @@ func _run() -> void:
 	var ok := _source.calls == 7 and _results == {
 		"first":1, "second":1, "page":2, "header":3, "create":4,
 		"create_again":5, "new_session":6, "refresh":7}
+	ok = ok and _issues == {"first":"TYPE_MISMATCH", "second":"TYPE_MISMATCH"}
 	print("Concurrent query isolation ", ok)
 	quit(0 if ok else 1)

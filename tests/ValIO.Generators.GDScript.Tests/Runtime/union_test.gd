@@ -16,6 +16,7 @@ const ByField = preload("res://union/models/by_field.gd")
 const PetWithIdentity = preload("res://union/models/pet_with_identity.gd")
 const Api = preload("res://union/api_client.gd")
 const Transport = preload("res://addons/valio/valio_transport.gd")
+const Validation = preload("res://addons/valio/valio_validation.gd")
 
 
 class ChoiceTransport extends Transport:
@@ -34,7 +35,50 @@ class ChoiceTransport extends Transport:
 		return response
 
 
+func _check_diagnostics() -> void:
+	var parsed: Validation = Animal.parse({"trained": false}, "body.pet")
+	assert(parsed.ok and parsed.issues.is_empty() and parsed.value is Animal)
+	assert(parsed.value.has_dog() and not parsed.value.has_cat())
+	parsed = Both.parse({"lives": 2, "trained": "wrong-type"})
+	assert(parsed.ok and parsed.issues.is_empty() and parsed.value.has_cat() and not parsed.value.has_dog())
+	parsed = Animal.parse({"lives": 2, "trained": false}, "body.pet")
+	assert(not parsed.ok and parsed.value == null and parsed.issues.size() == 1)
+	assert(parsed.issues[0].code == "ONE_OF_AMBIGUOUS" and parsed.issues[0].path == "body.pet")
+	assert(parsed.issues[0].expected == "oneOf(Cat, Dog)")
+	parsed = Animal.parse({"lives": -1}, "body.pet")
+	assert(not parsed.ok and parsed.issues[0].code == "ONE_OF_NO_MATCH")
+	assert(parsed.issues.any(func(issue): return issue.path == "body.pet.lives" and issue.code == "OUT_OF_RANGE"))
+	assert(parsed.issues.any(func(issue): return issue.path == "body.pet.trained" and issue.code == "REQUIRED"))
+	parsed = Both.parse({}, "reply.data")
+	assert(not parsed.ok and parsed.issues[0].code == "ANY_OF_NO_MATCH" and parsed.issues[0].path == "reply.data")
+	parsed = PetWithIdentity.parse({"lives": 1})
+	assert(not parsed.ok and parsed.issues[0].code == "ALL_OF_MISMATCH")
+	assert(parsed.issues.any(func(issue): return issue.path == "$.code" and issue.code == "REQUIRED"))
+	parsed = Tagged.parse({"trained": true})
+	assert(not parsed.ok and parsed.issues[0].path == "$.species" and parsed.issues[0].code == "DISCRIMINATOR_REQUIRED")
+	parsed = Tagged.parse({"species": "private-tag", "trained": false}, "reply[1]")
+	assert(not parsed.ok and parsed.issues.size() == 1)
+	assert(parsed.issues[0].path == "reply[1].species" and parsed.issues[0].code == "DISCRIMINATOR_INVALID")
+	assert(not parsed.issues[0].expected.contains("private-tag"))
+	parsed = Tagged.parse({"species": "canine", "trained": "private-field"})
+	assert(not parsed.ok and parsed.issues[0].code == "ONE_OF_NO_MATCH")
+	assert(parsed.issues.any(func(issue): return issue.path == "$.trained" and issue.expected == "bool"))
+	assert(not parsed.issues.any(func(issue): return issue.path == "$.lives" or issue.expected.contains("private-field")))
+	var manual := Animal.new()
+	var written: Validation = manual.serialize("request.body")
+	assert(not written.ok and written.issues[0].code == "ONE_OF_NO_MATCH" and written.issues[0].path == "request.body")
+	manual.as_cat = Cat.from_dict({"lives": 0})
+	written = manual.serialize()
+	assert(written.ok and written.issues.is_empty() and written.has_payload and written.payload == {"lives": 0})
+	manual.as_dog = Dog.from_dict({"trained": false})
+	written = manual.serialize()
+	assert(not written.ok and written.issues[0].code == "ONE_OF_AMBIGUOUS")
+	written = Nullable.from_dict(null).serialize()
+	assert(written.ok and written.has_payload and written.payload == null)
+
+
 func _initialize() -> void:
+	_check_diagnostics()
 	var cat: Animal = Animal.from_dict({"lives": 9, "extra": "keep"})
 	assert(cat != null and cat.has_cat() and not cat.has_dog())
 	var typed: Cat = cat.as_cat
@@ -54,6 +98,8 @@ func _initialize() -> void:
 	assert(shared.to_dict().name == "Sam")
 	shared.as_dog.name = "Rex"
 	assert(shared.to_dict() == null, "divergent edits to the same key must not silently overwrite each other")
+	var conflict: Validation = shared.serialize("body")
+	assert(not conflict.ok and conflict.issues[0].code == "COMPOSITION_CONFLICT" and conflict.issues[0].path == "body.name")
 
 	var tagged: Tagged = Tagged.from_dict({"lives": 4, "trained": true, "species": "canine"})
 	assert(tagged != null and tagged.has_dog() and not tagged.has_cat() and tagged.species == "canine")
@@ -101,6 +147,10 @@ func _initialize() -> void:
 	assert(Bucket.from_dict(wire).to_dict() == wire)
 	wire.mixed = [{"lives": -1}]
 	assert(Bucket.from_dict(wire) == null)
+	var invalid: Validation = Bucket.parse(wire)
+	assert(not invalid.ok)
+	assert(invalid.issues.any(func(issue): return issue.path == "$.mixed" and issue.code == "ANY_OF_NO_MATCH"))
+	assert(invalid.issues.any(func(issue): return issue.path == "$.mixed[0].lives" and issue.code == "OUT_OF_RANGE"))
 
 	var transport := ChoiceTransport.new()
 	root.add_child(transport)
@@ -110,9 +160,12 @@ func _initialize() -> void:
 	var response: Api.ChooseResponse = await api.choose_request(request)
 	assert(transport.payload is bool and not transport.payload)
 	assert(response.ok and response.has_data and response.data.as_cat.lives == 3 and response.data.as_dog.trained)
+	assert(response.validation.ok and response.validation.issues.is_empty())
 	transport.reply = {"lives": -1}
 	response = await api.choose_request(request)
 	assert(not response.ok and response.error == "INVALID_RESPONSE" and response.response.data == transport.reply)
+	assert(response.validation.issues.any(func(issue): return issue.path == "response.body" and issue.code == "ANY_OF_NO_MATCH"))
+	assert(response.validation.issues.any(func(issue): return issue.path == "response.body.lives" and issue.code == "OUT_OF_RANGE"))
 	transport.reply = {"lives": 2, "trained": false}
 	var read := Api.ReadResultRequest.new()
 	var result: Api.ReadResultResponse = await api.read_result_request(read)

@@ -47,7 +47,10 @@ public sealed class ModelTests
         await step.ExecuteAsync(context);
 
         var source = context.GeneratedFiles.Single(file => file.RelativePath == "models/tree.gd").Content;
-        source.Should().Contain("## JSON model for ApiTree.")
+        source.Should().StartWith("@tool\nextends RefCounted\n")
+            .And.Contain("static func parse(data: Variant, path: String = \"$\") -> Validation:")
+            .And.Contain("func serialize(path: String = \"$\") -> Validation:")
+            .And.Contain("## JSON model for ApiTree.")
             .And.Contain("## Required JSON field \"user-ID\".")
             .And.Contain("## Optional JSON field \"get\". Accepts String or null.")
             .And.Contain("var class_: String")

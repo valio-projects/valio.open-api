@@ -17,6 +17,7 @@ Copy that schema to `api.yaml` next to `valio.config.json`. Copy the whole [runt
         "stack": "godot",
         "transport": "httprequest",
         "transportPath": "res://addons/valio/valio_transport.gd",
+        "validationPath": "res://addons/valio/valio_validation.gd",
         "generateContracts": true
       }
     }
@@ -64,12 +65,36 @@ Configure [bearer tokens, middleware and concurrent queries](../../godot/README.
 ## Model rules
 
 - The parser builds ValIO IR. Steps construct typed AST declarations, statements and expressions. Only the renderer writes GDScript syntax. Public declarations retain schema and operation descriptions as `##` comments.
-- Use `from_dict` when reading JSON. Invalid required fields or incompatible values return null. An omitted optional field and an explicit nullable value serialize differently. Reading a schema default does not insert a missing optional field into the outgoing JSON.
+- Use `Model.parse(input, path)` for a checked result. On success, cast `result.value` to the generated model. On failure, inspect `result.issues` for field paths, codes and expectations. An omitted optional field and an explicit nullable value serialize differently. Reading a schema default does not insert a missing optional field into the outgoing JSON.
+- Use `model.serialize(path)` before passing wire data to another script. Check `has_payload` before using `payload`, which can be null. The compatible `from_dict` and `to_dict` methods accept an optional Validation object. A failed `from_dict` still returns null. A bare `to_dict` is a conversion without the final schema check.
 - For a manually constructed request body, assign every required field without a schema default, including false, zero and explicit null. The client rejects incomplete models before sending. Nullable primitive fields provide a typed reader such as `model.get_discount_or(0)`. It preserves a valid zero or false, reads a declared default and leaves the wire representation unchanged.
 - Numeric strings are converted for numeric fields. A string identifier such as `"00123"` stays a string. Send large integer identifiers as strings to keep their precision across JSON parsers.
 - Named unions expose branch checks and typed accessors. See the [schema](../../tests/ValIO.Generators.GDScript.Tests/Runtime/union.yaml) and [round-trip tests](../../tests/ValIO.Generators.GDScript.Tests/Runtime/union_test.gd) for ambiguity, discriminators and shared fields.
 - Nullable primitive values and open JSON use `Variant`. Godot limits nested collection type hints. The decoder still checks elements. Recursive references can use a dynamic resource load to avoid a preload cycle.
 - Check generator warnings for skipped operations. The decoder implements the supported IR checks, including primitive kinds, ranges and lengths. It does not evaluate arbitrary JSON Schema regular expressions. The transport buffers payloads in memory.
+
+## Editor and runtime
+
+The generated models, enum constants and validation script are `@tool` resources. A plugin can validate fixtures with the same code as the running game. HTTP clients and transports run in the game. Use a project-local preload to avoid global class name collisions. The example uses the [values fixture](../../tests/Fixtures/OpenApi/GDScript/values.json).
+
+```gdscript
+@tool
+extends EditorPlugin
+
+const Cart = preload("res://values/models/cart.gd")
+
+
+func _enter_tree() -> void:
+	var parsed := Cart.parse({"samples": [{"sku": "A", "amount": 2}]})
+	if not parsed.ok:
+		for issue in parsed.issues:
+			push_warning("%s %s" % [issue.path, issue.code])
+		return
+	var cart := parsed.value as Cart
+	assert(cart.samples[0].amount == 2)
+```
+
+In the game, connect `client.validation_failed` to a method accepting `(operation: String, error: String, status: int, issues: Array[Api.Validation.Issue])`. Each rejected call emits once. The signal supplies an independent copy of the issues, without the model or raw response. Keep dynamic dictionary keys out of metrics. A local rejection has status zero. The [runtime guide](../../godot/README.md) covers interceptors, cancellation and credential handling.
 
 ## Tests
 

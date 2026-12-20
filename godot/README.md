@@ -156,6 +156,22 @@ Godot's JSON parser reads numbers as floating-point values. For exact integer id
 | `BODY_TOO_LARGE` | The response exceeded the size limit. |
 | `CANCELLED` | The request was cancelled or the transport was unavailable. |
 
+## Validation diagnostics
+
+Every response owns a [Validation](addons/valio/valio_validation.gd) result, including responses from shared GETs. Check `reply.ok` and `reply.error` for the outcome of the call. Inspect `reply.validation.issues` to locate malformed input, configuration errors or decoding failures. A 422 with valid error JSON can have `reply.error == "HTTP_ERROR"` and `reply.validation.ok == true`. A 500 with malformed JSON retains `HTTP_ERROR` and adds `INVALID_JSON` at `response.body`.
+
+Each issue stores an absolute `path`, a stable `code` and an optional `expected` description. Paths use wire names and zero-based indices. Examples include `request.headers["X-Trace"]`, `request.body.docs[1].filename`, `response.body` and `transport.timeout`. Standalone models use `$` as their root. Rejected field values, bearer tokens, filenames and parser messages are excluded from runtime diagnostics. Treat dynamic field names as application data when deciding what to log.
+
+```gdscript
+## Preflights upload metadata without sending the form or creating a multipart body.
+func validate_upload(form: Transport.Form) -> Transport.Validation:
+    var result := Transport.Validation.new()
+    form.validate(result, "request.body")
+    return result
+```
+
+Generated decoders use `value` for the decoded model. Serialization uses `payload` and `has_payload` to distinguish a valid null from a missing result. These fields can contain application data. A result retains at most 64 issues, and `enter(path)` rejects nesting beyond 64 levels with `MAX_DEPTH`. Pair each successful entry with `leave()`. A union branch created by `fork()` inherits the current depth with a fresh result. Use `merge(child)` to copy child issues without changing their paths.
+
 ## Runtime tests
 
 Run from the repository root with Godot 4.7.2.
@@ -163,6 +179,7 @@ Run from the repository root with Godot 4.7.2.
 ```sh
 godot --headless --path godot --script res://tests/http_test.gd
 godot --headless --path godot --script res://tests/queries_test.gd
+godot --headless --path godot --script res://tests/validation_test.gd
 ```
 
-The first test starts a TCP server on an ephemeral IPv4 loopback port. It verifies wire bytes for JSON, binary and form requests, status handling, token injection, anonymous calls, ordered middleware, parallelism and cancellation. It exits with a nonzero status on failure or a stalled request. The second test uses a delayed transport to check sharing, independent payloads and isolation between sessions.
+The first test starts a TCP server on an ephemeral IPv4 loopback port. It verifies wire bytes for JSON, binary and form requests, status handling, token injection, anonymous calls, ordered middleware, parallelism and cancellation. It exits with a nonzero status on failure or a stalled request. The second test uses a delayed transport to check sharing, independent diagnostics and payloads, and isolation between sessions. The third checks validation paths, nesting, branch isolation and form metadata.

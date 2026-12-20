@@ -57,10 +57,17 @@ internal sealed class GodotRequestAstBuilder(
         IrOperation operation, IReadOnlyList<GodotArgument> arguments)
     {
         var request = Id("request");
-        ExpressionNode missing = new BinaryExpressionNode(request, BinaryOperator.Equal, Null());
+        var statements = new List<StatementNode>
+        {
+            GodotClientValidationAstBuilder.Operation(operation),
+            NewValidation(),
+            Guard(new BinaryExpressionNode(request, BinaryOperator.Equal, Null()), "request", "REQUIRED", requestType, responseType)
+        };
         foreach (var group in arguments.Where(a => a.Parameter is not null).Select(a => a.Group).Distinct(StringComparer.Ordinal))
-            missing = new BinaryExpressionNode(missing, BinaryOperator.LogicalOr,
-                new BinaryExpressionNode(Member(request, group), BinaryOperator.Equal, Null()));
+        {
+            var missing = new BinaryExpressionNode(Member(request, group), BinaryOperator.Equal, Null());
+            statements.Add(Guard(missing, "request." + group, "REQUIRED", "object", responseType));
+        }
 
         var values = new List<ExpressionNode>();
         foreach (var argument in arguments)
@@ -71,21 +78,55 @@ internal sealed class GodotRequestAstBuilder(
             {
                 var present = Invoke(owner, "has_value", Str(argument.Field));
                 if (argument.Required)
-                    missing = new BinaryExpressionNode(missing, BinaryOperator.LogicalOr, new UnaryExpressionNode(UnaryOperator.LogicalNot, present));
+                {
+                    statements.Add(Guard(new UnaryExpressionNode(UnaryOperator.LogicalNot, present),
+                        argument.Path, "REQUIRED", "assigned value", responseType));
+                }
                 else
-                    value = new ConditionalExpressionNode(present, value, Null());
+                {
+                    var local = "_arg_" + argument.Name;
+                    statements.Add(new VariableDeclarationStatementNode(new(local), TypeOf("Variant"), Null()));
+                    statements.Add(new IfStatementNode(present, new BlockNode([Assign(Id(local), value)])));
+                    value = Id(local);
+                }
             }
             values.Add(value);
         }
 
-        var invalid = new BlockNode([
-            new ReturnStatementNode(Invoke(Id(responseType), "new", Call("_invalid_request")))
-        ]);
         var send = new AwaitExpressionNode(Invoke(Id("self"), name, [.. values]));
+        statements.Add(new ReturnStatementNode(Invoke(Id(responseType), "new", send)));
         return new MethodDeclarationNode(new(wrapper), TypeOf(responseType),
             [new ParameterDeclarationNode(new("request"), TypeOf(requestType))],
-            new BlockNode([new IfStatementNode(missing, invalid), new ReturnStatementNode(Invoke(Id(responseType), "new", send))]),
-            isAsync: true, documentation: GodotOperationDocumentation.Method(operation, arguments, grouped: true));
+            new BlockNode(statements), isAsync: true,
+            documentation: GodotOperationDocumentation.Method(operation, arguments, grouped: true));
+    }
+
+    /// <summary>Allocates a diagnostic result local to a single call before any request checks run.</summary>
+    /// <returns>The declaration used by request group guards and schema readers.</returns>
+    public static VariableDeclarationStatementNode NewValidation() =>
+        new(new("validation"), TypeOf("Validation"), Invoke(Id("Validation"), "new"));
+
+    /// <summary>Reports one failed precondition at its own source location without retaining the rejected value.</summary>
+    /// <param name="condition">The failing condition, independent of other guards.</param>
+    /// <param name="path">The static location of the failing field or group.</param>
+    /// <param name="code">The machine-readable reason.</param>
+    /// <param name="expected">The required shape, type or assignment.</param>
+    /// <param name="responseType">The operation response wrapper, omitted for a direct method.</param>
+    /// <returns>An isolated branch that records the issue and exits before sending a request.</returns>
+    public static IfStatementNode Guard(ExpressionNode condition, string path, string code, string expected,
+        string? responseType = null) =>
+        new(condition, new BlockNode([
+            Expr(Invoke(Id("validation"), "add", Str(path), Str(code), Str(expected))),
+            Reject(responseType)
+        ]));
+
+    /// <summary>Returns the current diagnostics through the matching client entry point.</summary>
+    /// <param name="responseType">The operation response wrapper, omitted for a direct method.</param>
+    /// <returns>The return statement for a failed validation.</returns>
+    public static ReturnStatementNode Reject(string? responseType = null)
+    {
+        var failure = Call("_invalid_request", Id("_operation"), Id("validation"));
+        return new ReturnStatementNode(responseType is null ? failure : Invoke(Id(responseType), "new", failure));
     }
 
     /// <summary>Tracks assignment separately from a Godot value type's implicit zero or false value.</summary>
@@ -123,8 +164,9 @@ internal sealed class GodotRequestAstBuilder(
             {
                 var same = new BinaryExpressionNode(Id("field_name"), BinaryOperator.Equal, key);
                 var nonempty = new UnaryExpressionNode(UnaryOperator.LogicalNot, Invoke(Member(Id("self"), field.Field), "is_empty"));
-                presence.Add(new IfStatementNode(new BinaryExpressionNode(same, BinaryOperator.LogicalAnd, nonempty),
-                    new BlockNode([new ReturnStatementNode(Bool(true))])));
+                presence.Add(new IfStatementNode(same, new BlockNode([
+                    new IfStatementNode(nonempty, new BlockNode([new ReturnStatementNode(Bool(true))]))
+                ])));
             }
         }
 

@@ -23,10 +23,10 @@ public sealed class FormsTests
     /// <param name="models">Whether the caller supplies a typed model.</param>
     /// <param name="expected">The expression producing the transport payload.</param>
     /// <returns>A task completing after the client step has rendered the operation.</returns>
-    [TestCase("multipart/form-data", true, "Transport.Form.new(body.to_dict(), true)")]
-    [TestCase("application/x-www-form-urlencoded", true, "Transport.Form.new(body.to_dict(), false)")]
-    [TestCase("Multipart/Form-Data", false, "Transport.Form.new(body, true)")]
-    [TestCase("application/x-www-form-urlencoded; charset=UTF-8", false, "Transport.Form.new(body, false)")]
+    [TestCase("multipart/form-data", true, "Transport.Form.new(payload, true)")]
+    [TestCase("application/x-www-form-urlencoded", true, "Transport.Form.new(payload, false)")]
+    [TestCase("Multipart/Form-Data", false, "Transport.Form.new(payload, true)")]
+    [TestCase("application/x-www-form-urlencoded; charset=UTF-8", false, "Transport.Form.new(payload, false)")]
     public async Task OptionalFormsFollowBodyPresence(string media, bool models, string expected)
     {
         var operation = new IrOperation(Submit())
@@ -35,7 +35,12 @@ public sealed class FormsTests
         };
         var context = await GenerateAsync(operation, models);
         context.Warnings.Should().BeEmpty();
-        context.GeneratedFiles.Single().Content.Should().Contain(expected + " if body != null else null")
+        context.GeneratedFiles.Single().Content.Should().Contain("if body != null:")
+            .And.Contain(models ? "payload = body.to_dict(validation, \"request.body\")" : "payload = body")
+            .And.Contain(expected)
+            .And.Contain("if not form.validate(validation, \"request.body\"):")
+            .And.Contain("return _invalid_request(_operation, validation)")
+            .And.Contain("payload = form")
             .And.NotContain("\"Content-Type\":");
     }
 
@@ -50,7 +55,7 @@ public sealed class FormsTests
         };
         var context = await GenerateAsync(operation, models: false);
         context.Warnings.Should().BeEmpty();
-        context.GeneratedFiles.Single().Content.Should().Contain("Transport.Form.new(body, true, {")
+        context.GeneratedFiles.Single().Content.Should().Contain("Transport.Form.new(payload, true, {")
             .And.Contain("\"file-name\": Transport.Form.FileField.new(true, false)")
             .And.Contain("\"extra\": Transport.Form.FileField.new(false, true)");
     }
@@ -75,6 +80,9 @@ public sealed class FormsTests
         var context = await GenerateAsync(operation);
         context.Warnings.Should().BeEmpty();
         context.GeneratedFiles.Single().Content.Should().Contain("Transport.encode_path_segment(id)")
+            .And.Contain("validation.add(\"request.path.id\", \"TYPE_MISMATCH\", \"Array\")")
+            .And.Contain("Validation.index(\"request.query.csv\"")
+            .And.Contain("Validation.index(\"request.headers.x_tags\"")
             .And.Contain("\"id\": id_2")
             .And.Contain("\"csv\": Transport.QueryList.new(csv, \",\")")
             .And.Contain("\"words\": Transport.QueryList.new(words, \"%20\")")

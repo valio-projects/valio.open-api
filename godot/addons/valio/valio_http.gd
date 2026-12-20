@@ -85,13 +85,16 @@ func send(source: Request) -> Response:
 	if _exiting or not is_inside_tree() or is_queued_for_deletion():
 		return Response.new("CANCELLED")
 	if source == null:
-		return Response.new("INVALID_REQUEST")
+		return Response.new("INVALID_REQUEST", "request", "REQUIRED", "Request")
 	var call := Pipeline.new(source, _policy)
 	var http := HTTPRequest.new()
 	_pending[http] = call
 	call.completed.connect(_finish.bind(http), CONNECT_ONE_SHOT)
-	if not is_finite(timeout) or timeout <= 0.0 or body_size_limit < 0:
-		call.finish(Response.new("INVALID_REQUEST"))
+	if not is_finite(timeout) or timeout <= 0.0:
+		call.finish(Response.new("INVALID_REQUEST", "transport.timeout", "OUT_OF_RANGE", "positive seconds"))
+		return call.response
+	if body_size_limit < 0:
+		call.finish(Response.new("INVALID_REQUEST", "transport.body_size_limit", "OUT_OF_RANGE", "nonnegative bytes"))
 		return call.response
 
 	http.body_size_limit = body_size_limit
@@ -116,13 +119,13 @@ func _dispatch(message: Codec.Message, http: HTTPRequest) -> void:
 	var call := _pending[http]
 	var result := http.request_raw(message.url, message.headers, call.request.method, message.body)
 	if result != OK:
-		call.finish(Response.new("NETWORK"))
+		call.finish(Response.new("NETWORK", "transport.connection", "START_FAILED"))
 
 
 func _abort(http: HTTPRequest, code: String) -> void:
 	if _pending.has(http):
 		http.cancel_request()
-		_pending[http].finish(Response.new(code))
+		_pending[http].finish(Response.new(code, "transport.timeout" if code == "TIMEOUT" else ""))
 
 
 func _on_completed(result: int, status: int, response_headers: PackedStringArray,

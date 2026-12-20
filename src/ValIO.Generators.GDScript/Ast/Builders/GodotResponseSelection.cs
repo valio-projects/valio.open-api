@@ -1,9 +1,5 @@
-using ValIO.Core.Ast.Enums;
-using ValIO.Core.Ast.Nodes;
-using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Types;
-using static ValIO.Generators.GDScript.Ast.Nodes.Gd;
 
 namespace ValIO.Generators.GDScript.Ast.Builders;
 
@@ -19,6 +15,12 @@ internal static class GodotResponseSelection
         return mime.Equals("application/json", StringComparison.OrdinalIgnoreCase) || mime.EndsWith("+json", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>Resolves media names from the original declarations or their translated representations.</summary>
+    /// <param name="response">The source status declaration.</param>
+    /// <returns>All media types for the selected response.</returns>
+    public static IReadOnlyList<string> MediaTypes(IrResponse response) =>
+        response.ContentTypes.Count > 0 ? response.ContentTypes : response.MediaTypes.Select(item => item.Name).ToArray();
+
     /// <summary>Chooses the first declared JSON schema, supporting older IR with only a primary schema.</summary>
     /// <param name="response">The status-specific response declaration.</param>
     /// <returns>The JSON schema, or null for a binary or empty representation.</returns>
@@ -27,60 +29,55 @@ internal static class GodotResponseSelection
             ? response.MediaTypes.FirstOrDefault(media => IsJson(media.Name))?.Type
             : response.ContentTypes.Count == 0 || response.ContentTypes.Any(IsJson) ? response.Type : null;
 
-    /// <summary>Builds a success guard where explicit statuses take precedence over a 2XX range.</summary>
-    /// <param name="operation">The operation declaring all status codes.</param>
-    /// <param name="response">The status whose payload should be handled.</param>
-    /// <param name="source">The transport response expression.</param>
-    /// <returns>The status guard, or null for a non-success declaration.</returns>
-    public static ExpressionNode? Condition(IrOperation operation, IrResponse response, ExpressionNode source)
+    /// <summary>Orders exact successes before the wildcard or default, including explicitly empty responses.</summary>
+    /// <param name="operation">The operation declaring the available HTTP representations.</param>
+    /// <returns>Exact status codes in source order, then at most one fallback with a null status.</returns>
+    public static IEnumerable<(IrResponse Response, int? Status)> Successes(IrOperation operation)
     {
-        var status = Member(source, "status");
-        ExpressionNode condition = Member(source, "ok");
-        if (int.TryParse(response.StatusCode, out var code) && code is >= 200 and < 300)
-            return new BinaryExpressionNode(condition, BinaryOperator.LogicalAnd,
-                new BinaryExpressionNode(status, BinaryOperator.Equal, Num(code)));
-
-        var fallback = response.StatusCode.Equals("default", StringComparison.OrdinalIgnoreCase);
-        if (fallback && HasRange(operation, 2) ||
-            !fallback && !response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase))
-            return null;
-
-        foreach (var exact in operation.Responses)
+        IrResponse? range = null;
+        IrResponse? fallback = null;
+        foreach (var response in operation.Responses)
         {
-            if (int.TryParse(exact.StatusCode, out var specific) && specific is >= 200 and < 300)
-                condition = new BinaryExpressionNode(condition, BinaryOperator.LogicalAnd,
-                    new BinaryExpressionNode(status, BinaryOperator.NotEqual, Num(specific)));
+            if (int.TryParse(response.StatusCode, out var status) && status is >= 200 and < 300)
+                yield return (response, status);
+            else if (response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase))
+                range = response;
+            else if (response.StatusCode.Equals("default", StringComparison.OrdinalIgnoreCase))
+                fallback = response;
         }
-        return condition;
+
+        if ((range ?? fallback) is { } remaining)
+            yield return (remaining, null);
     }
 
-    /// <summary>Matches declared client and server errors, preferring exact statuses over ranges and ranges over default.</summary>
-    /// <param name="operation">The operation owning the response declarations.</param>
+    /// <summary>Finds the error interval a declaration can handle before excluding more specific statuses.</summary>
+    /// <param name="operation">The operation owning the error declarations.</param>
     /// <param name="response">The declaration for the typed reader.</param>
-    /// <returns>The error guard or null if no error status can reach this reader.</returns>
-    public static ExpressionNode? ErrorCondition(IrOperation operation, IrResponse response)
+    /// <returns>The inclusive HTTP interval, or null when the declaration cannot handle errors.</returns>
+    public static (int First, int Last)? ErrorRange(IrOperation operation, IrResponse response)
     {
-        var status = Id("status");
         if (int.TryParse(response.StatusCode, out var exact))
-            return exact is >= 400 and < 600 ? new BinaryExpressionNode(status, BinaryOperator.Equal, Num(exact)) : null;
+            return exact is >= 400 and < 600 ? (exact, exact) : null;
 
-        ExpressionNode? match = null;
-        foreach (var group in new[] { 4, 5 })
-        {
-            if (!response.StatusCode.Equals($"{group}XX", StringComparison.OrdinalIgnoreCase) &&
-                (!response.StatusCode.Equals("default", StringComparison.OrdinalIgnoreCase) || HasRange(operation, group)))
-                continue;
+        var fallback = response.StatusCode.Equals("default", StringComparison.OrdinalIgnoreCase);
+        var client = response.StatusCode.Equals("4XX", StringComparison.OrdinalIgnoreCase) || fallback && !HasRange(operation, 4);
+        var server = response.StatusCode.Equals("5XX", StringComparison.OrdinalIgnoreCase) || fallback && !HasRange(operation, 5);
+        if (!client && !server)
+            return null;
 
-            ExpressionNode range = new BinaryExpressionNode(
-                new BinaryExpressionNode(status, BinaryOperator.GreaterThanOrEqual, Num(group * 100)), BinaryOperator.LogicalAnd,
-                new BinaryExpressionNode(status, BinaryOperator.LessThan, Num((group + 1) * 100)));
-            foreach (var declared in operation.Responses)
-                if (int.TryParse(declared.StatusCode, out var code) && code / 100 == group)
-                    range = new BinaryExpressionNode(range, BinaryOperator.LogicalAnd,
-                        new BinaryExpressionNode(status, BinaryOperator.NotEqual, Num(code)));
-            match = match is null ? range : new BinaryExpressionNode(match, BinaryOperator.LogicalOr, range);
-        }
-        return match;
+        return (client ? 400 : 500, server ? 599 : 499);
+    }
+
+    /// <summary>Finds the statuses that override a range or default reader.</summary>
+    /// <param name="operation">The operation owning all declarations.</param>
+    /// <param name="first">The lowest status matched by the reader.</param>
+    /// <param name="last">The highest status matched by the reader.</param>
+    /// <returns>Explicitly declared statuses to reject individually.</returns>
+    public static IEnumerable<int> Overrides(IrOperation operation, int first, int last)
+    {
+        foreach (var response in operation.Responses)
+            if (int.TryParse(response.StatusCode, out var code) && code >= first && code <= last)
+                yield return code;
     }
 
     /// <summary>Checks whether the operation already covers a complete class of statuses.</summary>

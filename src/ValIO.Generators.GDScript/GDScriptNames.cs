@@ -14,6 +14,7 @@ internal static class GDScriptNames
         "in", "is", "match", "namespace", "not", "null", "or", "pass", "preload", "return",
         "self", "signal", "static", "super", "trait", "true", "var", "void", "when", "while", "yield",
         "bool", "float", "int", "load", "new", "str", "absf", "floorf", "is_finite", "to_dict", "from_dict",
+        "parse", "serialize", "_encode_value", "_decode_value", "_present",
         "init_ref", "reference", "unreference", "get_reference_count", "free", "get_class",
         "is_class", "set", "get", "set_indexed", "get_indexed", "get_property_list", "get_method_list",
         "property_can_revert", "property_get_revert", "notification", "to_string", "get_instance_id",

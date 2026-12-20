@@ -2,6 +2,7 @@ using ValIO.Core.Interfaces;
 using ValIO.Core.Plugins;
 using ValIO.Generators.GDScript.Ast.Builders;
 using ValIO.Generators.GDScript.Ast.Renderers;
+using ValIO.Generators.GDScript.Options;
 
 namespace ValIO.Generators.GDScript.Steps;
 
@@ -38,6 +39,7 @@ public sealed class GDScriptModelsStep(
         var document = GDScriptCompositionPlan.For(context, naming);
         var builder = new GDScriptModelAstBuilder(naming, typeMapper, document);
         var compositions = new GDScriptCompositionAstBuilder(naming, document, builder);
+        var options = context.PluginOptions as GDScriptGenerationOptions ?? new GDScriptGenerationOptions();
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var model in document.Document.Models)
         {
@@ -48,7 +50,8 @@ public sealed class GDScriptModelsStep(
             var file = model.Composition is { } composition
                 ? compositions.BuildFile(model, composition)
                 : builder.BuildFile(model);
-            context.GeneratedFiles.Add(new GeneratedFile(path, renderer.Render(file)));
+            var contract = ModelValidationAstBuilder.Wrap(file, options.ValidationPath);
+            context.GeneratedFiles.Add(new GeneratedFile(path, renderer.Render(contract)));
         }
         return Task.CompletedTask;
     }

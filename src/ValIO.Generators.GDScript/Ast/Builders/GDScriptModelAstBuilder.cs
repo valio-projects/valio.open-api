@@ -85,7 +85,8 @@ internal sealed class GDScriptModelAstBuilder(
             var optional = mapper.IsOptionalInLanguage(property);
             var initializer = BuildInitializer(model, property, name, type, members, json, out var objectDefault);
             var target = Index(Id("result"), key);
-            var write = json.Encode(property.Type, field, target);
+            var path = Invoke(Id("Validation"), "field", Id("path"), key);
+            var write = json.Encode(property.Type, field, target, path);
             var documentation = DescribeField(property, optional);
             if (type is SimpleTypeNode { Name.Name: "Variant" } &&
                 GDScriptIrTypeMapper.MapValueType(IrTypeQueries.UnwrapNullableOptional(property.Type), document,
@@ -107,7 +108,7 @@ internal sealed class GDScriptModelAstBuilder(
                 {
                     var encoded = "_encoded_" + name;
                     encode.Add(new VariableDeclarationStatementNode(new(encoded), TypeOf("Variant")));
-                    encode.Add(json.Encode(property.Type, field, Id(encoded)));
+                    encode.Add(json.Encode(property.Type, field, Id(encoded), path));
                     present = new BinaryExpressionNode(present, BinaryOperator.LogicalOr,
                         new BinaryExpressionNode(Id(encoded), BinaryOperator.NotEqual, objectDefault));
                     write = Assign(target, Id(encoded));
@@ -130,10 +131,23 @@ internal sealed class GDScriptModelAstBuilder(
             }
 
             var schema = GDScriptDefaultValue.FieldType(property);
-            var read = json.Decode(schema, Index(Id("data"), key), Member(Id("model"), name));
-            decode.Add(new IfStatementNode(Invoke(Id("data"), "has", key), new BlockNode([read]),
-                optional ? null : new BlockNode([new ReturnStatementNode(Null())])));
+            var read = json.Decode(schema, Index(Id("data"), key), Member(Id("model"), name), Id("path"));
+            var reader = GDScriptNames.Unique("_read_field_" + name, names);
+            // Each helper has its own early returns. Failure in one field never masks the next field.
+            members.Add(new MethodDeclarationNode(new(reader), TypeOf("RefCounted"), [
+                new(new("data"), TypeOf("Dictionary")),
+                new(new("model"), TypeOf("RefCounted")),
+                new(new("validation"), TypeOf("Validation")),
+                new(new("path"), TypeOf("String"))
+            ], new BlockNode([read, new ReturnStatementNode(Id("model"))]), isStatic: true));
+            decode.Add(new IfStatementNode(Invoke(Id("data"), "has", key), new BlockNode([
+                Expr(Call(reader, Id("data"), Id("model"), Id("validation"), path))
+            ]), optional ? null : new BlockNode([
+                Expr(Invoke(Id("validation"), "add", path, Str("REQUIRED")))
+            ])));
         }
+        decode.Add(new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(Id("validation"), "ok")),
+            new BlockNode([new ReturnStatementNode(Null())])));
 
         // Allocate helpers after all fields to keep property names stable on a collision.
         foreach (var (name, type) in fallbackReaders)
@@ -246,7 +260,7 @@ internal sealed class GDScriptModelAstBuilder(
         var target = Member(Id("model"), "value");
         var read = model.ScalarType is null
             ? Assign(target, Id("data"))
-            : new GDScriptJsonAstBuilder(document, _ => Id("model")).Decode(model.ScalarType, Id("data"), target);
+            : new GDScriptJsonAstBuilder(document, _ => Id("model")).Decode(model.ScalarType, Id("data"), target, Id("path"));
         return new GDScriptFileNode([
             new PropertyDeclarationNode(new("value"), type,
                 documentation: new CommentNode($"Original JSON value for {model.Name}.")),

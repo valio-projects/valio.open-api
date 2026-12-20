@@ -17,6 +17,10 @@ internal sealed record GodotArgument(
     string Name, string Group, string Field, IrType Type, bool Required, IrParameter? Parameter,
     ExpressionNode? DefaultValue = null)
 {
+    /// <summary>Gets the request location as exposed by the generated contract.</summary>
+    /// <value>The static field path shared by positional and object diagnostics.</value>
+    public string Path => Parameter is null ? "request.body" : $"request.{Group}.{Field}";
+
     /// <summary>Allocates names independently for each request group and for the flat method signature.</summary>
     /// <param name="operation">The source operation.</param>
     /// <param name="naming">The identifier conversion policy.</param>
@@ -24,7 +28,10 @@ internal sealed record GodotArgument(
     /// <returns>The stable method order with all required arguments before defaults.</returns>
     public static IReadOnlyList<GodotArgument> Bind(IrOperation operation, INamingConverter naming, IrDocumentContext document)
     {
-        var names = new HashSet<string>(StringComparer.Ordinal) { "response", "payload", "invalid_response" };
+        var names = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "response", "payload", "validation", "form", "_operation", GodotClientValidationAstBuilder.SignalName
+        };
         if (operation.RequestBody is not null)
             names.Add("body");
         var result = new List<GodotArgument>();

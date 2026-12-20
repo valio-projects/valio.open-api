@@ -2,9 +2,13 @@ extends RefCounted
 ## A request body whose fields remain editable until the transport encodes the request.
 
 const Parameters := preload("valio_parameters.gd")
+const Validation := preload("valio_validation.gd")
 
 ## A named in-memory upload. A plain PackedByteArray uses file.bin and application/octet-stream.
 class File extends RefCounted:
+	static var _unsafe_name := RegEx.create_from_string("[\\p{Cc}\"\\\\]")
+	static var _media_type := RegEx.create_from_string(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+\z")
+
 	## Leaf filename sent in Content-Disposition.
 	var filename: String
 	## Original bytes, including any embedded zeroes.
@@ -21,6 +25,17 @@ class File extends RefCounted:
 	func copy() -> File:
 		return File.new(filename, data.duplicate(), content_type)
 
+	## Checks upload metadata without retaining the filename or media type in diagnostics.
+	func validate(validation: Validation, path: String) -> bool:
+		var count := validation.issues.size()
+		if count >= Validation.MAX_ISSUES:
+			return false
+		if filename in ["", ".", ".."] or filename.contains("/") or _unsafe_name.search(filename) != null:
+			validation.add(path + ".filename", "INVALID_FILENAME", "safe leaf filename")
+		if _media_type.search(content_type) == null:
+			validation.add(path + ".content_type", "INVALID_CONTENT_TYPE", "type/subtype")
+		return validation.issues.size() == count
+
 
 ## Generated file fields accept bytes or File, including one part per array element.
 class FileField extends RefCounted:
@@ -33,16 +48,32 @@ class FileField extends RefCounted:
 
 	## Reject missing required uploads and values that would silently become text parts.
 	func accepts(value: Variant) -> bool:
-		if value == null:
-			return not _required
-		if not _multiple:
-			return value is File or value is PackedByteArray
-		if not value is Array or (_required and value.is_empty()):
+		return validate(value, Validation.new(), "request.body")
+
+	## Checks the declared cardinality and every supplied file, reporting absolute locations.
+	func validate(value: Variant, validation: Validation, path: String) -> bool:
+		var count := validation.issues.size()
+		if count >= Validation.MAX_ISSUES:
 			return false
-		for item: Variant in value:
-			if not (item is File or item is PackedByteArray):
-				return false
-		return true
+		if value == null:
+			if _required:
+				validation.add(path, "REQUIRED", "upload")
+		elif not _multiple:
+			_validate_file(value, validation, path)
+		elif not value is Array:
+			validation.add(path, "TYPE_MISMATCH", "array of files")
+		elif _required and value.is_empty():
+			validation.add(path, "REQUIRED", "nonempty array of files")
+		else:
+			for position in value.size():
+				_validate_file(value[position], validation, Validation.index(path, position))
+		return validation.issues.size() == count
+
+	static func _validate_file(value: Variant, validation: Validation, path: String) -> void:
+		if value is File:
+			value.validate(validation, path)
+		elif not value is PackedByteArray:
+			validation.add(path, "TYPE_MISMATCH", "File or PackedByteArray")
 
 
 ## Body bytes and their matching Content-Type header value.
@@ -52,9 +83,6 @@ class Encoded extends RefCounted:
 	## Media type with its matching boundary for multipart.
 	var content_type := ""
 
-
-static var _unsafe_name := RegEx.create_from_string("[\\p{Cc}\"\\\\]")
-static var _media_type := RegEx.create_from_string(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+\z")
 
 ## Dictionary keyed by the original OpenAPI field names.
 var fields: Variant
@@ -92,13 +120,56 @@ static func _copy_file(value: Variant) -> Variant:
 	return value
 
 
-## Encode one form atomically. Invalid parts return null and produce INVALID_REQUEST before network I/O.
-func encode() -> Encoded:
+## Validates fields and uploads without building a body or allocating a multipart boundary.
+func validate(validation: Validation, path: String = "request.body") -> bool:
+	var count := validation.issues.size()
+	if count >= Validation.MAX_ISSUES:
+		return false
 	if not fields is Dictionary:
-		return null
+		validation.add(path, "TYPE_MISMATCH", "form dictionary")
+		return false
 	for name: Variant in _files:
-		if not _files[name] is FileField or not _files[name].accepts(fields.get(name)):
-			return null
+		if not _valid_name(name) or not _files[name] is FileField:
+			validation.add(path, "INVALID_FILE_FIELD", "named file declaration")
+		else:
+			_files[name].validate(fields.get(name), validation, Validation.field(path, str(name)))
+	for key: Variant in fields:
+		if not _valid_name(key):
+			validation.add(path, "INVALID_FIELD_NAME", "form field name")
+			continue
+		if multipart and _files.has(key):
+			continue
+		var field_path := Validation.field(path, str(key))
+		var value: Variant = fields[key]
+		if value is Array:
+			for position in value.size():
+				_validate_part(value[position], validation, Validation.index(field_path, position))
+		else:
+			_validate_part(value, validation, field_path)
+	return validation.issues.size() == count
+
+
+func _valid_name(name: Variant) -> bool:
+	return (name is String or name is StringName) and (not multipart or (
+			not str(name).is_empty() and File._unsafe_name.search(str(name)) == null))
+
+
+func _validate_part(item: Variant, validation: Validation, path: String) -> void:
+	if item == null or Parameters.is_scalar(item):
+		return
+	if multipart:
+		if item is File:
+			item.validate(validation, path)
+			return
+		if item is PackedByteArray or (item is Dictionary and Parameters.is_json(item)):
+			return
+	validation.add(path, "TYPE_MISMATCH", "text, file or JSON object" if multipart else "scalar")
+
+
+## Encodes one validated form atomically. Invalid parts produce no partial wire data.
+func encode(validation: Validation = Validation.new(), path: String = "request.body") -> Encoded:
+	if not validate(validation, path):
+		return null
 	var result := Encoded.new()
 	var pairs := PackedStringArray()
 	var boundary := ""
@@ -109,19 +180,14 @@ func encode() -> Encoded:
 		result.content_type = "application/x-www-form-urlencoded"
 
 	for key: Variant in fields:
-		if not (key is String or key is StringName):
-			return null
 		var value: Variant = fields[key]
 		for item: Variant in (value if value is Array else [value]):
 			if item == null:
 				continue
 			if multipart:
-				if not _append_part(result.body, boundary, str(key), item):
-					return null
-			elif Parameters.is_scalar(item):
-				pairs.append(_escape(str(key)) + "=" + _escape(Parameters.stringify(item)))
+				_append_part(result.body, boundary, str(key), item)
 			else:
-				return null
+				pairs.append(_escape(str(key)) + "=" + _escape(Parameters.stringify(item)))
 	if multipart:
 		result.body.append_array(("--" + boundary + "--\r\n").to_utf8_buffer())
 	else:
@@ -134,29 +200,19 @@ static func _escape(text: String) -> String:
 	return text.uri_encode().replace("%20", "+").replace("~", "%7E").replace("%2A", "*")
 
 
-static func _append_part(output: PackedByteArray, boundary: String, name: String, value: Variant) -> bool:
-	if name.is_empty() or _unsafe_name.search(name) != null:
-		return false
+static func _append_part(output: PackedByteArray, boundary: String, name: String, value: Variant) -> void:
 	var header := "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\""
 	var bytes: PackedByteArray
 	if value is PackedByteArray:
 		value = File.new("file.bin", value)
 	if value is File:
-		var filename: String = value.filename
-		if filename in ["", ".", ".."] or filename.contains("/") or _unsafe_name.search(filename) != null:
-			return false
-		if _media_type.search(value.content_type) == null:
-			return false
-		header += "; filename=\"" + filename + "\"\r\nContent-Type: " + value.content_type
+		header += "; filename=\"" + value.filename + "\"\r\nContent-Type: " + value.content_type
 		bytes = value.data
-	elif Parameters.is_scalar(value):
-		bytes = Parameters.stringify(value).to_utf8_buffer()
-	elif value is Dictionary and Parameters.is_json(value):
+	elif value is Dictionary:
 		header += "\r\nContent-Type: application/json"
 		bytes = JSON.stringify(value, "", true, true).to_utf8_buffer()
 	else:
-		return false
+		bytes = Parameters.stringify(value).to_utf8_buffer()
 	output.append_array((header + "\r\n\r\n").to_utf8_buffer())
 	output.append_array(bytes)
 	output.append_array("\r\n".to_utf8_buffer())
-	return true

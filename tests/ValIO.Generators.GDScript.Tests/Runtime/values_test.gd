@@ -90,5 +90,39 @@ func _initialize() -> void:
 		broken.merge(invalid, true)
 		assert(OrderModel.from_dict(broken) == null, "invalid field accepted: %s" % [invalid])
 
+	_check_diagnostics(wire)
 	print("VALIO_VALUES_OK")
 	quit(0)
+
+
+func _check_diagnostics(wire: Dictionary) -> void:
+	var parsed := OrderModel.parse(wire)
+	assert(parsed.ok and parsed.value is OrderModel)
+	var typed := parsed.value as OrderModel
+	assert(typed.serialize().has_payload)
+	typed.quantity = 11
+	var rejected := typed.serialize("input")
+	assert(not rejected.ok and not rejected.has_payload)
+	assert(rejected.issues[0].path == "input.quantity")
+	var missing := OrderModel.parse({})
+	assert(not missing.ok and missing.value == null and missing.issues.size() >= 4)
+	assert(OrderModel.parse(null).issues[0].path == "$")
+	assert(not Revision.parse("3.4").ok)
+	var bad := Cart.parse({"groups": [[{"amount": false, "sku": 2}]]}, "cart")
+	assert(not bad.ok and bad.issues.size() == 2)
+	assert(bad.issues[0].path.begins_with("cart.groups[0][0]."))
+	var lookup := Cart.parse({"lookup": {"x.y": {"sku": "A", "amount": true}}})
+	assert(lookup.issues[0].path == '$.lookup["x.y"].amount')
+	var invalid := wire.duplicate()
+	invalid.extra = {"items": [INF]}
+	var wrong := OrderModel.parse(invalid)
+	assert(not wrong.ok and wrong.issues[0].path == "$.extra.items[0]")
+	typed.quantity = 1
+	typed.extra = {1: "not a JSON key"}
+	assert(not typed.serialize().ok)
+	var recursive := []
+	recursive.append(recursive)
+	invalid.extra = recursive
+	var nested := OrderModel.parse(invalid)
+	recursive.clear()
+	assert(not nested.ok and nested.issues[0].code == "MAX_DEPTH")

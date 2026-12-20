@@ -6,6 +6,7 @@ extends Node
 const Types := preload("valio_types.gd")
 const Request := Types.Request
 const Response := Types.Response
+const Validation := Types.Validation
 const Parameters := preload("valio_parameters.gd")
 const QueryList := Parameters.QueryList
 const Form := preload("valio_form.gd")

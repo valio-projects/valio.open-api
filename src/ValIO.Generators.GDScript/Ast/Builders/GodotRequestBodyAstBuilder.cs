@@ -6,6 +6,7 @@ using ValIO.Core.IR;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Core.IR.Utilities;
+using static ValIO.Generators.GDScript.Ast.Builders.GodotRequestAstBuilder;
 using static ValIO.Generators.GDScript.Ast.Nodes.Gd;
 
 namespace ValIO.Generators.GDScript.Ast.Builders;
@@ -29,53 +30,62 @@ internal sealed class GodotRequestBodyAstBuilder(
         if (request is null)
             return Null();
         if (IsBinary(request))
+        {
+            if (!RequiresValue(request))
+                statements.Add(new IfStatementNode(BodyPresent(), new BlockNode([
+                    Guard(new UnaryExpressionNode(UnaryOperator.LogicalNot, Is(Id("body"), "PackedByteArray")),
+                        "request.body", "TYPE_MISMATCH", "PackedByteArray")
+                ])));
             return Id("body");
+        }
 
         var target = typeMapper.GetImportTarget(request.Type);
         var model = generateModels && target is not null ? document.ModelsByName.GetValueOrDefault(target) : null;
         var direct = model is { ScalarType: null } && IrTypeQueries.UnwrapNullableOptional(request.Type) is IrModelReference;
-        ExpressionNode value = Id("body");
-        if (direct)
-        {
-            if (RequiresValue(request))
-                statements.Add(new IfStatementNode(new BinaryExpressionNode(Id("body"), BinaryOperator.Equal, Null()),
-                    new BlockNode([Reject()])));
-            value = Invoke(Id("body"), "to_dict");
-        }
-        else if (model is { ScalarType: null })
-        {
-            statements.Add(new VariableDeclarationStatementNode(new("payload"), TypeOf("Variant")));
-            statements.Add(json.Encode(request.Type, Id("body"), Id("payload")));
-            value = Id("payload");
-        }
+        if (direct && RequiresValue(request))
+            statements.Add(Guard(new BinaryExpressionNode(Id("body"), BinaryOperator.Equal, Null()),
+                "request.body", "TYPE_MISMATCH", model!.Name));
 
-        if (GDScriptFormAstBuilder.IsForm(request))
+        var payload = Id("payload");
+        var prepare = new List<StatementNode>();
+        if (model is { ScalarType: null })
         {
-            var form = GDScriptFormAstBuilder.Body(request, value, document);
-            return RequiresValue(request) ? form : IfBodyPresent(form, Null());
+            prepare.Add(direct
+                ? Assign(payload, Invoke(Id("body"), "to_dict", Id("validation"), Str("request.body")))
+                : json.Encode(request.Type, Id("body"), payload, Str("request.body")));
+            prepare.Add(new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(Id("validation"), "ok")),
+                new BlockNode([Reject()])));
         }
-
-        if (!RequiresValue(request))
+        else
         {
-            // The transport treats null as no body. A required nullable schema needs the JSON literal.
-            value = IfBodyPresent(value, request.IsRequired ? Invoke(Str("null"), "to_utf8_buffer") : Null());
+            prepare.Add(Assign(payload, Id("body")));
         }
 
         if (direct)
         {
-            statements.Add(new VariableDeclarationStatementNode(new("payload"), TypeOf("Variant"), value));
-            value = Id("payload");
-            ExpressionNode invalid = new BinaryExpressionNode(Invoke(modelScript(model!), "from_dict", value),
-                BinaryOperator.Equal, Null());
-            if (!RequiresValue(request))
-                invalid = new BinaryExpressionNode(BodyPresent(), BinaryOperator.LogicalAnd, invalid);
-            statements.Add(new IfStatementNode(invalid, new BlockNode([Reject()])));
+            var decoded = Invoke(modelScript(model!), "from_dict", payload, Id("validation"), Str("request.body"));
+            prepare.Add(new IfStatementNode(new BinaryExpressionNode(decoded, BinaryOperator.Equal, Null()),
+                new BlockNode([Reject()])));
         }
         else if (generateModels || target is null || document.EnumNames.Contains(target))
         {
-            ValidateValue(request, value, statements);
+            ValidateValue(request, payload, prepare);
         }
-        return value;
+
+        if (GDScriptFormAstBuilder.IsForm(request))
+            GDScriptFormAstBuilder.Prepare(request, payload, document, prepare);
+
+        statements.Add(new VariableDeclarationStatementNode(new("payload"), TypeOf("Variant"), Null()));
+        if (RequiresValue(request))
+            statements.AddRange(prepare);
+        else
+        {
+            // A nullable JSON body can be mandatory even when its value is null.
+            var explicitNull = request.IsRequired && !GDScriptFormAstBuilder.IsForm(request)
+                ? new BlockNode([Assign(payload, Invoke(Str("null"), "to_utf8_buffer"))]) : null;
+            statements.Add(new IfStatementNode(BodyPresent(), new BlockNode(prepare), explicitNull));
+        }
+        return payload;
     }
 
     /// <summary>Validates an independent local so conversion never replaces the outgoing JSON with a model.</summary>
@@ -84,33 +94,15 @@ internal sealed class GodotRequestBodyAstBuilder(
     /// <param name="statements">The statements preceding the transport call.</param>
     private void ValidateValue(IrRequestBody request, ExpressionNode value, List<StatementNode> statements)
     {
-        if (json.DecodeInPlace(request.Type, Id("_checked_payload"), [Reject()]) is not { } check)
+        if (json.DecodeInPlace(request.Type, Id("_checked_payload"), [Reject()], Str("request.body")) is not { } check)
             return;
-
-        StatementNode[] validation = [
-            new VariableDeclarationStatementNode(new("_checked_payload"), TypeOf("Variant"), value),
-            .. check.Statements
-        ];
-        if (RequiresValue(request))
-            statements.AddRange(validation);
-        else
-            statements.Add(new IfStatementNode(BodyPresent(), new BlockNode(validation)));
+        statements.Add(new VariableDeclarationStatementNode(new("_checked_payload"), TypeOf("Variant"), value));
+        statements.AddRange(check.Statements);
     }
-
-    /// <summary>Returns the client's common request error without entering the HTTP transport.</summary>
-    /// <returns>An early return statement for the direct method.</returns>
-    private static ReturnStatementNode Reject() => new(Call("_invalid_request"));
 
     /// <summary>Tests for a caller-provided value without treating zero or false as absent.</summary>
     /// <returns>The non-null check used by optional wire representations.</returns>
-    private static BinaryExpressionNode BodyPresent() => new(Id("body"), BinaryOperator.NotEqual, Null());
-
-    /// <summary>Selects the payload or media type according to body presence.</summary>
-    /// <param name="value">The expression for a supplied value.</param>
-    /// <param name="fallback">The representation of a null argument.</param>
-    /// <returns>A conditional that only evaluates the selected branch.</returns>
-    public static ConditionalExpressionNode IfBodyPresent(ExpressionNode value, ExpressionNode fallback) =>
-        new(BodyPresent(), value, fallback);
+    public static BinaryExpressionNode BodyPresent() => new(Id("body"), BinaryOperator.NotEqual, Null());
 
     /// <summary>Distinguishes a mandatory non-null argument from an optional or nullable request.</summary>
     /// <param name="request">The declared body schema and presence flag.</param>

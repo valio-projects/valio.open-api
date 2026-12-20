@@ -81,6 +81,7 @@ func _test_forms() -> void:
 	var reply := await _client.request(HTTPClient.METHOD_POST, path, query, {}, encoded)
 	_check(reply.ok and _received.back().line == "POST /v1/form/a%2Cb,c%2Fd?tag=one%20two,three%2Cfour HTTP/1.1",
 			"delimited arrays escape individual path and query items")
+	_check(reply.validation.ok and reply.validation.issues.is_empty(), "clean successful form response")
 	_check(_received.back().headers.has("Content-Type: application/x-www-form-urlencoded")
 			and _received.back().body == "key+name=a+b&key+name=a%2Bb".to_ascii_buffer(), "URL-encoded form on wire")
 	var binary := PackedByteArray([0, 7, 255, 0])
@@ -106,6 +107,7 @@ func _test_forms() -> void:
 	file.filename = "invalid\r\nname"
 	reply = await _client.request(HTTPClient.METHOD_POST, "/echo", {}, {}, form)
 	_check(reply.error == "INVALID_REQUEST" and _received.size() == count, "invalid multipart metadata never sent")
+	_issue(reply, "request.body.upload.filename", "INVALID_FILENAME")
 
 
 func _test_responses() -> void:
@@ -118,21 +120,27 @@ func _test_responses() -> void:
 	response = await _client.request(HTTPClient.METHOD_GET, "/error")
 	_check(not response.ok and response.status == 422 and response.error == "HTTP_ERROR"
 			and response.data is Dictionary and response.data.get("detail") == "failure", "problem+json error")
+	_check(response.validation.ok, "ordinary HTTP rejection preserves valid error payload")
 	response = await _client.request(HTTPClient.METHOD_GET, "/bad")
 	_check(not response.ok and response.status == 200 and response.error == "INVALID_RESPONSE"
 			and response.raw == "{".to_utf8_buffer(), "invalid JSON")
+	_issue(response, "response.body", "INVALID_JSON")
 	response = await _client.request(HTTPClient.METHOD_GET, "/truncated")
 	_check(not response.ok and response.error == "INVALID_RESPONSE", "reject a valid prefix truncated by NUL")
+	_issue(response, "response.body", "INVALID_UTF8")
 	response = await _client.request(HTTPClient.METHOD_GET, "/server-error")
 	_check(not response.ok and response.error == "HTTP_ERROR" and response.status == 500,
 			"preserve HTTP failure when JSON is malformed")
+	_issue(response, "response.body", "INVALID_JSON")
 	response = await _client.request(HTTPClient.METHOD_GET, "/disconnect")
 	_check(not response.ok and response.status == 0 and response.error == "NETWORK", "disconnect before headers")
+	_issue(response, "transport.connection", "NETWORK")
 	response = await _client.request(HTTPClient.METHOD_GET, "/redirect")
 	_check(not response.ok and response.error == "HTTP_ERROR" and response.status == 302, "redirect disabled")
 	_client.body_size_limit = 2
 	response = await _client.request(HTTPClient.METHOD_GET, "/array")
 	_check(not response.ok and response.error == "BODY_TOO_LARGE", "body limit")
+	_issue(response, "response.body", "BODY_TOO_LARGE")
 	_client.body_size_limit = 4194304
 	_client.timeout = 0.1
 	paused = true
@@ -141,6 +149,7 @@ func _test_responses() -> void:
 	Engine.time_scale = 1.0
 	paused = false
 	_check(not response.ok and response.error == "TIMEOUT" and response.status == 0, "real-time timeout while paused")
+	_issue(response, "transport.timeout", "TIMEOUT")
 	_client.timeout = 2.0
 
 
@@ -148,24 +157,39 @@ func _test_validation() -> void:
 	var count := _received.size()
 	var response := await _client.request(HTTPClient.METHOD_GET, "//invalid")
 	_check(response.error == "INVALID_REQUEST", "invalid path")
+	_issue(response, "request.path", "INVALID_PATH")
 	response = await _client.request(HTTPClient.METHOD_GET, "/a", {"invalid": {}})
 	_check(response.error == "INVALID_REQUEST", "nested query")
+	_issue(response, "request.query.invalid", "TYPE_MISMATCH")
+	response = await _client.request(HTTPClient.METHOD_GET, "/a", {"filter.name": [1, {"private": "credential"}]})
+	_issue(response, 'request.query["filter.name"][1]', "TYPE_MISMATCH")
 	response = await _client.request(HTTPClient.METHOD_GET, "/a", {}, {"X-Invalid": "a\r\nb"})
 	_check(response.error == "INVALID_REQUEST", "invalid header")
+	_issue(response, 'request.headers["X-Invalid"]', "INVALID_HEADER_VALUE")
+	response = await _client.request(HTTPClient.METHOD_GET, "/a", {}, {"private\r\nheader": "credential"})
+	_issue(response, "request.headers", "INVALID_HEADER_NAME")
+	_client.headers["Host"] = "private"
+	response = await _client.request(HTTPClient.METHOD_GET, "/a")
+	_client.headers.erase("Host")
+	_issue(response, "transport.headers.Host", "RESERVED_HEADER")
 	response = await _client.request(HTTPClient.METHOD_POST, "/a", {}, {}, {"invalid": INF})
 	_check(response.error == "INVALID_REQUEST", "non-finite JSON")
+	_issue(response, "request.body", "INVALID_JSON_VALUE")
 	var saved := _client.base_url
 	_client.base_url = "http://user:pass@127.0.0.1"
 	response = await _client.request(HTTPClient.METHOD_GET, "/a")
 	_client.base_url = saved
 	_check(response.error == "INVALID_REQUEST", "invalid base URL")
+	_issue(response, "transport.base_url", "INVALID_URL")
 	_client.timeout = -1
 	response = await _client.request(HTTPClient.METHOD_GET, "/a")
 	_check(response.error == "INVALID_REQUEST", "invalid timeout")
+	_issue(response, "transport.timeout", "OUT_OF_RANGE")
 	_client.timeout = 2.0
 	_client.before_request(func(): pass)
 	response = await _client.request(HTTPClient.METHOD_GET, "/a")
 	_check(response.error == "INVALID_REQUEST", "misconfigured middleware blocks the request")
+	_issue(response, "transport.before_request", "INVALID_HANDLER")
 	_client.clear_handlers()
 	_check(_received.size() == count, "invalid requests never sent")
 
@@ -267,6 +291,7 @@ func _test_authentication() -> void:
 	count = _received.size()
 	reply = await _client.request(HTTPClient.METHOD_GET, "/private")
 	_check(reply.error == "INVALID_REQUEST" and _received.size() == count, "invalid token never sent")
+	_issue(reply, "transport.bearer_token_provider", "INVALID_TOKEN")
 	_client.bearer_token_provider = func() -> String:
 		await process_frame
 		return "example"
@@ -366,6 +391,14 @@ func _collect_typed(source: Transport.Request, results: Array[Transport.Response
 
 func _collect(results: Array[Transport.Response]) -> void:
 	results.append(await _client.request(HTTPClient.METHOD_GET, "/wait"))
+
+
+func _issue(reply: Transport.Response, path: String, reason: String) -> void:
+	var validation: Transport.Validation = reply.validation
+	_check(not validation.ok and validation.issues.size() == 1 and validation.issues[0].path == path
+			and validation.issues[0].code == reason and validation.value == null and not validation.has_payload
+			and not validation.issues[0].expected.contains("private") and not validation.issues[0].expected.contains("credential"),
+			"safe diagnostic for " + path)
 
 
 func _check(condition: bool, label: String) -> void:

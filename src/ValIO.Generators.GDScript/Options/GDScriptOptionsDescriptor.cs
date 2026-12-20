@@ -24,7 +24,7 @@ public sealed class GDScriptOptionsDescriptor : IGeneratorOptionsDescriptor
                 else
                     contracts = value.GetBoolean();
             }
-            else if (key.ToLowerInvariant() is not ("stack" or "transport" or "transportpath"))
+            else if (key.ToLowerInvariant() is not ("stack" or "transport" or "transportpath" or "validationpath"))
                 issues.Add($"Unsupported GDScript option '{key}'.");
             else if (value.ValueKind != JsonValueKind.String || !values.TryAdd(key, value.GetString()!.Trim()))
                 issues.Add($"Expected a single string for '{key}'.");
@@ -35,6 +35,7 @@ public sealed class GDScriptOptionsDescriptor : IGeneratorOptionsDescriptor
             Stack = values.GetValueOrDefault("stack", "godot").ToLowerInvariant(),
             Transport = values.GetValueOrDefault("transport", "httprequest").ToLowerInvariant(),
             TransportPath = values.GetValueOrDefault("transportPath", GDScriptGenerationOptions.DefaultTransportPath),
+            ValidationPath = values.GetValueOrDefault("validationPath", GDScriptGenerationOptions.DefaultValidationPath),
             GenerateContracts = contracts ?? true
         };
     }
@@ -49,11 +50,13 @@ public sealed class GDScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         var errors = new List<string>();
         if (config.Stack != "godot") errors.Add("GDScript requires the godot stack.");
         if (config.Transport != "httprequest") errors.Add("Godot requires the httprequest adapter.");
-        var path = config.TransportPath;
-        if (!path.StartsWith("res://", StringComparison.Ordinal) || !path.EndsWith(".gd", StringComparison.Ordinal) ||
-            path[6..].Split('/').Any(s => s is "" or "." or ".." or ".gd" ||
-                s.Any(c => char.IsControl(c) || c is ':' or '"' or '\\' or '#' or '?')))
-            errors.Add("transportPath must be a res:// path to a GDScript file inside the project.");
+        foreach (var (key, path) in new[] { ("transportPath", config.TransportPath), ("validationPath", config.ValidationPath) })
+        {
+            if (!path.StartsWith("res://", StringComparison.Ordinal) || !path.EndsWith(".gd", StringComparison.Ordinal) ||
+                path[6..].Split('/').Any(s => s is "" or "." or ".." or ".gd" ||
+                    s.Any(c => char.IsControl(c) || c is ':' or '"' or '\\' or '#' or '?')))
+                errors.Add($"{key} must be a res:// path to a GDScript file inside the project.");
+        }
         return errors;
     }
 
@@ -67,6 +70,8 @@ public sealed class GDScriptOptionsDescriptor : IGeneratorOptionsDescriptor
             [new("httprequest", "Godot HTTPRequest")], Group: "Client"),
         new("transportPath", "Project-local runtime script preloaded by the client.",
             GDScriptGenerationOptions.DefaultTransportPath, false, Group: "Client"),
+        new("validationPath", "Diagnostic result script shared by models and the HTTP transport.",
+            GDScriptGenerationOptions.DefaultValidationPath, false, Group: "Client"),
         new("generateContracts", "Emit separate typed requests, parameters and responses for operations.",
             "true", false, OptionKind.Bool, Group: "Client")
     ];

@@ -49,6 +49,7 @@ func _copy(reply: Response) -> Response:
 	var copy := Response.new(reply.error)
 	copy.status = reply.status
 	copy.ok = reply.ok
+	copy.validation.merge(reply.validation)
 	copy.headers = reply.headers.duplicate()
 	copy.raw = reply.raw.duplicate()
 	if reply.data is Dictionary or reply.data is Array or reply.data is PackedByteArray:

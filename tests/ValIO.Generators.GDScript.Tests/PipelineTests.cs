@@ -116,6 +116,14 @@ public sealed class PipelineTests
     public Task TypedValuesRoundTripInGodot() =>
         RunProjectAsync(RequireGodot(), "values_test.gd", "VALIO_VALUES_OK", [("values", "GDScript/values.json")]);
 
+    /// <summary>Loads pure models and their diagnostic runtime in an isolated headless editor.</summary>
+    /// <returns>A task that completes after the editor plugin has exercised the models.</returns>
+    /// <exception cref="IgnoreException">No Godot executable is configured or available on PATH.</exception>
+    [Test]
+    [Category("NativeIntegration")]
+    public Task EditorPluginCanUseGeneratedModels() =>
+        RunProjectAsync(RequireGodot(), "editor_test.gd", "VALIO_EDITOR_OK", [("values", "GDScript/values.json")], editor: true);
+
     /// <summary>Verifies union decoding and serialization in the actual GDScript runtime.</summary>
     /// <returns>A task that completes once the union consumer exits.</returns>
     /// <exception cref="IgnoreException">No Godot executable is configured or available on PATH.</exception>
@@ -220,10 +228,11 @@ public sealed class PipelineTests
     /// <param name="marker">The message emitted only after all consumer checks pass.</param>
     /// <param name="packages">Each target folder paired with the OpenAPI fixture used to generate it.</param>
     /// <param name="serverUrl">An optional loopback address passed to the consumer.</param>
+    /// <param name="editor">Run the consumer as an EditorPlugin instead of a game script.</param>
     /// <returns>A task that completes after executing the generated scripts and removing the project.</returns>
     /// <exception cref="IOException">A test resource cannot be copied or removed.</exception>
     private static async Task RunProjectAsync(string godot, string script, string marker,
-        (string Folder, string Fixture)[] packages, string? serverUrl = null)
+        (string Folder, string Fixture)[] packages, string? serverUrl = null, bool editor = false)
     {
         var project = Directory.CreateTempSubdirectory("valio-godot-");
         try
@@ -238,8 +247,17 @@ public sealed class PipelineTests
             var destination = project.CreateSubdirectory(addon);
             foreach (var file in Directory.EnumerateFiles(Path.Combine(AppContext.BaseDirectory, addon), "*.gd"))
                 File.Copy(file, Path.Combine(destination.FullName, Path.GetFileName(file)));
-            File.Copy(Path.Combine(AppContext.BaseDirectory, "Runtime", script), Path.Combine(project.FullName, script));
-            await RunGodotAsync(godot, project.FullName, script, marker, serverUrl);
+            var consumer = project.FullName;
+            if (editor)
+            {
+                consumer = project.CreateSubdirectory("addons/check").FullName;
+                await File.AppendAllTextAsync(Path.Combine(project.FullName, "project.godot"),
+                    "[editor_plugins]\nenabled=PackedStringArray(\"res://addons/check/plugin.cfg\")\n");
+                await File.WriteAllTextAsync(Path.Combine(consumer, "plugin.cfg"),
+                    $"[plugin]\nname=\"Check\"\ndescription=\"Model test\"\nauthor=\"ValIO\"\nversion=\"1\"\nscript=\"{script}\"\n");
+            }
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "Runtime", script), Path.Combine(consumer, script));
+            await RunGodotAsync(godot, project.FullName, script, marker, serverUrl, editor);
         }
         finally
         {
@@ -297,9 +315,11 @@ public sealed class PipelineTests
     /// <param name="script">The project-relative path to the consumer.</param>
     /// <param name="marker">The success message expected from the consumer.</param>
     /// <param name="serverUrl">An optional local address supplied through Godot's user arguments.</param>
+    /// <param name="editor">Whether the project loads the consumer as an editor plugin.</param>
     /// <returns>A task that completes when the consumer reaches its success marker.</returns>
     /// <exception cref="System.ComponentModel.Win32Exception">The selected executable cannot be started.</exception>
-    private static async Task RunGodotAsync(string executable, string directory, string script, string marker, string? serverUrl)
+    private static async Task RunGodotAsync(string executable, string directory, string script, string marker, string? serverUrl,
+        bool editor)
     {
         var start = new ProcessStartInfo(executable)
         {
@@ -308,8 +328,15 @@ public sealed class PipelineTests
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            ArgumentList = { "--headless", "--max-fps", "120", "--quit-after", "1200", "--script", "res://" + script },
+            ArgumentList = { "--headless", "--max-fps", "120", "--quit-after", editor ? "180" : "1200" },
         };
+        if (editor)
+            start.ArgumentList.Add("--editor");
+        else
+        {
+            start.ArgumentList.Add("--script");
+            start.ArgumentList.Add("res://" + script);
+        }
         if (serverUrl is not null)
         {
             start.ArgumentList.Add("--");

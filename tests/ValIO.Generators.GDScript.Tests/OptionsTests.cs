@@ -19,6 +19,7 @@ public sealed class OptionsTests
             ["stack"] = JsonSerializer.SerializeToElement("Godot"),
             ["transport"] = JsonSerializer.SerializeToElement("HTTPRequest"),
             ["transportPath"] = JsonSerializer.SerializeToElement("res://Network/Adapter.gd"),
+            ["validationPath"] = JsonSerializer.SerializeToElement("res://Network/Validation.gd"),
             ["generateContracts"] = JsonSerializer.SerializeToElement(false),
         }, out var errors);
 
@@ -26,6 +27,7 @@ public sealed class OptionsTests
         var parsed = options.Should().BeOfType<GDScriptGenerationOptions>().Subject;
         descriptor.ValidateOptions(parsed).Should().BeEmpty();
         parsed.TransportPath.Should().Be("res://Network/Adapter.gd");
+        parsed.ValidationPath.Should().Be("res://Network/Validation.gd");
         parsed.GenerateContracts.Should().BeFalse();
         new GDScriptGenerationOptions().GenerateContracts.Should().BeTrue();
     }
@@ -58,5 +60,7 @@ public sealed class OptionsTests
         var descriptor = new GDScriptGeneratorPlugin().OptionsDescriptor;
         var errors = descriptor.ValidateOptions(new GDScriptGenerationOptions { TransportPath = path });
         errors.Should().ContainSingle().Which.Should().Contain("transportPath");
+        descriptor.ValidateOptions(new GDScriptGenerationOptions { ValidationPath = path })
+            .Should().ContainSingle().Which.Should().Contain("validationPath");
     }
 }

@@ -34,7 +34,7 @@ internal sealed class GDScriptEnumAstBuilder(INamingConverter naming)
         return new GDScriptFileNode(constants,
             documentation: new CommentNode(string.IsNullOrWhiteSpace(enumeration.Description)
                 ? $"Wire values for {enumeration.Name}."
-                : enumeration.Description));
+                : enumeration.Description), isTool: true);
     }
 
     /// <summary>Shares the exact enum representation with model readers.</summary>

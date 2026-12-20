@@ -84,26 +84,46 @@ func _parameters() -> void:
 
 func _invalid_input() -> void:
 	var bytes := PackedByteArray([123, 10])
-	var rejected := [
-		Form.new({}, true, {"file": Form.FileField.new(true, false)}),
-		Form.new({"file": "text"}, true, {"file": Form.FileField.new(true, false)}),
-		Form.new({"file": bytes}, true, {"file": Form.FileField.new(false, true)}),
-		Form.new({"file": [bytes, "text"]}, true, {"file": Form.FileField.new(true, true)}),
-		Form.new({"file": bytes}), Form.new({"nested": [["x"]]}), Form.new({"bad": NAN}),
-		Form.new({"bad\r\nX-Injected: 1": "text"}, true),
-		Form.new({"bad\"name": "text"}, true),
-		Form.new({"doc": Form.File.new("../name", bytes)}, true),
-		Form.new({"doc": Form.File.new("a\r\nX-Injected: 1", bytes)}, true),
-		Form.new({"doc": Form.File.new("a", bytes, "text/plain\nX-Injected: 1")}, true),
-		Form.new({"bad": {"nested": INF}}, true)
-	]
-	for form in rejected:
-		var request := Request.new(HTTPClient.METHOD_POST, "/send", {}, {}, form)
-		_check(Codec.encode(request, BASE_URL, {}, "") == null, "reject malformed form")
-	for request in [
-		Request.new(HTTPClient.METHOD_GET, "/a", {}, {"X-Bad": ["ok", "bad\r\nInjected: 1"]}),
-		Request.new(HTTPClient.METHOD_GET, "/a", {"q": QueryList.new(["x"], "&other=")}),
-		Request.new(HTTPClient.METHOD_GET, "/a", {"q": QueryList.new([INF], ",")}),
-		Request.new(HTTPClient.METHOD_GET, "/a/" + Transport.encode_path_segment([{}]))
-	]:
-		_check(Codec.encode(request, BASE_URL, {}, "") == null, "reject invalid HTTP parameter")
+	var single := {"file": Form.FileField.new(true, false)}
+	var multiple := {"file": Form.FileField.new(true, true)}
+	_reject_form(Form.new({}, true, single), "request.body.file", "REQUIRED")
+	_reject_form(Form.new({"file": "text"}, true, single), "request.body.file", "TYPE_MISMATCH")
+	_reject_form(Form.new({"file": bytes}, true, multiple), "request.body.file", "TYPE_MISMATCH")
+	_reject_form(Form.new({"file": [bytes, "text"]}, true, multiple), "request.body.file[1]", "TYPE_MISMATCH")
+	_reject_form(Form.new({"file": bytes}), "request.body.file", "TYPE_MISMATCH")
+	_reject_form(Form.new({"nested": [["x"]]}), "request.body.nested[0]", "TYPE_MISMATCH")
+	_reject_form(Form.new({"bad": NAN}), "request.body.bad", "TYPE_MISMATCH")
+	_reject_form(Form.new({"bad\r\nX-Injected: 1": "text"}, true), "request.body", "INVALID_FIELD_NAME")
+	_reject_form(Form.new({"bad\"name": "text"}, true), "request.body", "INVALID_FIELD_NAME")
+	_reject_form(Form.new({"doc": Form.File.new("../name", bytes)}, true),
+			"request.body.doc.filename", "INVALID_FILENAME")
+	_reject_form(Form.new({"doc": Form.File.new("a\r\nX-Injected: 1", bytes)}, true),
+			"request.body.doc.filename", "INVALID_FILENAME")
+	_reject_form(Form.new({"doc": Form.File.new("a", bytes, "text/plain\nX-Injected: 1")}, true),
+			"request.body.doc.content_type", "INVALID_CONTENT_TYPE")
+	_reject_form(Form.new({"bad": {"nested": INF}}, true), "request.body.bad", "TYPE_MISMATCH")
+	_reject(Request.new(HTTPClient.METHOD_GET, "/a", {}, {"X-Bad": ["ok", "bad\r\nInjected: 1"]}),
+			'request.headers["X-Bad"]', "INVALID_HEADER_VALUE")
+	_reject(Request.new(HTTPClient.METHOD_GET, "/a", {"q": QueryList.new(["x"], "&other=")}),
+			"request.query.q", "INVALID_QUERY_LIST")
+	_reject(Request.new(HTTPClient.METHOD_GET, "/a", {"q": QueryList.new([INF], ",")}),
+			"request.query.q[0]", "TYPE_MISMATCH")
+	_reject(Request.new(HTTPClient.METHOD_GET, "/a/" + Transport.encode_path_segment([{}])),
+			"request.path", "INVALID_PATH")
+
+
+func _reject_form(form: Form, path: String, code: String) -> void:
+	_reject(Request.new(HTTPClient.METHOD_POST, "/send", {}, {}, form), path, code)
+
+
+func _reject(request: Request, path: String, code: String) -> void:
+	var validation := Transport.Validation.new()
+	_check(Codec.encode(request, BASE_URL, {}, "", validation) == null, "reject malformed " + path)
+	_check(not validation.ok, "diagnostics mark rejected " + path)
+	_check(validation.issues.size() == 1, "one issue at " + path)
+	if validation.issues.is_empty():
+		return
+	var issue := validation.issues[0]
+	_check(issue.path == path, "expected " + path + " but got " + issue.path)
+	_check(issue.code == code, "expected " + code + " but got " + issue.code)
+	_check(not issue.expected.contains("Injected"), "do not log rejected values")

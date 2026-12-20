@@ -2,6 +2,7 @@ extends RefCounted
 ## HTTP values shared by the client, middleware and wire codec.
 
 const Form := preload("valio_form.gd")
+const Validation := preload("valio_validation.gd")
 
 ## A typed call. Middleware operates on a private copy for each send.
 class Request extends RefCounted:
@@ -48,10 +49,14 @@ class Response extends RefCounted:
 	var data: Variant
 	## Stable error code without request or response content. Empty on success.
 	var error := ""
+	## Structural issues for this call only. Generated clients may add model diagnostics.
+	var validation: Validation = Validation.new()
 	## Original response bytes before JSON decoding.
 	var raw := PackedByteArray()
 	## Response headers in wire order, preserving repeated names.
 	var headers := PackedStringArray()
 
-	func _init(code := "") -> void:
+	func _init(code := "", path := "", reason := "", expected := "") -> void:
 		error = code
+		if not path.is_empty():
+			validation.add(path, reason if not reason.is_empty() else code, expected)
