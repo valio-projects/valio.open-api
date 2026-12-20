@@ -104,6 +104,7 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
                 errorList.Add("Option 'exactJsonNumbers' must be a boolean");
         }
 
+        opts.DetailedValidation = ReadBoolean(rawOptions, "detailedValidation", errorList);
         opts.ThrowOnResponseParseError = ReadBoolean(rawOptions, "throwOnResponseParseError", errorList);
         opts.EmitResponseParseErrorHook = ReadBoolean(rawOptions, "emitResponseParseErrorHook", errorList);
 
@@ -261,6 +262,8 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         new(Name: "exactJsonNumbers", Description: "Preserve decimal and int64 JSON numbers with lossless-json. Requires Zod 4.",
             DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
         new(Name: "includeResponseHeaders", Description: "Expose received headers on typed Axios, Fetch, and Next.js results using lowercase names.",
+            DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
+        new(Name: "detailedValidation", Description: "Report safe request and response validation issues. Defaults to Zod 4 when validation is unspecified.",
             DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
         new(Name: "throwOnResponseParseError", Description: "Throw a diagnostic error when Axios, Fetch, or Next.js cannot decode a typed HTTP failure.",
             DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),

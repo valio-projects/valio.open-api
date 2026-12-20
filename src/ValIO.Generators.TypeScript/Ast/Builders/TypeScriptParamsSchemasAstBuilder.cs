@@ -87,7 +87,9 @@ public sealed class TypeScriptParamsSchemasAstBuilder : AstBuilderBase
         var hasRoute = operation.PathParameters.Count > 0;
         var hasQuery = operation.QueryParameters.Count > 0;
         var hasHeaders = operation.HeaderParameters.Count > 0;
-        if (!hasRoute && !hasQuery && !hasHeaders)
+        var bodyType = _validation.DetailedValidation && operation.RequestBody is { } body && ValidationTypes.IsValidatable(body.Type)
+            ? body.Type : null;
+        if (!hasRoute && !hasQuery && !hasHeaders && bodyType == null)
             return null;
 
 
@@ -140,11 +142,27 @@ public sealed class TypeScriptParamsSchemasAstBuilder : AstBuilderBase
 
         var paramTypes = operation.PathParameters.Concat(operation.QueryParameters).Concat(operation.HeaderParameters)
             .Select(p => p.Type).ToList();
+        if (_validation.DetailedValidation)
+        {
+            annotatedInterfaces.Add($"{opPascal}Params");
+            declarations.Add(TypeScriptClientValidation.Preflight(_validation, operation, opPascal));
+            if (bodyType != null && ValidationTypes.NeedsConstructedSchema(bodyType))
+                paramTypes.Add(bodyType);
+        }
         var fileBase = _namingConverter.ToCamelCase(operation.OriginalMethodName);
         var imports = BuildImports(paramTypes, fileOrganization, annotatedInterfaces, fileBase, constraintConstNames,
-            hasGroupSchemas: hasQuery || hasRoute);
-        if (hasHeaders)
+            hasGroupSchemas: hasQuery || hasRoute, bodyModel: bodyType as IrModelReference);
+        if (hasHeaders || _validation.DetailedValidation)
         {
+            if (_validation.DetailedValidation)
+            {
+                var helpers = new List<string>();
+                if (hasRoute || hasQuery || bodyType != null)
+                    helpers.Add("validateValio");
+                if (hasHeaders)
+                    helpers.Add("validateValioHeaders");
+                imports.Add(TypeScriptClientValidation.Import(fileOrganization, helpers.ToArray()));
+            }
             foreach (var import in _validation.RuntimeImports([], hasParams: true, hasNamedSchemaParse: false))
                 if (!imports.Any(existing => existing.From == import.From && !existing.IsTypeOnly))
                     imports.Add(import);
@@ -155,7 +173,7 @@ public sealed class TypeScriptParamsSchemasAstBuilder : AstBuilderBase
             fileDocumentation: TypeScriptDoc.FileHeader(
                 $"{fileBase}.params.schema.ts",
                 $"{fileBase}.params.schema",
-                hasHeaders ? $"Parameter validation for {operation.MethodName}."
+                hasHeaders || _validation.DetailedValidation ? $"Parameter validation for {operation.MethodName}."
                     : $"Route/query parameter validation schemas for {operation.MethodName}."));
     }
 
@@ -182,6 +200,7 @@ public sealed class TypeScriptParamsSchemasAstBuilder : AstBuilderBase
     /// <param name="fileBase">The operation's file name stem.</param>
     /// <param name="constraintConstNames">The constraint constants used by parameter schemas.</param>
     /// <param name="hasGroupSchemas">Whether schema annotations can reference validator types.</param>
+    /// <param name="bodyModel">The preflight's model schema when the body is a named reference.</param>
     /// <returns>Imports required by the schema declarations.</returns>
     private List<ImportNode> BuildImports(
         IReadOnlyList<IrType> paramTypes,
@@ -189,7 +208,8 @@ public sealed class TypeScriptParamsSchemasAstBuilder : AstBuilderBase
         SortedSet<string> annotatedInterfaces,
         string fileBase,
         List<string> constraintConstNames,
-        bool hasGroupSchemas)
+        bool hasGroupSchemas,
+        IrModelReference? bodyModel)
     {
         var imports = new List<ImportNode>();
         imports.AddRange(_validation.SchemaDefinitionImports(paramTypes)
@@ -233,6 +253,8 @@ public sealed class TypeScriptParamsSchemasAstBuilder : AstBuilderBase
                 kind: ImportKind.Named));
         }
         var modelNames = new HashSet<string>(StringComparer.Ordinal);
+        if (bodyModel != null)
+            modelNames.Add(bodyModel.ModelName);
         foreach (var type in paramTypes)
             ValidationTypes.CollectModelSchemaNames(type, modelNames);
 

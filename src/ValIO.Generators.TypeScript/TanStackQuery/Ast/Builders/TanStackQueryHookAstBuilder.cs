@@ -7,6 +7,7 @@ using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
+using ValIO.Core.Models;
 using ValIO.Generators.TypeScript.Ast.Builders;
 using ValIO.Generators.TypeScript.Ast.JsDoc;
 using ValIO.Generators.TypeScript.Ast.Nodes;
@@ -30,6 +31,10 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     private readonly TypeScriptCursorPaginationOptions? _pagination;
     /// <summary>The fixed safe error message used before configured query failures enter the cache.</summary>
     private readonly string? _queryErrorMessage;
+    /// <summary>Whether to keep structural validation failures through query policies and prefetch.</summary>
+    private readonly bool _detailedValidation;
+    /// <summary>The output paths used by diagnostics imports.</summary>
+    private readonly FileOrganization? _fileOrganization;
 
     /// <summary>
     /// The configured result-unwrap function, or <see langword="null"/> when the hooks pass the client's result
@@ -51,6 +56,8 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     /// <see cref="TypeScriptTanStackOptions.ResultUnwrapName"/> are set the hooks resolve to the success body; otherwise
     /// the output is identical to a builder created without this argument.
     /// </param>
+    /// <param name="detailedValidation">Whether validation failures are safe to propagate through query policies.</param>
+    /// <param name="fileOrganization">The output paths used for runtime imports.</param>
     /// <exception cref="ArgumentNullException">A required context or collaborator is null.</exception>
     public TanStackQueryHookAstBuilder(IrDocumentContext documentContext,
         INamingConverter namingConverter,
@@ -60,7 +67,9 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         string? resultPrefix = null,
         TypeScriptCursorPaginationOptions? pagination = null,
         string? queryErrorMessage = null,
-        TypeScriptTanStackOptions? tanStackOptions = null)
+        TypeScriptTanStackOptions? tanStackOptions = null,
+        bool detailedValidation = false,
+        FileOrganization? fileOrganization = null)
         : base(documentContext)
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
@@ -70,6 +79,8 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         _resultsBuilder = new TypeScriptResultsAstBuilder(documentContext, namingConverter, typeBuilder, resultSuffix, resultPrefix);
         _pagination = pagination;
         _queryErrorMessage = queryErrorMessage;
+        _detailedValidation = detailedValidation;
+        _fileOrganization = fileOrganization;
         _typeBuilder = new TanStackQueryTypeBuilder(namingConverter, _hookUsesAxios, pagination != null);
         _resultUnwrap = ResultUnwrap.From(tanStackOptions);
     }
@@ -101,8 +112,12 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     }
 
     /// <summary>
-    /// Строит SourceFileNode для hook-файла операции.
+    /// Builds the React hook module for one client operation.
     /// </summary>
+    /// <param name="operation">The operation to wrap.</param>
+    /// <param name="operationFileName">The client module file name stem.</param>
+    /// <param name="isMutation">Whether the operation mutates data.</param>
+    /// <returns>The query or mutation module.</returns>
     public SourceFileNode BuildHookSourceFile(
         IrOperation operation,
         string operationFileName,
@@ -120,6 +135,9 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         var resultShape = BuildResultShape(operation, hookBaseName, resultTypeName, isMutation);
 
         var imports = BuildImports(operation, operationFileName, hookBaseName, hasParams, paramsTypeName, resultTypeName, isMutation, _clientSuffix, _hookUsesAxios, resultShape.Unwrap);
+        if (_detailedValidation && !isMutation)
+            imports = [.. imports, TypeScriptClientValidation.Import(_fileOrganization,
+                _queryErrorMessage == null ? ["valioPrefetchFailure"] : ["valioPrefetchFailure", "valioQueryFailure"])];
         var declarations = isMutation
             ? BuildMutationDeclarations(operation, hookBaseName, hasParams, paramsTypeName, resultTypeName, resultShape, variablesType)
             : BuildQueryDeclarations(operation, hookBaseName, paramsTypeName, hasParams, resultTypeName, resultShape);
@@ -520,7 +538,7 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         var queryFnArrow = _queryErrorMessage == null
             ? new ArrowFunctionExpressionNode(queryParameters, resultShape.FinishClientCall(queryFnExpr))
             : new ArrowFunctionExpressionNode(queryParameters,
-                TanStackQueryErrorPolicyBuilder.BuildBody(queryFnExpr, _queryErrorMessage, resultShape.FinishClientCall), isAsync: true);
+                TanStackQueryErrorPolicyBuilder.BuildBody(queryFnExpr, _queryErrorMessage, resultShape.FinishClientCall, _detailedValidation), isAsync: true);
 
         // The transport uses the generated query function. An explicit query key overrides the operation key.
         var returnObjProps = new List<PropertyAssignmentNode>
@@ -676,7 +694,13 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         bool isInfinite)
     {
         var queryKind = isInfinite ? "InfiniteQuery" : "Query";
-        var prefetchMethod = isInfinite ? "prefetchInfiniteQuery" : "prefetchQuery";
+        var prefetchMethod = (_detailedValidation ? "fetch" : "prefetch") + queryKind;
+        var fetch = new CallExpressionNode(
+            new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("queryClient")), new IdentifierNode(prefetchMethod)),
+            [new IdentifierExpressionNode(new IdentifierNode("queryOptions"))]);
+        if (_detailedValidation)
+            fetch = new CallExpressionNode(new MemberAccessExpressionNode(fetch, new IdentifierNode("catch")),
+                [new IdentifierExpressionNode(new IdentifierNode("valioPrefetchFailure"))]);
         var getOptsArgs = hasParams
             ? new[] { new IdentifierExpressionNode(new IdentifierNode("params")), new IdentifierExpressionNode(new IdentifierNode("options")) }.ToImmutableList()
             : new[] { new IdentifierExpressionNode(new IdentifierNode("options")) }.ToImmutableList();
@@ -687,9 +711,7 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
                 new IdentifierNode("queryOptions"),
                 BuildSelectedOptionsType(optionsResultType),
                 new CallExpressionNode(new IdentifierExpressionNode(new IdentifierNode($"get{hookBaseName}{queryKind}Options")), getOptsArgs)),
-            new ExpressionStatementNode(new AwaitExpressionNode(new CallExpressionNode(
-                new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("queryClient")), new IdentifierNode(prefetchMethod)),
-                new[] { new IdentifierExpressionNode(new IdentifierNode("queryOptions")) }.ToImmutableList()))),
+            new ExpressionStatementNode(new AwaitExpressionNode(fetch)),
             new ReturnStatementNode(new IdentifierExpressionNode(new IdentifierNode("queryClient")))
         }.ToImmutableList());
 

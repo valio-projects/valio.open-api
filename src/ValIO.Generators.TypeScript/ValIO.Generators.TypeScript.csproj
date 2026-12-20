@@ -24,6 +24,8 @@
   <ItemGroup>
     <InternalsVisibleTo Include="ValIO.Generators.TypeScript.Tests" />
     <EmbeddedResource Include="RuntimeSources/response-parse-error.ts" LogicalName="ValIO.TypeScript.response-parse-error.ts" />
+    <EmbeddedResource Include="RuntimeSources/validation.ts" LogicalName="ValIO.TypeScript.validation.ts" />
+    <EmbeddedResource Include="RuntimeSources/json-value.ts" LogicalName="ValIO.TypeScript.json-value.ts" />
   </ItemGroup>
 
 </Project>

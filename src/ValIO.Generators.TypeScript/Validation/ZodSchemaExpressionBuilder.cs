@@ -22,7 +22,8 @@ namespace ValIO.Generators.TypeScript.Validation;
 /// </summary>
 /// <param name="uuidFormat">The UUID validation mode, or the default when absent.</param>
 /// <param name="exactJsonNumbers">Whether schemas receive tokens from the lossless JSON codec.</param>
-internal sealed class ZodSchemaExpressionBuilder(string? uuidFormat = null, bool exactJsonNumbers = false)
+/// <param name="detailedValidation">Whether to require real JSON values in untyped parameter and record positions.</param>
+internal sealed class ZodSchemaExpressionBuilder(string? uuidFormat = null, bool exactJsonNumbers = false, bool detailedValidation = false)
 {
     /// <summary>The configured UUID validation mode shared by parameter and response schemas.</summary>
     private readonly string _uuidFormat = TypeScriptOptionIds.UuidFormat.Resolve(uuidFormat);
@@ -208,7 +209,7 @@ internal sealed class ZodSchemaExpressionBuilder(string? uuidFormat = null, bool
                 Call(Member(Id("z"), "instanceof"), Id("Uint8Array")),
             IrPrimitiveKind.File =>
                 Call(Member(Id("z"), "instanceof"), Id("File")),
-            IrPrimitiveKind.Any => Call(Member(Id("z"), "unknown")),
+            IrPrimitiveKind.Any => detailedValidation ? ZodJsonValue.Schema() : Call(Member(Id("z"), "unknown")),
             _ => ZodExpressionBuilder.BuildPrimitiveExpression(primitive.PrimitiveKind, useBigInt: false,
                 constraints, constraintsRef, _uuidFormat, coerceNumbers: coerce,
                 exactJsonType: exactJsonNumbers ? primitive : null).Expression

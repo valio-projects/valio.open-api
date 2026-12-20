@@ -5,6 +5,7 @@ using ValIO.Generators.TypeScript.Options;
 using ValIO.Generators.TypeScript.Zod;
 using ValIO.Generators.TypeScript.Ast.Renderers;
 using ValIO.Generators.TypeScript.Zod.Ast.Renderers;
+using ValIO.Generators.TypeScript.Validation;
 
 namespace ValIO.Generators.TypeScript.Steps;
 
@@ -30,7 +31,7 @@ public sealed class ZodSchemasStep : ICodeGenerationStep
     }
 
     /// <inheritdoc />
-    public Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
+    public async Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
     {
         var opts = context.PluginOptions as TypeScriptGenerationOptions;
         var fileOrg = context.Configuration.FileOrganization;
@@ -42,7 +43,17 @@ public sealed class ZodSchemasStep : ICodeGenerationStep
         var astBuilder = new TypeScriptAstBuilder(documentContext, _namingConverter, opts);
 
         var renderer = new ZodSchemaRenderer(documentContext, _namingConverter, astBuilder.BuildType, zodVersion: zodVersion,
-            modelsPath: modelsPath, uuidFormat: opts?.UuidFormat, exactJsonNumbers: opts?.ExactJsonNumbers == true);
+            modelsPath: modelsPath, uuidFormat: opts?.UuidFormat, exactJsonNumbers: opts?.ExactJsonNumbers == true,
+            detailedValidation: opts?.DetailedValidation == true);
+
+        if (ZodJsonValue.Enabled(opts))
+        {
+            using var resource = typeof(ZodSchemasStep).Assembly.GetManifestResourceStream("ValIO.TypeScript.json-value.ts")
+                ?? throw new InvalidOperationException("The TypeScript JSON value runtime is missing.");
+            using var reader = new StreamReader(resource);
+            TypeScriptModuleFiles.EmitSource(context, ZodJsonValue.Module + ".ts", await reader.ReadToEndAsync(ct),
+                [new("ValioJsonValue", true), new("isValioJsonValue", false)]);
+        }
 
         foreach (var model in documentContext.ModelsInDependencyOrder)
         {
@@ -56,7 +67,6 @@ public sealed class ZodSchemasStep : ICodeGenerationStep
             AddEnumSchema(context, renderer, irEnum, modelsPath, schemasPath, fileOrg.SeparateModels);
         }
 
-        return Task.CompletedTask;
     }
 
     private void AddModelSchema(

@@ -13,7 +13,7 @@ HTTP clients, validation schemas, query-wrapper hooks, and MSW mocks. Every file
 - **Mocks:** Mock Service Worker handlers.
 - **SignalR:** Typed hub invocations and subscriptions on an existing Microsoft SignalR connection.
   The client factory accepts an optional subscriber that validates event arguments and returns a cleanup function.
-- **Options:** `transports`, `validation`, `queryWrapper`, `mocks`, `enumFormat`, `resultTypeSuffix`,
+- **Options:** `transports`, `validation`, `detailedValidation`, `queryWrapper`, `mocks`, `enumFormat`, `resultTypeSuffix`,
   `uuidFormat`, custom axios instance, TanStack Query result unwrap (`tanstack.resultUnwrapPath`/`resultUnwrapName`)
   — see `Options/` and `docs-site/.../configuration/options-reference.md`.
 
@@ -35,6 +35,93 @@ in `path` and either `REQUIRED` or `INVALID_HEADER` in `code`. The error omits
 header values and the validator's underlying exception. This check covers the
 generated parameter object. Headers added through native transport options
 remain under the caller's control.
+
+## Detailed validation
+
+Set `detailedValidation` in the TypeScript generator options to enable structured
+diagnostics. The default is `false`. Enabling it selects Zod 4 when `validation`
+is omitted. Install the selected validator in the consuming project. Explicit
+`zod3`, `zod4`, `valibot` and `typebox` selections take precedence.
+
+```json
+{
+  "transports": ["axios", "fetch"],
+  "validation": "zod4",
+  "detailedValidation": true,
+  "queryWrapper": "tanstack-react",
+  "queryTransport": "fetch"
+}
+```
+
+Generated operations throw `ValioValidationError` on invalid request parameters,
+headers, bodies or schema-checked response data. The error carries `operationId`,
+`stage` (`request` or `response`), `status` (zero before dispatch) and up to 64
+`issues`. Each issue repeats this context and adds a stable `code`, an absolute
+`path`, `expected` and `actual` types, and a recognized `validatorCode` when
+available. Examples include `REQUIRED` at `request.path.id`, `MIN_LENGTH` at
+`request.query.search`, and `TYPE_MISMATCH` at `response.body.items[1].count`.
+Parameter paths use the original wire name. Header paths such as
+`request.headers["X-Request-ID"]` identify the field without exposing its value.
+Validation stops at the first failing group. TypeBox reports its first decode
+issue. Direct use of generated schemas retains the native validator's API.
+
+With detailed Zod 3 or 4 validation, a named empty schema (`{}`) becomes a
+`ValioJsonValue` alias. It preserves nested objects, arrays, finite numbers,
+strings, booleans and explicit `null`. Required untyped fields reject absence
+and `undefined`. Functions, cyclic values and non-finite numbers fail the
+free-form JSON check. Object models that allow additional properties retain
+their extra JSON fields on both requests and responses. The generated
+interfaces expose dynamic fields as `unknown`. Declaring
+`additionalProperties: false` keeps Zod's filtering of undeclared fields.
+
+For an operation with request checks, import `validate<Operation>Request` from
+the operation's `.params.schema.ts` module or the generated root index. It
+accepts the same params object as the client, returns `void` on success and
+throws `ValioValidationError` on failure. It runs synchronously without HTTP,
+serialization, cache writes or mutation of the input. Clients still validate at
+dispatch. A form can use this before starting a query or mutation.
+
+```ts
+import { validateLookupItemsRequest } from "./api/lookupItems/lookupItems.params.schema";
+import { validateQueueItemsRequest } from "./api/queueItems/queueItems.params.schema";
+
+validateLookupItemsRequest({ term: "paper" });
+validateQueueItemsRequest({ body: { items: [{ count: 2 }] } });
+```
+
+```ts
+import { ValioValidationError, getValioValidationValue } from "./runtime/validation";
+
+function describeFailure(error: unknown) {
+    if (!(error instanceof ValioValidationError)) throw error;
+    return error.issues.map(issue => ({
+        path: issue.path,
+        code: issue.code,
+        // Only a field explicitly approved for local display.
+        page: getValioValidationValue(issue, "request.query.page")
+    }));
+}
+```
+
+Error objects omit raw values, parser messages, causes, request configuration
+and response bodies. A non-sensitive string or array can report its `size`.
+The optional scalar accessor requires the original issue and an exact allowed
+path. It returns `undefined` for headers, credential-like names, unknown keys,
+objects and oversized strings. Keep the allowed path application-owned. Avoid
+logging the accessor output, native transport errors and parse-hook contexts.
+
+Axios, Fetch, SolidStart and Next.js also report malformed JSON as
+`INVALID_JSON`. With detailed validation enabled, malformed typed HTTP failure
+bodies reject even when `throwOnResponseParseError` is omitted. An explicit
+`onResponseParseError` decision of `"return-undefined"` still returns the
+unconfirmed result when `emitResponseParseErrorHook` is enabled. Other clients
+apply diagnostics at their schema boundaries after native JSON decoding.
+
+TanStack React queries, infinite queries and mutations propagate these errors.
+Configured `queryErrorMessages` replace the message while retaining trusted
+structural issues. Generated prefetch helpers reject on validation failures and
+keep their existing return value and ordinary transport-error handling.
+The option does not change application-owned cache keys or mutation variables.
 
 ## Explicit TanStack React query policies
 

@@ -160,6 +160,7 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
         }
 
         // Validation runtime imports (z / v / Type / Value), driven by the generated expressions.
+        imports.AddRange(TypeScriptClientValidation.Imports(_validation, fileOrganization, operation, TypeScriptResponseParsing.Enabled(operation, _options)));
         imports.AddRange(_validation.RuntimeImports(
             ClientInlineConstructedTypes(operation),
             hasParams: operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0,
@@ -361,7 +362,7 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
         var sources = TypeScriptParameterSources.Create(operation);
 
         if (_validation.IsEnabled)
-            AddValidationParsingStatements(operation, sources, statements);
+            TypeScriptClientValidation.AddRequest(_validation, operation, _namingConverter.ToPascalCase(operation.MethodName), sources, statements);
 
         if (operation.RequestBody is { IsForm: true } requestBody && sources.BodySource != null)
         {
@@ -447,7 +448,7 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
         AddStatusResultBranches(operation, statements, includeHeaders, parsingPolicy);
         statements.Add(BuildFallbackResult(operation, includeHeaders));
         if (parsingPolicy)
-            TypeScriptResponseParsing.WrapResult(statements, bodyStart, includeHeaders);
+            TypeScriptResponseParsing.WrapResult(statements, bodyStart, includeHeaders, _validation.DetailedValidation);
 
         return new BlockNode(statements.ToImmutableList());
     }
@@ -462,56 +463,6 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
         var pathExpression = TypeScriptRequestPath.BuildUrl(operation, sources.RouteSource);
         return TypeScriptQueryString.AppendQueryToUrl(
             operation, pathExpression, sources.QuerySource, sources.QuerySourceMayBeUndefined, statements);
-    }
-
-    /// <summary>Validates present parameter groups while preserving optional request-body absence.</summary>
-    /// <param name="operation">The operation whose request is generated.</param>
-    /// <param name="sources">The current raw or validated parameter group expressions.</param>
-    /// <param name="statements">The endpoint statements receiving validation or request construction.</param>
-    private void AddValidationParsingStatements(IrOperation operation, TypeScriptParameterSources sources, List<StatementNode> statements)
-    {
-        var opName = _namingConverter.ToPascalCase(operation.MethodName);
-
-        if (operation.PathParameters.Count > 0 && sources.RouteSource != null)
-        {
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedRoute"), type: null,
-                initializer: _validation.ValidateNamed($"{opName}RouteParamsSchema", sources.RouteSource)));
-            sources.RouteSource = Id("parsedRoute");
-        }
-
-        if (operation.QueryParameters.Count > 0 && sources.QuerySource != null)
-        {
-            var queryInput = sources.QuerySourceMayBeUndefined
-                ? new BinaryExpressionNode(sources.QuerySource, BinaryOperator.NullishCoalescing, EmptyObject())
-                : sources.QuerySource;
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedQuery"), type: null,
-                initializer: _validation.ValidateNamed($"{opName}QueryParamsSchema", queryInput)));
-            sources.QuerySource = Id("parsedQuery");
-            sources.QuerySourceMayBeUndefined = false;
-        }
-
-        if (sources.HeadersSource is { } headers)
-            statements.Add(TypeScriptParamsSchemasAstBuilder.ValidateHeaders(opName, headers));
-
-        if (operation.RequestBody != null
-            && Validation.ValidationTypes.IsValidatable(operation.RequestBody.Type)
-            && sources.BodySource != null)
-        {
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedBody"), type: null,
-                initializer: sources.BodySourceMayBeUndefined
-                    ? new ConditionalExpressionNode(
-                        new BinaryExpressionNode(sources.BodySource, BinaryOperator.NotEqual, Id("undefined")),
-                        _validation.Validate(operation.RequestBody.Type, sources.BodySource),
-                        Id("undefined"))
-                    : _validation.Validate(operation.RequestBody.Type, sources.BodySource)));
-            sources.BodySource = Id("parsedBody");
-        }
-
-        if (statements.Count > 0)
-            statements.Add(new BlankLineStatementNode());
     }
 
     /// <summary>
@@ -706,11 +657,10 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
             return Id("undefined");
         if (!_validation.IsEnabled || !Validation.ValidationTypes.IsValidatable(response.Type!))
             return responseData;
-        if (response.Type is IrModelReference modelRef)
-            return _validation.ValidateNamed($"{modelRef.ModelName}Schema", responseData);
-        return _validation.ValidateNamed(
-            Validation.ClientResponseSchemas.ResultSchemaName(_namingConverter, operation.MethodName, response.StatusCode),
-            responseData);
+        var schema = response.Type is IrModelReference modelRef
+            ? $"{modelRef.ModelName}Schema"
+            : Validation.ClientResponseSchemas.ResultSchemaName(_namingConverter, operation.MethodName, response.StatusCode);
+        return TypeScriptClientValidation.Response(_validation, operation, schema, responseData, Member(Id("response"), "status"));
     }
 
     private string BuildSchemaImportPath(string modelName, FileOrganization fileOrganization)

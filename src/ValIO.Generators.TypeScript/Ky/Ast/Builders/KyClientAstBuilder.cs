@@ -103,6 +103,7 @@ public sealed class KyClientAstBuilder : AstBuilderBase
             isTypeOnly: true));
 
         // Runtime-импорты библиотеки (z / v / Type / Value) — зависят от генерируемых выражений.
+        imports.AddRange(TypeScriptClientValidation.Imports(_validation, fileOrganization, operation));
         imports.AddRange(_validation.RuntimeImports(
             ClientInlineConstructedTypes(operation),
             hasParams: operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0,
@@ -221,7 +222,7 @@ public sealed class KyClientAstBuilder : AstBuilderBase
 
         if (_validation.IsEnabled)
         {
-            AddValidationParsingStatements(operation, sources, statements);
+            TypeScriptClientValidation.AddRequest(_validation, operation, _namingConverter.ToPascalCase(operation.MethodName), sources, statements);
         }
 
         if (operation.RequestBody is { IsForm: true } requestBody && sources.BodySource != null)
@@ -268,64 +269,6 @@ public sealed class KyClientAstBuilder : AstBuilderBase
         statements.Add(BuildFallbackResult(operation));
 
         return new BlockNode(statements.ToImmutableList());
-    }
-
-    /// <summary>Validates present parameter groups while preserving optional request-body absence.</summary>
-    /// <param name="operation">The operation whose request is generated.</param>
-    /// <param name="sources">The current raw or validated parameter group expressions.</param>
-    /// <param name="statements">The endpoint statements receiving validation or request construction.</param>
-    private void AddValidationParsingStatements(
-        IrOperation operation,
-        TypeScriptParameterSources sources,
-        List<StatementNode> statements)
-    {
-        var opName = _namingConverter.ToPascalCase(operation.MethodName);
-
-        if (operation.PathParameters.Count > 0 && sources.RouteSource != null)
-        {
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedRoute"),
-                type: null,
-                initializer: _validation.ValidateNamed($"{opName}RouteParamsSchema", sources.RouteSource)));
-            sources.RouteSource = Id("parsedRoute");
-        }
-
-        if (operation.QueryParameters.Count > 0 && sources.QuerySource != null)
-        {
-            var queryInput = sources.QuerySourceMayBeUndefined
-                ? new BinaryExpressionNode(sources.QuerySource, BinaryOperator.NullishCoalescing, EmptyObject())
-                : sources.QuerySource;
-
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedQuery"),
-                type: null,
-                initializer: _validation.ValidateNamed($"{opName}QueryParamsSchema", queryInput)));
-            sources.QuerySource = Id("parsedQuery");
-            sources.QuerySourceMayBeUndefined = false;
-        }
-
-        if (sources.HeadersSource is { } headers)
-            statements.Add(TypeScriptParamsSchemasAstBuilder.ValidateHeaders(opName, headers));
-
-        // Тело запроса валидируется схемой выбранной библиотеки (модель/union/array/...) — inline.
-        if (operation.RequestBody != null
-            && Validation.ValidationTypes.IsValidatable(operation.RequestBody.Type)
-            && sources.BodySource != null)
-        {
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedBody"),
-                type: null,
-                initializer: sources.BodySourceMayBeUndefined
-                    ? new ConditionalExpressionNode(
-                        new BinaryExpressionNode(sources.BodySource, BinaryOperator.NotEqual, Id("undefined")),
-                        _validation.Validate(operation.RequestBody.Type, sources.BodySource),
-                        Id("undefined"))
-                    : _validation.Validate(operation.RequestBody.Type, sources.BodySource)));
-            sources.BodySource = Id("parsedBody");
-        }
-
-        if (statements.Count > 0)
-            statements.Add(new BlankLineStatementNode());
     }
 
     /// <summary>Builds transport options from validated values and original wire names.</summary>
@@ -513,11 +456,10 @@ public sealed class KyClientAstBuilder : AstBuilderBase
             return Id("undefined");
         if (!_validation.IsEnabled || !Validation.ValidationTypes.IsValidatable(response.Type!))
             return responseData;
-        if (response.Type is IrModelReference modelRef)
-            return _validation.ValidateNamed($"{modelRef.ModelName}Schema", responseData);
-        return _validation.ValidateNamed(
-            Validation.ClientResponseSchemas.ResultSchemaName(_namingConverter, operation.MethodName, response.StatusCode),
-            responseData);
+        var schema = response.Type is IrModelReference modelRef
+            ? $"{modelRef.ModelName}Schema"
+            : Validation.ClientResponseSchemas.ResultSchemaName(_namingConverter, operation.MethodName, response.StatusCode);
+        return TypeScriptClientValidation.Response(_validation, operation, schema, responseData, Member(Id("response"), "status"));
     }
 
     private string BuildSchemaImportPath(string modelName, FileOrganization fileOrganization)

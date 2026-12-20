@@ -28,6 +28,8 @@ public class ZodAstBuilder : AstBuilderBase
     private readonly bool _useBigInt;
     /// <summary>Whether primitive schemas receive numeric tokens from the lossless codec.</summary>
     private readonly bool _exactJsonNumbers;
+    /// <summary>Whether to preserve unknown JSON fields in open objects.</summary>
+    private readonly bool _detailedValidation;
     private readonly string? _uuidFormat;
 
     /// <summary>
@@ -39,6 +41,7 @@ public class ZodAstBuilder : AstBuilderBase
     /// <param name="useBigInt">Whether int64 schemas validate bigint values.</param>
     /// <param name="uuidFormat">The selected UUID validation mode.</param>
     /// <param name="exactJsonNumbers">Whether schemas validate numeric tokens before any floating-point conversion.</param>
+    /// <param name="detailedValidation">Whether to validate free-form JSON and retain additional properties.</param>
     /// <exception cref="ArgumentNullException">A required dependency is null.</exception>
     public ZodAstBuilder(
         IrDocumentContext documentContext,
@@ -46,7 +49,8 @@ public class ZodAstBuilder : AstBuilderBase
         Func<IrType, TypeNode> typeBuilder,
         bool useBigInt = false,
         string? uuidFormat = null,
-        bool exactJsonNumbers = false)
+        bool exactJsonNumbers = false,
+        bool detailedValidation = false)
         : base(documentContext)
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
@@ -54,6 +58,7 @@ public class ZodAstBuilder : AstBuilderBase
         _useBigInt = useBigInt;
         _uuidFormat = uuidFormat;
         _exactJsonNumbers = exactJsonNumbers;
+        _detailedValidation = detailedValidation;
     }
     
     /// <summary>
@@ -65,6 +70,8 @@ public class ZodAstBuilder : AstBuilderBase
     {
         if (model.ScalarType is { } scalar)
             return BuildZodSchemaFromIrType(scalar, model.Name);
+        if (_detailedValidation && ZodJsonValue.IsUnconstrained(model))
+            return ZodJsonValue.Schema();
 
         if (model.Composition != null && model.Composition.Types.Count > 0)
         {
@@ -82,7 +89,7 @@ public class ZodAstBuilder : AstBuilderBase
                         : new ZodUnionNode(unionVariants, isExclusive: model.Composition.Kind == IrCompositionKind.OneOf);
                     return model.Properties.Count == 0
                         ? alternatives
-                        : new ZodIntersectionNode([alternatives, BuildZodObject(model)]);
+                        : new ZodIntersectionNode([alternatives, ModelObject(model, model.Properties)]);
                 case IrCompositionKind.AllOf:
                     var allOfSchemas = model.Composition.Types
                         .Select(t => BuildZodSchemaFromIrType(t, model.Name))
@@ -91,18 +98,31 @@ public class ZodAstBuilder : AstBuilderBase
                     var ownProperties = ExcludeIdenticalInheritedProperties(model);
                     if (ownProperties.Count > 0)
                     {
-                        var ownPropsSchema = BuildZodObject(model, ownProperties);
+                        var ownPropsSchema = ModelObject(model, ownProperties);
                         allOfSchemas.Add(ownPropsSchema);
                     }
                     if (allOfSchemas.Count == 0)
-                        return BuildZodObject(model);
+                        return ModelObject(model, model.Properties);
                     if (allOfSchemas.Count == 1)
                         return allOfSchemas[0];
                     return new ZodIntersectionNode(allOfSchemas);
             }
         }
 
-        return BuildZodObject(model);
+        return ModelObject(model, model.Properties);
+    }
+
+    /// <summary>Checks additional JSON fields only on objects whose source contract permits them.</summary>
+    /// <param name="model">The original object schema.</param>
+    /// <param name="properties">The declarations belonging to this object or composition arm.</param>
+    /// <returns>The object validator retaining undeclared JSON keys where permitted.</returns>
+    private ZodSchemaNode ModelObject(IrModel model, IReadOnlyList<IrProperty> properties)
+    {
+        var shape = BuildZodObject(model, properties);
+        return _detailedValidation && model.OriginalSchema?.AdditionalPropertiesAllowed == true
+            ? new ZodExpressionSchemaNode(new CallExpressionNode(new MemberAccessExpressionNode(shape, new("catchall")),
+                [ZodJsonValue.Schema()]))
+            : shape;
     }
 
     /// <summary>Исключает унаследованные свойства, только если все соответствующие объявления в базовых типах имеют одинаковые правила проверки.</summary>
@@ -316,6 +336,8 @@ public class ZodAstBuilder : AstBuilderBase
         string? description = null)
     {
         var kind = primitiveType.PrimitiveKind;
+        if (_detailedValidation && kind == IrPrimitiveKind.Any)
+            return ZodJsonValue.Schema();
         if (kind is IrPrimitiveKind.Binary)
             return BuildZodInstanceOf("Blob");
         if (kind is IrPrimitiveKind.ByteArray)

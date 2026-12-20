@@ -19,10 +19,12 @@ public static class TanStackQueryErrorPolicyBuilder
     /// <param name="clientCall">The asynchronous generated transport invocation to await.</param>
     /// <param name="message">The validated, nonempty application-owned failure message.</param>
     /// <param name="finishCall">An optional projection applied after checking the original HTTP status.</param>
+    /// <param name="detailedValidation">Whether to preserve trusted diagnostics behind the fixed query message.</param>
     /// <returns>A query-function body that retains no original exception, response body, request, or configuration.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="clientCall"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="message"/> is null, empty, or whitespace.</exception>
-    public static BlockNode BuildBody(ExpressionNode clientCall, string message, Func<ExpressionNode, ExpressionNode>? finishCall = null)
+    public static BlockNode BuildBody(ExpressionNode clientCall, string message, Func<ExpressionNode, ExpressionNode>? finishCall = null,
+        bool detailedValidation = false)
     {
         ArgumentNullException.ThrowIfNull(clientCall);
         ArgumentException.ThrowIfNullOrWhiteSpace(message);
@@ -36,9 +38,11 @@ public static class TanStackQueryErrorPolicyBuilder
                     new BlockNode([new ThrowStatementNode(BuildSafeError(message, Member(Id("response"), "status")))])),
                 new ReturnStatementNode(Id("response")),
             ]));
-        var rejected = new ArrowFunctionExpressionNode([], new BlockNode([
+        var rejected = new ArrowFunctionExpressionNode(detailedValidation ? [new(new("error"), type: null)] : [], new BlockNode([
             BuildObservedCancellation(),
-            new ThrowStatementNode(BuildSafeError(message, new LiteralExpressionNode(0, LiteralKind.Number))),
+            new ThrowStatementNode(detailedValidation
+                ? new CallExpressionNode(Id("valioQueryFailure"), [Id("error"), new LiteralExpressionNode(message, LiteralKind.String)])
+                : BuildSafeError(message, new LiteralExpressionNode(0, LiteralKind.Number))),
         ]));
         var handled = new CallExpressionNode(Member(clientCall, "then"), [fulfilled, rejected]);
         return new BlockNode([new ReturnStatementNode(new AwaitExpressionNode(finishCall?.Invoke(handled) ?? handled))]);

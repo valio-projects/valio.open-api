@@ -14,6 +14,10 @@ namespace ValIO.Generators.TypeScript.Validation;
 /// </summary>
 internal interface IClientValidationStrategy
 {
+    /// <summary>Whether this client should translate native validator exceptions at operation boundaries.</summary>
+    /// <value>False when validation or detailed diagnostics are disabled.</value>
+    bool DetailedValidation => false;
+
     /// <summary>Включена ли валидация (выбрана непустая библиотека).</summary>
     bool IsEnabled { get; }
 

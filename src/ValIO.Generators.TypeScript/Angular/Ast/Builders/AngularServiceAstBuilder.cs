@@ -204,8 +204,9 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
         var statements = new List<StatementNode>();
         var sources = TypeScriptParameterSources.Create(operation);
 
-        if (_promiseMode && _validation.IsEnabled)
-            AddValidationStatements(operation, sources, statements);
+        if ((_promiseMode || _validation.DetailedValidation) && _validation.IsEnabled)
+            TypeScriptClientValidation.AddRequest(_validation, operation, _namingConverter.ToPascalCase(operation.MethodName),
+                sources, statements, appendBlankLine: false);
 
         if (operation.RequestBody is { IsForm: true } requestBody && sources.BodySource != null)
         {
@@ -220,7 +221,7 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             initializer: TypeScriptRequestPath.BuildUrl(operation, sources.RouteSource)));
 
         // Build HttpParams + HttpHeaders only if relevant.
-        var hasOptionsObject = _promiseMode && hasResultType;
+        var hasOptionsObject = (_promiseMode || _validation.DetailedValidation) && hasResultType;
         var optionsProperties = new List<PropertyAssignmentNode>();
         if (hasOptionsObject)
             optionsProperties.Add(new PropertyAssignmentNode(new IdentifierNode("observe"), new LiteralExpressionNode("response", LiteralKind.String)));
@@ -263,8 +264,8 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
 
         // return this.http.{verb}<T>(url, body?, options?);
         var httpCall = BuildHttpCall(operation, sources, hasResultType, resultTypeName, optionsObject);
-        statements.Add(new ReturnStatementNode(_promiseMode
-            ? BuildPromiseCall(operation, hasResultType, resultTypeName, httpCall)
+        statements.Add(new ReturnStatementNode(_promiseMode || (_validation.DetailedValidation && hasResultType)
+            ? BuildResponseCall(operation, hasResultType, resultTypeName, httpCall)
             : httpCall));
 
         return new BlockNode(statements.ToImmutableList());
@@ -315,8 +316,9 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
         // Generic type argument: e.g. `this.http.get<GetUserResult>(...)`.
         // Skip when the body is void — generic isn't useful and stops tsc
         // from inferring `Observable<Object>`.
+        var observeResponse = _promiseMode || _validation.DetailedValidation;
         var genericTypeArg = hasResultType
-            ? (TypeNode)new SimpleTypeNode(new IdentifierNode(_promiseMode ? "unknown" : resultTypeName), isPrimitive: _promiseMode)
+            ? (TypeNode)new SimpleTypeNode(new IdentifierNode(observeResponse ? "unknown" : resultTypeName), isPrimitive: observeResponse)
             : new SimpleTypeNode(new IdentifierNode("void"), isPrimitive: true);
 
         return new CallExpressionNode(
@@ -329,13 +331,13 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             genericTypeArgument: genericTypeArg);
     }
 
-    /// <summary>Adapts one HTTP observable to a promise and maps documented response statuses.</summary>
+    /// <summary>Maps documented HTTP responses into the selected observable or promise result.</summary>
     /// <param name="operation">The operation response contract.</param>
     /// <param name="hasResultType">Whether a response union is generated.</param>
     /// <param name="resultTypeName">The generated result union name.</param>
     /// <param name="httpCall">The shared HTTP invocation to subscribe once.</param>
-    /// <returns>The promise expression with bodyless values normalized to undefined.</returns>
-    private ExpressionNode BuildPromiseCall(IrOperation operation, bool hasResultType, string resultTypeName, ExpressionNode httpCall)
+    /// <returns>The operation expression with bodyless values normalized to undefined.</returns>
+    private ExpressionNode BuildResponseCall(IrOperation operation, bool hasResultType, string resultTypeName, ExpressionNode httpCall)
     {
         var abortableRequest = new CallExpressionNode(Id("race"), [BuildAbortObservable(), httpCall]);
         var promise = new CallExpressionNode(Id("firstValueFrom"), [abortableRequest]);
@@ -357,7 +359,7 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
                 var schemaName = response.Type is IrModelReference model
                     ? $"{model.ModelName}Schema"
                     : ClientResponseSchemas.ResultSchemaName(_namingConverter, operation.MethodName, response.StatusCode);
-                body = _validation.ValidateNamed(schemaName, body);
+                body = TypeScriptClientValidation.Response(_validation, operation, schemaName, body, status);
             }
             else if (response.Type != null && body is not IdentifierExpressionNode)
             {
@@ -373,7 +375,9 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             [new ParameterDeclarationNode(new IdentifierNode("response"), type: null)],
             new BlockNode(responseStatements.ToImmutableList()),
             returnType: new SimpleTypeNode(new IdentifierNode(resultTypeName)));
-        return new CallExpressionNode(Member(promise, "then"), ImmutableList.Create<ExpressionNode>(callback));
+        return _promiseMode
+            ? new CallExpressionNode(Member(promise, "then"), ImmutableList.Create<ExpressionNode>(callback))
+            : new CallExpressionNode(Member(httpCall, "pipe"), [new CallExpressionNode(Id("map"), [callback])]);
     }
 
     /// <summary>Creates an abort-only observable whose teardown removes its listener after the HTTP request settles.</summary>
@@ -416,42 +420,6 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             new PropertyAssignmentNode(new IdentifierNode("body"), body),
             new PropertyAssignmentNode(new IdentifierNode("isSuccessful"), new LiteralExpressionNode(successful, LiteralKind.Boolean)),
             new PropertyAssignmentNode(new IdentifierNode("isFailed"), new LiteralExpressionNode(!successful, LiteralKind.Boolean))));
-
-    /// <summary>Validates request inputs before URL interpolation or form serialization.</summary>
-    /// <param name="operation">The operation input contract.</param>
-    /// <param name="sources">The request sources rebound to validated locals.</param>
-    /// <param name="statements">The method statements receiving validation declarations.</param>
-    private void AddValidationStatements(IrOperation operation, TypeScriptParameterSources sources, List<StatementNode> statements)
-    {
-        var operationName = _namingConverter.ToPascalCase(operation.MethodName);
-        if (sources.RouteSource != null)
-        {
-            statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("parsedRoute"), type: null,
-                initializer: _validation.ValidateNamed($"{operationName}RouteParamsSchema", sources.RouteSource)));
-            sources.RouteSource = Id("parsedRoute");
-        }
-        if (sources.QuerySource != null)
-        {
-            var input = sources.QuerySourceMayBeUndefined
-                ? new BinaryExpressionNode(sources.QuerySource, BinaryOperator.NullishCoalescing, new ObjectLiteralExpressionNode([]))
-                : sources.QuerySource;
-            statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("parsedQuery"), type: null,
-                initializer: _validation.ValidateNamed($"{operationName}QueryParamsSchema", input)));
-            sources.QuerySource = Id("parsedQuery");
-            sources.QuerySourceMayBeUndefined = false;
-        }
-        if (sources.HeadersSource is { } headers)
-            statements.Add(TypeScriptParamsSchemasAstBuilder.ValidateHeaders(operationName, headers));
-        if (sources.BodySource != null && operation.RequestBody != null && ValidationTypes.IsValidatable(operation.RequestBody.Type))
-        {
-            var parsed = _validation.Validate(operation.RequestBody.Type, sources.BodySource);
-            statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("parsedBody"), type: null,
-                initializer: sources.BodySourceMayBeUndefined
-                    ? new ConditionalExpressionNode(new BinaryExpressionNode(sources.BodySource, BinaryOperator.NotEqual, Id("undefined")), parsed, Id("undefined"))
-                    : parsed));
-            sources.BodySource = Id("parsedBody");
-        }
-    }
 
     /// <summary>Builds immutable Angular query parameters preserving original wire keys.</summary>
     /// <param name="operation">The operation query declarations.</param>
@@ -634,8 +602,14 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
                 imports.Add(new ImportNode([new IdentifierNode(modelName)], BuildModelImportPath(modelName, fileOrganization, schema: false), isTypeOnly: true));
         }
 
-        if (_promiseMode && _validation.IsEnabled)
+        if ((_promiseMode || _validation.DetailedValidation) && _validation.IsEnabled)
         {
+            if (_validation.DetailedValidation)
+            {
+                imports.Add(TypeScriptClientValidation.Import(fileOrganization, ["validateValio"], service: true));
+                if (!_promiseMode && client.Operations.Any(_resultsBuilder.HasResponsesWithBody))
+                    imports.Add(new ImportNode([new IdentifierNode("map")], "rxjs"));
+            }
             var uuidImport = TypeScriptInlineUuidImport.Create(client.Operations, _validation, _uuidFormat, fileOrganization?.ModelsPath, "..");
             if (uuidImport != null)
                 imports.Add(uuidImport);

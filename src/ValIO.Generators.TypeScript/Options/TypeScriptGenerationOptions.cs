@@ -1,7 +1,12 @@
 namespace ValIO.Generators.TypeScript.Options;
 
+/// <summary>Controls the TypeScript contracts, runtime validators and client adapters.</summary>
 public sealed class TypeScriptGenerationOptions
 {
+    /// <summary>Whether to normalize request and response validation failures into safe structural diagnostics.</summary>
+    /// <value>False by default. Enabling this without choosing a validator selects Zod 4.</value>
+    public bool DetailedValidation { get; set; }
+
     /// <summary>Whether to export explicitly specified non-null OpenAPI defaults.</summary>
     /// <value>False unless default-value constants are requested.</value>
     public bool GenerateDefaultValues { get; set; }
@@ -24,7 +29,13 @@ public sealed class TypeScriptGenerationOptions
 
     public List<string> Transports { get; set; } = ["fetch"];
     public string EnumFormat { get; set; } = "union";
-    public string? ValidationLibrary { get; set; }
+    /// <summary>Chooses the runtime schema library for models and operations.</summary>
+    /// <value>The configured library, or Zod 4 when only detailed validation was selected.</value>
+    public string? ValidationLibrary
+    {
+        get => field ?? (DetailedValidation ? TypeScriptOptionIds.Validation.Zod4 : null);
+        set;
+    }
     public string? QueryWrapper { get; set; }
 
     /// <summary>Gets or sets exact operation IDs whose POST hooks are explicitly read-only queries.</summary>

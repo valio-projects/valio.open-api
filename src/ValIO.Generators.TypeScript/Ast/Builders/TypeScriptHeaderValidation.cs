@@ -31,6 +31,7 @@ internal static class TypeScriptHeaderValidation
         {
             new VariableDeclarationStatementNode(new("issues"), new ArrayTypeNode(issueType), new ArrayLiteralExpressionNode([]))
         };
+        var detailedChecks = new List<ExpressionNode>();
         foreach (var header in operation.HeaderParameters)
         {
             var schema = $"{opName}Header_{header.Name}Schema";
@@ -38,6 +39,17 @@ internal static class TypeScriptHeaderValidation
                 initializer: validation.BuildParamsSchema([header]));
             var value = TypeScriptRequestPath.BuildParameterAccess(Id("headers"), header.Name, mayBeUndefined: true);
             var input = new ObjectLiteralExpressionNode([new PropertyAssignmentNode(new(header.Name), value)]);
+            if (validation.DetailedValidation)
+            {
+                detailedChecks.Add(new ObjectLiteralExpressionNode([
+                    new(new("key"), Text(header.Name)),
+                    new(new("name"), Text(header.OriginalName)),
+                    new(new("required"), new LiteralExpressionNode(header.IsRequired, LiteralKind.Boolean)),
+                    new(new("value"), value),
+                    new(new("parse"), new ArrowFunctionExpressionNode([], validation.ValidateNamed(schema, input)))
+                ]));
+                continue;
+            }
             var validate = new TryCatchStatementNode(
                 new BlockNode([new ExpressionStatementNode(validation.ValidateNamed(schema, input))]),
                 [new CatchClauseNode(new BlockNode([Issue(header, "INVALID_HEADER")]))]);
@@ -58,6 +70,9 @@ internal static class TypeScriptHeaderValidation
         checks.Add(new IfStatementNode(failed, new BlockNode([
             new ThrowStatementNode(Call(Member(Id("Object"), "assign"), error, details))
         ])));
+        if (validation.DetailedValidation)
+            checks = [new ExpressionStatementNode(Call(Id("validateValioHeaders"), Text(operation.OriginalMethodName),
+                new ArrayLiteralExpressionNode(detailedChecks)))];
         var inputType = new UnionTypeNode([new SimpleTypeNode(new(headerInterface)), new SimpleTypeNode(new("undefined"))]);
         yield return new FunctionDeclarationNode(new($"validate{opName}Headers"), new SimpleTypeNode(new("void")),
             [new ParameterDeclarationNode(new("headers"), inputType, isRequired: true)], new BlockNode(checks),
