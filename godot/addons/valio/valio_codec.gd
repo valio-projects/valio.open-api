@@ -123,8 +123,7 @@ static func _decode_body(response: Response) -> void:
 	else:
 		response.data = json.data
 		return
-	if response.error.is_empty():
-		response.error = "INVALID_RESPONSE"
+	response.error = "INVALID_RESPONSE"
 
 
 static func _is_json_response(response_headers: PackedStringArray) -> bool:

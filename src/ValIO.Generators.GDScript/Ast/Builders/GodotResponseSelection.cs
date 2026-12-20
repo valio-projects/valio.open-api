@@ -3,7 +3,7 @@ using ValIO.Core.IR.Types;
 
 namespace ValIO.Generators.GDScript.Ast.Builders;
 
-/// <summary>Shares the rules for decoding a successful response and exposing its typed payload.</summary>
+/// <summary>Shares exact, wildcard and fallback precedence between decoding and typed response accessors.</summary>
 internal static class GodotResponseSelection
 {
     /// <summary>Identifies JSON media types, including vendor types and charset parameters.</summary>
@@ -50,22 +50,24 @@ internal static class GodotResponseSelection
             yield return (remaining, null);
     }
 
-    /// <summary>Finds the error interval a declaration can handle before excluding more specific statuses.</summary>
+    /// <summary>Splits a non-success declaration into the HTTP groups it covers before excluding exact overrides.</summary>
     /// <param name="operation">The operation owning the error declarations.</param>
     /// <param name="response">The declaration for the typed reader.</param>
-    /// <returns>The inclusive HTTP interval, or null when the declaration cannot handle errors.</returns>
-    public static (int First, int Last)? ErrorRange(IrOperation operation, IrResponse response)
+    /// <returns>One interval per eligible status class. Zero is reserved for transport failures.</returns>
+    public static IEnumerable<(int First, int Last)> ErrorRanges(IrOperation operation, IrResponse response)
     {
         if (int.TryParse(response.StatusCode, out var exact))
-            return exact is >= 400 and < 600 ? (exact, exact) : null;
+        {
+            if (exact is >= 100 and < 200 or >= 300 and < 600)
+                yield return (exact, exact);
+            yield break;
+        }
 
         var fallback = response.StatusCode.Equals("default", StringComparison.OrdinalIgnoreCase);
-        var client = response.StatusCode.Equals("4XX", StringComparison.OrdinalIgnoreCase) || fallback && !HasRange(operation, 4);
-        var server = response.StatusCode.Equals("5XX", StringComparison.OrdinalIgnoreCase) || fallback && !HasRange(operation, 5);
-        if (!client && !server)
-            return null;
-
-        return (client ? 400 : 500, server ? 599 : 499);
+        foreach (var group in new[] { 1, 3, 4, 5 })
+            if (response.StatusCode.Equals($"{group}XX", StringComparison.OrdinalIgnoreCase) ||
+                fallback && !HasRange(operation, group))
+                yield return (group * 100, group * 100 + 99);
     }
 
     /// <summary>Finds the statuses that override a range or default reader.</summary>

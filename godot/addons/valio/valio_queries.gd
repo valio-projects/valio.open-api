@@ -40,6 +40,8 @@ func request(method: HTTPClient.Method, path: String, query: Dictionary = {},
 	var read := _Read.new()
 	_pending[key] = read
 	var reply := await _source.request(method, path, query, request_headers, body)
+	if reply == null:
+		reply = Response.missing()
 	if _pending.get(key) == read:
 		_pending.erase(key)
 	read.done.emit(reply)
@@ -49,11 +51,18 @@ func _copy(reply: Response) -> Response:
 	var copy := Response.new(reply.error)
 	copy.status = reply.status
 	copy.ok = reply.ok
+	copy.duration_ms = reply.duration_ms
+	copy.has_error_data = reply.has_error_data
+	copy.error_data = _copy_payload(reply.error_data)
 	copy.validation.merge(reply.validation)
 	copy.headers = reply.headers.duplicate()
 	copy.raw = reply.raw.duplicate()
-	if reply.data is Dictionary or reply.data is Array or reply.data is PackedByteArray:
-		copy.data = reply.data.duplicate(true) if not reply.data is PackedByteArray else reply.data.duplicate()
-	else:
-		copy.data = reply.data
+	copy.data = _copy_payload(reply.data)
 	return copy
+
+static func _copy_payload(value: Variant) -> Variant:
+	if value is Dictionary or value is Array:
+		return value.duplicate(true)
+	if value is PackedByteArray:
+		return value.duplicate()
+	return value

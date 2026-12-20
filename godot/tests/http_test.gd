@@ -29,6 +29,7 @@ func _run() -> void:
 	await _test_request()
 	await _test_forms()
 	await _test_responses()
+	await _test_duration()
 	await _test_validation()
 	await _test_lifecycle()
 	await _test_handlers()
@@ -120,7 +121,17 @@ func _test_responses() -> void:
 	response = await _client.request(HTTPClient.METHOD_GET, "/error")
 	_check(not response.ok and response.status == 422 and response.error == "HTTP_ERROR"
 			and response.data is Dictionary and response.data.get("detail") == "failure", "problem+json error")
-	_check(response.validation.ok, "ordinary HTTP rejection preserves valid error payload")
+	_check(response.validation.ok and response.can_decode() and not response.has_error_data
+			and response.error_data == null, "typed error conversion is reserved for the generated client")
+	response = await _client.request(HTTPClient.METHOD_GET, "/no-detail")
+	_check(response.status == 404 and response.error == "HTTP_ERROR" and response.can_decode()
+			and response.raw.is_empty() and response.data == null, "no error body retains HTTP outcome")
+	response = await _client.request(HTTPClient.METHOD_GET, "/null-detail")
+	_check(response.status == 404 and response.error == "HTTP_ERROR" and response.can_decode()
+			and response.raw == "null".to_utf8_buffer() and response.data == null, "declared JSON null remains distinguishable")
+	response = await _client.request(HTTPClient.METHOD_GET, "/plain-error")
+	_check(response.status == 503 and response.error == "HTTP_ERROR" and response.validation.ok
+			and response.data == "{".to_utf8_buffer(), "plain error body is never guessed to be JSON")
 	response = await _client.request(HTTPClient.METHOD_GET, "/bad")
 	_check(not response.ok and response.status == 200 and response.error == "INVALID_RESPONSE"
 			and response.raw == "{".to_utf8_buffer(), "invalid JSON")
@@ -128,10 +139,18 @@ func _test_responses() -> void:
 	response = await _client.request(HTTPClient.METHOD_GET, "/truncated")
 	_check(not response.ok and response.error == "INVALID_RESPONSE", "reject a valid prefix truncated by NUL")
 	_issue(response, "response.body", "INVALID_UTF8")
-	response = await _client.request(HTTPClient.METHOD_GET, "/server-error")
-	_check(not response.ok and response.error == "HTTP_ERROR" and response.status == 500,
-			"preserve HTTP failure when JSON is malformed")
-	_issue(response, "response.body", "INVALID_JSON")
+	var statuses: Array[int] = []
+	var malformed := {400: "/broken-problem", 500: "/server-error"}
+	for status: int in malformed:
+		_client.on_status(status, func(_req, reply): statuses.append(reply.status))
+		response = await _client.request(HTTPClient.METHOD_GET, malformed[status])
+		_check(not response.ok and response.error == "INVALID_RESPONSE" and response.status == status
+				and not response.can_decode(), "malformed JSON blocks model conversion while retaining status")
+		_check(response.headers.has("X-Detail: retained") and response.raw == "{".to_utf8_buffer()
+				and response.data == null and not response.has_error_data, "error headers and bytes remain available")
+		_issue(response, "response.body", "INVALID_JSON")
+	_check(statuses == [400, 500], "status observers still see both malformed HTTP errors")
+	_client.clear_handlers()
 	response = await _client.request(HTTPClient.METHOD_GET, "/disconnect")
 	_check(not response.ok and response.status == 0 and response.error == "NETWORK", "disconnect before headers")
 	_issue(response, "transport.connection", "NETWORK")
@@ -149,8 +168,31 @@ func _test_responses() -> void:
 	Engine.time_scale = 1.0
 	paused = false
 	_check(not response.ok and response.error == "TIMEOUT" and response.status == 0, "real-time timeout while paused")
+	_check(response.duration_ms > 0, "timeout reports elapsed real time")
 	_issue(response, "transport.timeout", "TIMEOUT")
 	_client.timeout = 2.0
+
+
+func _test_duration() -> void:
+	var samples: Array[int] = []
+	_client.before_request(func(_req) -> void:
+		var started := Time.get_ticks_msec()
+		while Time.get_ticks_msec() - started < 5:
+			await process_frame
+		samples.append(Time.get_ticks_msec() - started))
+	_client.after_response(func(_req, reply) -> void:
+		samples.append(reply.duration_ms)
+		var started := Time.get_ticks_msec()
+		while Time.get_ticks_msec() - started < 5:
+			await process_frame
+		samples.append(Time.get_ticks_msec() - started))
+	_client.on_status(422, func(_req, reply): samples.append(reply.duration_ms))
+	var response := await _client.request(HTTPClient.METHOD_GET, "/error")
+	_check(samples.size() == 4 and samples[0] > 0 and samples[1] >= samples[0],
+			"wire duration includes the awaited request middleware")
+	_check(samples.size() == 4 and samples[2] > 0 and samples[3] >= samples[1] + samples[2]
+			and response.duration_ms == samples[3], "final duration includes response middleware before observers")
+	_client.clear_handlers()
 
 
 func _test_validation() -> void:
@@ -464,6 +506,15 @@ func _reply(peer: StreamPeerTCP, path: String, request_body: PackedByteArray) ->
 			status = "422 Unprocessable Entity"
 			content_type = "application/problem+json"
 			body = '{"detail":"failure"}'.to_utf8_buffer()
+		"/v1/no-detail":
+			status = "404 Not Found"
+		"/v1/null-detail":
+			status = "404 Not Found"
+			body = "null".to_utf8_buffer()
+		"/v1/plain-error":
+			status = "503 Service Unavailable"
+			content_type = "text/plain"
+			body = "{".to_utf8_buffer()
 		"/v1/expired":
 			status = "401 Unauthorized"
 			body = '{"detail":"expired"}'.to_utf8_buffer()
@@ -471,8 +522,11 @@ func _reply(peer: StreamPeerTCP, path: String, request_body: PackedByteArray) ->
 			body = "{".to_utf8_buffer()
 		"/v1/truncated":
 			body = PackedByteArray([123, 125, 0, 123])
-		"/v1/server-error":
-			status = "500 Internal Server Error"
+		"/v1/broken-problem", "/v1/server-error":
+			status = "400 Bad Request" if path == "/v1/broken-problem" else "500 Internal Server Error"
+			if path == "/v1/broken-problem":
+				content_type = "application/problem+json; charset=UTF-8"
+			extra = "X-Detail: retained\r\n"
 			body = "{".to_utf8_buffer()
 		"/v1/redirect":
 			status = "302 Found"

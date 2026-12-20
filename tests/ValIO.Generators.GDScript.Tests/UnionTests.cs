@@ -78,7 +78,8 @@ public sealed class UnionTests
             .ToDictionary(file => file.RelativePath, file => file.Content);
         files.Keys.Should().Contain(["models/choose_request.gd", "models/choose_response_200.gd"]);
         files["api_client.gd"].Should().Contain("func choose(body: ModelChooseRequest)")
-            .And.Contain("ModelChooseResponse200.from_dict(response.data");
+            .And.Contain("const ModelChooseResponse200 = preload(");
+        files["response_decoder.gd"].Should().Contain("ModelChooseResponse200.from_dict(decoded");
         files["operations/choose/request.gd"].Should().Contain("var body: ModelChooseRequest");
         files["operations/choose/response.gd"].Should().Contain("var data: ModelChooseResponse200");
     }

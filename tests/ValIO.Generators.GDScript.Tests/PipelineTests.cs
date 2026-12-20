@@ -48,7 +48,8 @@ public sealed class PipelineTests
     public async Task DisabledContractsKeepDirectCalls()
     {
         var files = await GenerateAsync(NativeContract, options: new GDScriptGenerationOptions { GenerateContracts = false });
-        files.Select(file => file.RelativePath).Should().BeEquivalentTo("api_client.gd", "models/entry.gd");
+        files.Select(file => file.RelativePath).Should().BeEquivalentTo("api_client.gd", "models/entry.gd",
+            "request_validator.gd", "response_decoder.gd");
         files.Single(file => file.RelativePath == "api_client.gd").Content.Should()
             .Contain("func get_entry(").And.NotContain("operations/").And.NotContain("func get_entry_request(");
     }

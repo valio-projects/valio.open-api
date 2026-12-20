@@ -79,10 +79,9 @@ func _configure_http() -> void:
 func _prepare(req: Transport.Request) -> void:
     req.skip_auth = req.path == "/sessions"
     req.headers["Accept"] = "application/json"
-    req.context["started"] = Time.get_ticks_msec()
 
-func _inspect(req: Transport.Request, _reply: Transport.Response) -> void:
-    req.context["elapsed"] = Time.get_ticks_msec() - req.context["started"]
+func _inspect(req: Transport.Request, reply: Transport.Response) -> void:
+    req.context["elapsed"] = reply.duration_ms
 
 func _expire(req: Transport.Request, _reply: Transport.Response) -> void:
     if not req.skip_auth:
@@ -143,13 +142,19 @@ The transport sets `HTTPRequest.max_redirects = 0`. Native Godot stops at a redi
 
 `status` holds the HTTP status when available and zero otherwise. `headers` preserves repeated response headers. `raw` contains the bytes supplied by Godot. Empty responses have null `data`. The transport parses `application/json` and `+json` media types, including HTTP error responses. Other nonempty payloads stay as `PackedByteArray`.
 
+For a non-2xx response, the generated client leaves the transport payload in `data`. When the matching error schema decodes successfully, the client stores the typed result in `error_data` and sets `has_error_data`. Use that flag to distinguish an accepted JSON null from an absent result.
+
+`reply.can_decode()` checks for status 100–599 and successful validation. A 2xx response requires `ok` and an empty error. Other statuses require `ok == false` and either an empty error or `HTTP_ERROR`. If a custom transport returns null, `Transport.Response.missing()` provides an `INVALID_RESPONSE` with a `MISSING_RESPONSE` issue at `response`.
+
+`duration_ms` measures elapsed time from the start of the transport pipeline through request middleware, token acquisition, network I/O and response middleware. All response callbacks see the elapsed time measured before the first `after_response` callback. Status and error observers see the final duration. The measurement excludes these observers and generated model conversion. Calls rejected before the pipeline starts report zero.
+
 Godot's JSON parser reads numbers as floating-point values. For exact integer identifiers outside ±(2⁵³ − 1), use strings in the API contract or decode `raw` with an appropriate parser.
 
 | `error` | Meaning |
 | --- | --- |
 | Empty string | A successful 2xx response. `ok` is true. |
 | `HTTP_ERROR` | Non-2xx response, including a refused redirect. |
-| `INVALID_RESPONSE` | The declared JSON payload of a 2xx response could not be decoded. |
+| `INVALID_RESPONSE` | The response was missing, declared JSON failed to decode at any status, or response validation failed. |
 | `INVALID_REQUEST` | Invalid URL, method, parameters, headers, body or limits. |
 | `NETWORK` | The request could not start or the transport failed. |
 | `TIMEOUT` | The deadline elapsed. |
@@ -158,7 +163,7 @@ Godot's JSON parser reads numbers as floating-point values. For exact integer id
 
 ## Validation diagnostics
 
-Every response owns a [Validation](addons/valio/valio_validation.gd) result, including responses from shared GETs. Check `reply.ok` and `reply.error` for the outcome of the call. Inspect `reply.validation.issues` to locate malformed input, configuration errors or decoding failures. A 422 with valid error JSON can have `reply.error == "HTTP_ERROR"` and `reply.validation.ok == true`. A 500 with malformed JSON retains `HTTP_ERROR` and adds `INVALID_JSON` at `response.body`.
+Every response owns a [Validation](addons/valio/valio_validation.gd) result, including responses from shared GETs. Check `reply.ok` and `reply.error` for the outcome of the call. Inspect `reply.validation.issues` to locate malformed input, configuration errors or decoding failures. A 422 with valid `application/problem+json` can have `reply.error == "HTTP_ERROR"` and `reply.validation.ok == true`. A 500 with malformed `application/json` reports `INVALID_RESPONSE` and adds `INVALID_JSON` at `response.body`. The status, headers and original bytes remain available.
 
 Each issue stores an absolute `path`, a stable `code` and an optional `expected` description. Paths use wire names and zero-based indices. Examples include `request.headers["X-Trace"]`, `request.body.docs[1].filename`, `response.body` and `transport.timeout`. Standalone models use `$` as their root. Rejected field values, bearer tokens, filenames and parser messages are excluded from runtime diagnostics. Treat dynamic field names as application data when deciding what to log.
 
@@ -172,6 +177,22 @@ func validate_upload(form: Transport.Form) -> Transport.Validation:
 
 Generated decoders use `value` for the decoded model. Serialization uses `payload` and `has_payload` to distinguish a valid null from a missing result. These fields can contain application data. A result retains at most 64 issues, and `enter(path)` rejects nesting beyond 64 levels with `MAX_DEPTH`. Pair each successful entry with `leave()`. A union branch created by `fork()` inherits the current depth with a fresh result. Use `merge(child)` to copy child issues without changing their paths.
 
+## Opt-in operation metrics
+
+Keep a reference to [valio_metrics.gd](addons/valio/valio_metrics.gd) and connect it once to the generated client. Collection stays in memory. The collector does no logging or network I/O.
+
+```gdscript
+const Metrics := preload("res://addons/valio/valio_metrics.gd")
+var metrics := Metrics.new(256)
+
+func _connect_metrics() -> void:
+    api.operation_completed.connect(metrics.record)
+```
+
+The signal supplies `operation`, `status`, `error`, `duration_ms` and `issue_count`. Each series groups calls by static operation ID, HTTP status and error code. Statuses outside 100–599 map to zero. Both `reply.metric_error()` and the collector admit the fixed codes in the response table and map custom errors to `OTHER`. Use only trusted static operation IDs. Never pass a request value, URL or token to `record()`.
+
+`metrics.snapshot()` returns an independent dictionary with the total number of calls in `total`, an array of `series` and a single unlabeled `overflow` bucket. Each series and the overflow bucket report `count`, total `duration_ms`, `max_duration_ms` and total `issue_count`. The default limit is 256 series, configurable from 0 to 4096. New combinations beyond the limit go to overflow. So do operation IDs longer than 128 characters or outside the pattern `[A-Za-z_][A-Za-z0-9_.-]*`. Existing series continue to update. Call `metrics.reset()` to clear all counters while keeping the signal connection.
+
 ## Runtime tests
 
 Run from the repository root with Godot 4.7.2.
@@ -180,6 +201,7 @@ Run from the repository root with Godot 4.7.2.
 godot --headless --path godot --script res://tests/http_test.gd
 godot --headless --path godot --script res://tests/queries_test.gd
 godot --headless --path godot --script res://tests/validation_test.gd
+godot --headless --path godot --script res://tests/metrics_test.gd
 ```
 
-The first test starts a TCP server on an ephemeral IPv4 loopback port. It verifies wire bytes for JSON, binary and form requests, status handling, token injection, anonymous calls, ordered middleware, parallelism and cancellation. It exits with a nonzero status on failure or a stalled request. The second test uses a delayed transport to check sharing, independent diagnostics and payloads, and isolation between sessions. The third checks validation paths, nesting, branch isolation and form metadata.
+The first test starts a TCP server on an ephemeral IPv4 loopback port. It verifies wire bytes for JSON, binary and form requests, status handling, malformed error responses, token injection, anonymous calls, middleware timing and order, parallelism and cancellation. It exits with a nonzero status on failure or a stalled request. The second test uses a delayed transport to check sharing, independent diagnostics and payloads, and isolation between sessions. The third checks validation paths, decoding eligibility, nesting, branch isolation and form metadata. The fourth uses a local completion signal to check metric grouping, error filtering, capacity and reset.

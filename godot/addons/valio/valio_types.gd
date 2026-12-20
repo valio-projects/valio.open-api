@@ -45,8 +45,14 @@ class Response extends RefCounted:
 	var ok := false
 	## HTTP status, or zero when no HTTP response was received.
 	var status := 0
-	## Parsed JSON, binary bytes, or null for an empty body or JSON null.
+	## Parsed JSON, binary bytes, or null. Generated clients preserve this value on HTTP errors.
 	var data: Variant
+	## Error payload decoded by the generated client against the matching non-2xx schema.
+	var error_data: Variant
+	## True for a decoded error payload, including a declared JSON null.
+	var has_error_data := false
+	## Elapsed transport time in milliseconds, including middleware and network I/O.
+	var duration_ms := 0
 	## Stable error code without request or response content. Empty on success.
 	var error := ""
 	## Structural issues for this call only. Generated clients may add model diagnostics.
@@ -60,3 +66,43 @@ class Response extends RefCounted:
 		error = code
 		if not path.is_empty():
 			validation.add(path, reason if not reason.is_empty() else code, expected)
+
+	## Checks whether a generated client may decode the payload for the actual HTTP status.
+	func can_decode() -> bool:
+		if status < 100 or status > 599:
+			return false
+		if validation == null or not validation.ok:
+			return false
+		if status >= 200 and status < 300:
+			return ok and error.is_empty()
+		return not ok and error in ["", "HTTP_ERROR"]
+
+	## Called only when decoding was skipped. Preserve transport failures and reject inconsistent adapters.
+	func normalize_failure() -> void:
+		if validation == null:
+			validation = Validation.new()
+			validation.add("response.validation", "MISSING_VALIDATION", "Validation")
+		elif not ok and not error.is_empty():
+			return
+		elif validation.ok:
+			validation.add("response.status", "HTTP_STATUS_MISMATCH")
+		ok = false
+		error = "INVALID_RESPONSE"
+		has_error_data = false
+		error_data = null
+
+	## Represents a custom transport that returned null instead of a response.
+	static func missing() -> Response:
+		return Response.new("INVALID_RESPONSE", "response", "MISSING_RESPONSE", "Response")
+
+	## Classifies this response without exposing arbitrary application or server error text.
+	func metric_error() -> String:
+		return metric_error_code(error)
+
+	## Allows only the transport's fixed error codes in signals and metric series.
+	static func metric_error_code(code: String) -> String:
+		match code:
+			"", "HTTP_ERROR", "INVALID_REQUEST", "INVALID_RESPONSE", "NETWORK", "TIMEOUT", "BODY_TOO_LARGE", "CANCELLED":
+				return code
+			_:
+				return "OTHER"

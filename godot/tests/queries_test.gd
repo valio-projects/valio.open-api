@@ -8,11 +8,21 @@ class Delayed extends Transport:
 	var calls := 0
 
 	## Holds a synthetic response until the test releases all outstanding operations.
-	func request(_verb: HTTPClient.Method, _path: String, _params: Dictionary = {},
+	func request(_verb: HTTPClient.Method, path: String, _params: Dictionary = {},
 			_headers: Dictionary = {}, _body: Variant = null) -> Response:
 		calls += 1
 		var number := calls
 		await release
+		if path == "/missing":
+			return null
+		if path == "/error" or path == "/null":
+			var failure := Response.new("HTTP_ERROR")
+			failure.status = 422
+			failure.duration_ms = 25
+			failure.has_error_data = true
+			if path == "/error":
+				failure.error_data = {"items": [7]}
+			return failure
 		var reply := Response.new()
 		reply.ok = true
 		reply.status = 200
@@ -39,6 +49,34 @@ func _record(tag: String, method := HTTPClient.METHOD_GET, page := 1, headers :=
 		_issues[tag] = result.validation.issues[0].code
 		result.validation.issues[0].code = "changed"
 
+func _collect(path: String, replies: Array[Transport.Response]) -> void:
+	replies.append(await _reads.request(HTTPClient.METHOD_GET, path))
+
+func _check_shared_errors() -> bool:
+	_reads.include_path = func(_path: String) -> bool: return true
+	for path: String in ["/error", "/null", "/missing"]:
+		var replies: Array[Transport.Response] = []
+		var previous := _source.calls
+		_collect(path, replies)
+		_collect(path, replies)
+		_source.release.emit()
+		if replies.size() != 2 or _source.calls != previous + 1:
+			return false
+		for reply in replies:
+			if path == "/missing":
+				if not reply or reply.error != "INVALID_RESPONSE" or reply.validation.ok:
+					return false
+				continue
+			if not reply.has_error_data or reply.duration_ms != 25 or reply.status != 422:
+				return false
+			if path == "/null" and reply.error_data != null:
+				return false
+			if path == "/error":
+				if reply.error_data != {"items": [7]}:
+					return false
+				reply.error_data.items[0] = 0
+	return true
+
 func _run() -> void:
 	root.add_child(_source)
 	root.add_child(_reads)
@@ -58,5 +96,6 @@ func _run() -> void:
 		"first":1, "second":1, "page":2, "header":3, "create":4,
 		"create_again":5, "new_session":6, "refresh":7}
 	ok = ok and _issues == {"first":"TYPE_MISMATCH", "second":"TYPE_MISMATCH"}
+	ok = ok and _check_shared_errors()
 	print("Concurrent query isolation ", ok)
 	quit(0 if ok else 1)

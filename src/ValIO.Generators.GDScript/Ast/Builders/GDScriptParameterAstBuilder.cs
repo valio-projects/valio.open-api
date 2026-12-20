@@ -1,7 +1,4 @@
-using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
-using ValIO.Core.Ast.Nodes.Expressions;
-using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
@@ -45,40 +42,6 @@ internal sealed class GDScriptParameterAstBuilder(IrDocumentContext document)
             if (header.Style is not (null or IrParameterStyle.Simple) || !IsScalarOrList(header.Type))
                 return Diagnostic("header", header, IrParameterStyle.Simple);
         return null;
-    }
-
-    /// <summary>Checks each supplied parameter independently before formatting the path, query or headers.</summary>
-    /// <param name="arguments">Positional arguments and their diagnostic paths in the request object.</param>
-    /// <param name="json">Shared schema checks for scalar values, enum members and array elements.</param>
-    /// <param name="statements">The statements before the transport call.</param>
-    public static void Validate(IReadOnlyList<GodotArgument> arguments, GDScriptJsonAstBuilder json,
-        List<StatementNode> statements)
-    {
-        foreach (var argument in arguments)
-        {
-            if (argument.Parameter is not { } parameter)
-                continue;
-
-            var type = argument.Type.Constraints is null && parameter.Constraints is not null
-                ? argument.Type.WithConstraints(parameter.Constraints) : argument.Type;
-            // Check a separate slot so decoding a collection cannot replace the caller's wire values.
-            var slot = Id("_checked_" + argument.Name);
-            var check = json.DecodeInPlace(type, slot, [GodotRequestAstBuilder.Reject()], Str(argument.Path));
-            if (check is null)
-                continue;
-            var value = Id(argument.Name);
-            var declaration = new VariableDeclarationStatementNode(slot.Identifier, TypeOf("Variant"), value);
-            if (argument.Required)
-            {
-                statements.Add(declaration);
-                statements.AddRange(check.Statements);
-            }
-            else
-            {
-                var supplied = new BinaryExpressionNode(value, BinaryOperator.NotEqual, Null());
-                statements.Add(new IfStatementNode(supplied, new BlockNode([declaration, .. check.Statements])));
-            }
-        }
     }
 
     /// <summary>Separates array delimiters from item data so reserved characters are encoded exactly once.</summary>

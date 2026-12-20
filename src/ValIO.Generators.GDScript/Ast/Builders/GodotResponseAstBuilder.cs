@@ -14,7 +14,7 @@ using static ValIO.Generators.GDScript.Ast.Nodes.Gd;
 
 namespace ValIO.Generators.GDScript.Ast.Builders;
 
-/// <summary>Exposes an operation's decoded success value alongside its complete transport response.</summary>
+/// <summary>Exposes an operation's typed success and error values alongside the original transport response.</summary>
 /// <param name="naming">The naming rules used by the client and model scripts.</param>
 /// <param name="typeMapper">The shared mapper used to discover model references.</param>
 /// <param name="context">The active model generation settings.</param>
@@ -27,6 +27,7 @@ internal sealed class GodotResponseAstBuilder(
     [
         ("ok", "bool", "True when the request and response decoding succeeded."),
         ("status", "int", "HTTP status code, or zero when no HTTP response was received."),
+        ("duration_ms", "int", "Elapsed transport time in milliseconds, including middleware and network I/O."),
         ("error", "String", "Error code, empty on success."),
         ("validation", "Transport.Validation", "Structural diagnostics from the transport and generated readers."),
         ("raw", "PackedByteArray", "Original response bytes before decoding."),
@@ -41,12 +42,18 @@ internal sealed class GodotResponseAstBuilder(
     {
         var source = Id("source");
         var members = new List<DeclarationNode> { Preload("Transport", transportPath) };
-        var successes = GodotResponseSelection.Successes(operation).ToArray();
-        var type = SelectPayload(successes.Select(item => item.Response), members);
-        var mixed = type is SimpleTypeNode { Name.Name: "Variant" };
-        var readers = BuildReaders(operation, members, mixed).ToArray();
+        var successes = GodotResponseSelection.Successes(operation).Select(item => item.Response).ToArray();
+        var errors = operation.Responses.Where(item => GodotResponseSelection.ErrorRanges(operation, item).Any()).ToArray();
+        var cases = successes.Concat(errors).DistinctBy(item => item.StatusCode, StringComparer.OrdinalIgnoreCase).ToArray();
+        var successType = SelectPayload(successes, members);
+        var errorType = SelectPayload(errors, members, preserveNull: true);
+        var readers = BuildReaders(cases, successes, errors, members, successType, errorType).ToArray();
+        members.Add(GodotResponseStatusAstBuilder.Declaration(cases));
+        members.Add(new PropertyDeclarationNode(new("status_case"), TypeOf("Status"),
+            defaultValue: GodotResponseStatusAstBuilder.Case(null),
+            documentation: new CommentNode("Matched declaration for use with match. Exact codes take precedence over ranges and default.")));
         members.Add(new PropertyDeclarationNode(new("response"), TypeOf("Transport.Response"),
-            documentation: new CommentNode("Complete transport response, including error payloads.")));
+            documentation: new CommentNode("Complete transport response. On HTTP errors response.data retains the original payload.")));
         var body = new List<StatementNode> { Assign(Id("response"), source) };
         foreach (var (name, fieldType, description) in TransportFields)
         {
@@ -54,23 +61,38 @@ internal sealed class GodotResponseAstBuilder(
             body.Add(Assign(Id(name), Member(source, name)));
         }
 
+        if (cases.Length > 0)
+        {
+            members.Add(GodotResponseStatusAstBuilder.Selector(cases));
+            body.Add(Assign(Id("status_case"), Call("_select_status", Id("status"))));
+        }
+
         members.Add(new PropertyDeclarationNode(new("has_data"), TypeOf("bool"), defaultValue: Bool(false),
             documentation: new CommentNode("True for a declared non-null success value, including false and zero.")));
-        members.Add(new PropertyDeclarationNode(new("data"), type,
+        members.Add(new PropertyDeclarationNode(new("data"), successType,
             documentation: new CommentNode("Decoded success value. Check has_data before reading it.")));
-        if (successes.Any(item => HasBody(item.Response)))
+        members.Add(new PropertyDeclarationNode(new("has_error_data"), TypeOf("bool"), defaultValue: Bool(false),
+            documentation: new CommentNode("True for a decoded HTTP error body, including a declared JSON null.")));
+        members.Add(new PropertyDeclarationNode(new("error_data"), errorType,
+            documentation: new CommentNode("Decoded HTTP error value. Check has_error_data before reading it.")));
+        if (errors.Any(HasBody))
+        {
+            body.Add(Assign(Id("has_error_data"), Member(source, "has_error_data")));
+            body.Add(new IfStatementNode(Id("has_error_data"), new BlockNode([
+                Assign(Id("error_data"), Member(source, "error_data")),
+                new ReturnStatementNode()
+            ])));
+        }
+
+        if (successes.Any(HasBody))
         {
             body.Add(Guard(Not(Member(source, "ok"))));
             body.Add(Guard(new BinaryExpressionNode(Member(source, "data"), BinaryOperator.Equal, Null())));
-            foreach (var (response, status) in successes)
-            {
-                var read = ReadPayload(response, source);
-                if (status is null)
-                    body.AddRange(read);
-                else
-                    body.Add(new IfStatementNode(new BinaryExpressionNode(Member(source, "status"), BinaryOperator.Equal, Num(status.Value)),
-                        new BlockNode([.. read, new ReturnStatementNode()])));
-            }
+            body.Add(Guard(Matches(null)));
+            foreach (var empty in successes.Where(item => !HasBody(item)))
+                body.Add(Guard(Matches(empty)));
+            body.Add(Assign(Id("data"), Member(source, "data")));
+            body.Add(Assign(Id("has_data"), Bool(true)));
         }
 
         members.Add(new MethodDeclarationNode(new("_init"), TypeOf("void"),
@@ -81,103 +103,74 @@ internal sealed class GodotResponseAstBuilder(
         return new GDScriptFileNode(members, documentation: new CommentNode(descriptionText.TrimEnd()));
     }
 
-    /// <summary>Reads one matched success body without coercing error payloads or empty representations.</summary>
-    /// <param name="response">The exact declaration or fallback selected for this status.</param>
-    /// <param name="source">The incoming transport response.</param>
-    /// <returns>Statements exposing only the payload previously validated by the direct client.</returns>
-    private static IEnumerable<StatementNode> ReadPayload(IrResponse response, ExpressionNode source)
-    {
-        if (!HasBody(response))
-            yield break;
-
-        var data = Member(source, "data");
-        var media = GodotResponseSelection.MediaTypes(response);
-        if (media.Count > 0 && !media.Any(GodotResponseSelection.IsJson))
-            yield return Guard(Not(Is(data, "PackedByteArray")));
-        yield return Assign(Id("data"), data);
-        yield return Assign(Id("has_data"), Bool(true));
-    }
-
-    /// <summary>Builds typed readers for heterogeneous successes and errors without replacing error payloads.</summary>
-    /// <param name="operation">The operation declaring the individual status contracts.</param>
+    /// <summary>Exposes typed accessors for errors and heterogeneous successes using only previously decoded values.</summary>
+    /// <param name="cases">Reachable status declarations in the operation.</param>
+    /// <param name="successes">The declarations used for successful calls.</param>
+    /// <param name="errors">The declarations used for HTTP errors.</param>
     /// <param name="imports">Imports shared by success and error types.</param>
-    /// <param name="mixed">Whether success payloads cannot share a static type.</param>
-    /// <returns>One typed reader per reachable JSON object declaration.</returns>
-    private IEnumerable<MethodDeclarationNode> BuildReaders(IrOperation operation, List<DeclarationNode> imports, bool mixed)
+    /// <param name="successType">The operation-wide success data type.</param>
+    /// <param name="errorType">The operation-wide error data type.</param>
+    /// <returns>One reader per applicable declaration, including shared default responses.</returns>
+    private IEnumerable<MethodDeclarationNode> BuildReaders(IReadOnlyList<IrResponse> cases, IrResponse[] successes,
+        IrResponse[] errors, List<DeclarationNode> imports, TypeNode successType, TypeNode errorType)
     {
-        if (!context.Configuration.GenerateModels)
-            yield break;
-
-        foreach (var response in operation.Responses)
+        foreach (var response in cases.Where(HasBody))
         {
-            var success = mixed && GodotResponseSelection.Successes(operation).Any(item => ReferenceEquals(item.Response, response));
-            var errors = GodotResponseSelection.ErrorRange(operation, response);
-            if (!success && errors is null)
-                continue;
-            if (GodotResponseSelection.JsonType(response) is not { } schema ||
-                IrTypeQueries.UnwrapNullableOptional(schema) is not IrModelReference reference ||
-                !document.ModelsByName.TryGetValue(reference.ModelName, out var model) || model.ScalarType is not null)
+            var success = successes.Contains(response);
+            var error = errors.Contains(response);
+            if (!error && !IsVariant(successType))
                 continue;
 
-            var alias = Import(model, imports);
-            var data = Member(Id("response"), "data");
-            var statements = new List<StatementNode>();
-            if (success)
+            var type = SelectPayload([response], imports);
+            var initial = Fallback(type);
+            ExpressionNode fallback = initial is null ? Null() : Id("fallback");
+            ParameterDeclarationNode[] parameters = initial is null ? [] : [new(new("fallback"), type, defaultValue: initial)];
+            var statements = new List<StatementNode>
             {
-                // A default declaration may serve both the success and error paths.
-                var read = new List<StatementNode>();
-                if (int.TryParse(response.StatusCode, out var status))
-                    read.Add(RejectStatus(BinaryOperator.NotEqual, status));
-                else
-                    foreach (var exact in GodotResponseSelection.Overrides(operation, 200, 299))
-                        read.Add(RejectStatus(BinaryOperator.Equal, exact));
-                read.Add(Guard(Not(Is(data, alias.Identifier.Name)), Null()));
-                read.Add(new ReturnStatementNode(data));
-                statements.Add(new IfStatementNode(Id("ok"), new BlockNode(read)));
+                Guard(new BinaryExpressionNode(Id("status_case"), BinaryOperator.NotEqual, GodotResponseStatusAstBuilder.Case(response)), fallback)
+            };
+            if (success && error)
+            {
+                // A default response may cover both unlisted successes and unlisted errors.
+                statements.Add(new IfStatementNode(Id("has_data"), new BlockNode([new ReturnStatementNode(Id("data"))])));
             }
 
-            if (errors is { } range)
-                statements.AddRange(ReadError(operation, range, data, alias));
-            else
-                statements.Add(new ReturnStatementNode(Null()));
-            yield return new MethodDeclarationNode(new($"as_http_{response.StatusCode.ToLowerInvariant()}"), new SimpleTypeNode(alias.Identifier),
-                body: new BlockNode(statements), documentation: new CommentNode(
-                    $"Reads HTTP {response.StatusCode} as {model.Name}. Returns null for a different status or invalid data. {response.Description}".TrimEnd()));
+            var payload = Id(error ? "error_data" : "data");
+            statements.Add(Guard(Not(Id(error ? "has_error_data" : "has_data")), fallback));
+            if (error && initial is not null && IsVariant(errorType))
+                statements.Add(Guard(new BinaryExpressionNode(payload, BinaryOperator.Equal, Null()), fallback));
+            statements.Add(new ReturnStatementNode(payload));
+            var missing = initial is null ? "null" : "fallback";
+            yield return new MethodDeclarationNode(new($"as_http_{response.StatusCode.ToLowerInvariant()}"), type,
+                parameters, new BlockNode(statements), documentation: new CommentNode(
+                    $"Reads the decoded HTTP {response.StatusCode} body. Returns {missing} if absent or unmatched. {response.Description}".TrimEnd()));
         }
     }
 
-    /// <summary>Rejects unrelated statuses before parsing a matching error with the call's diagnostics.</summary>
-    /// <param name="operation">The operation declaring the error interval and any exact overrides.</param>
-    /// <param name="range">The inclusive interval served by this reader.</param>
-    /// <param name="data">The unmodified transport payload.</param>
-    /// <param name="alias">The imported model script.</param>
-    /// <returns>Individual status guards and a call to the model's validated factory.</returns>
-    private static IEnumerable<StatementNode> ReadError(IrOperation operation, (int First, int Last) range,
-        ExpressionNode data, ExpressionNode alias)
+    /// <summary>Supplies a typed default for value types that cannot return null in GDScript.</summary>
+    /// <param name="type">The result type of a status accessor.</param>
+    /// <returns>The fallback initializer, or no parameter for nullable references and variants.</returns>
+    private static ExpressionNode? Fallback(TypeNode type) => type switch
     {
-        if (range.First == range.Last)
-        {
-            yield return RejectStatus(BinaryOperator.NotEqual, range.First);
-        }
-        else
-        {
-            yield return RejectStatus(BinaryOperator.LessThan, range.First);
-            yield return RejectStatus(BinaryOperator.GreaterThan, range.Last);
-            foreach (var exact in GodotResponseSelection.Overrides(operation, range.First, range.Last))
-                yield return RejectStatus(BinaryOperator.Equal, exact);
-        }
+        ArrayTypeNode => new GDScriptArrayExpressionNode(),
+        DictionaryTypeNode => new GDScriptDictionaryExpressionNode(),
+        SimpleTypeNode { Name.Name: "bool" } => Bool(false),
+        SimpleTypeNode { Name.Name: "int" or "float" } => Num(0),
+        SimpleTypeNode { Name.Name: "String" } => Str(""),
+        SimpleTypeNode { Name.Name: "PackedByteArray" or "Array" or "Dictionary" } named => Call(named.Name.Name),
+        _ => null
+    };
 
-        // A malformed wire payload or a previous call to this reader already reported the failure.
-        yield return Guard(Not(Member(Id("validation"), "ok")), Null());
-        yield return new ReturnStatementNode(Invoke(alias, "from_dict", data, Id("validation"), Str("response.body")));
-    }
+    /// <summary>Identifies a slot where heterogeneous or nullable values are stored without coercion.</summary>
+    /// <param name="type">The aggregate response field type.</param>
+    /// <returns>True when the field is a Variant.</returns>
+    private static bool IsVariant(TypeNode type) => type is SimpleTypeNode { Name.Name: "Variant" };
 
-    /// <summary>Skips a typed reader without reporting errors for unrelated statuses.</summary>
-    /// <param name="comparison">The comparison identifying a status outside the reader's scope.</param>
-    /// <param name="code">The exact status or interval boundary.</param>
-    /// <returns>A guard returning null for a nonmatching status.</returns>
-    private static IfStatementNode RejectStatus(BinaryOperator comparison, int code) =>
-        Guard(new BinaryExpressionNode(Id("status"), comparison, Num(code)), Null());
+    /// <summary>Compares a resolved declaration with the expected status case.</summary>
+    /// <param name="response">The expected declaration, or null for an undeclared status.</param>
+    /// <returns>An equality test with no additional status dispatch.</returns>
+    private static BinaryExpressionNode Matches(IrResponse? response) =>
+        new(Id("status_case"), BinaryOperator.Equal, GodotResponseStatusAstBuilder.Case(response));
 
     /// <summary>Places each rejection on its own line for source-level debugging.</summary>
     /// <param name="condition">The single reason to stop processing.</param>
@@ -198,15 +191,16 @@ internal sealed class GodotResponseAstBuilder(
         response.ContentTypes.Count > 0 || response.MediaTypes.Count > 0 ||
         response.Type is not (null or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Void });
 
-    /// <summary>Chooses a shared type when all success payloads agree.</summary>
-    /// <param name="successes">The reachable success declarations in dispatch order.</param>
+    /// <summary>Chooses a shared type when the payload schemas agree.</summary>
+    /// <param name="responses">The declarations that can populate this field.</param>
     /// <param name="imports">The script declarations to receive any model preloads.</param>
-    /// <returns>The narrowest safe hint for the success data field.</returns>
-    private TypeNode SelectPayload(IEnumerable<IrResponse> successes, List<DeclarationNode> imports)
+    /// <param name="preserveNull">Whether this field must retain a decoded JSON null.</param>
+    /// <returns>The narrowest safe type hint for the payload.</returns>
+    private TypeNode SelectPayload(IEnumerable<IrResponse> responses, List<DeclarationNode> imports, bool preserveNull = false)
     {
         var schemas = new List<IrType?>();
         var binary = false;
-        foreach (var response in successes.Where(HasBody))
+        foreach (var response in responses.Where(HasBody))
         {
             var media = GodotResponseSelection.MediaTypes(response);
             binary |= media.Any(name => !GodotResponseSelection.IsJson(name));
@@ -221,7 +215,7 @@ internal sealed class GodotResponseAstBuilder(
         if (binary || schemas.FirstOrDefault() is not { } schema)
             return TypeOf("Variant");
 
-        // The presence guard removes outer nullability. Collection elements retain their declared nullability.
+        // Compare payload shapes separately from root nullability. Collection elements retain their nullability.
         var value = IrTypeQueries.UnwrapNullableOptional(schema);
         if (value is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Void } ||
             schemas.Any(other => other is null || !IrTypeComparer.AreSemanticallyEqual(value,
@@ -229,6 +223,8 @@ internal sealed class GodotResponseAstBuilder(
             !context.Configuration.GenerateModels && typeMapper.GetImportTarget(value) is not null)
             return TypeOf("Variant");
 
+        if (preserveNull && schemas.FirstOrDefault(item => item is IrNullableType) is { } nullable)
+            value = nullable;
         return GDScriptIrTypeMapper.MapValueType(value, document, model => Import(model, imports));
     }
 

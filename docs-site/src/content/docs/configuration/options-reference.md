@@ -411,7 +411,11 @@ Select `gdscript` for Godot 4.5 or newer. Copy the full `godot/addons/valio` dir
 
 Use `Model.parse(input)` and `model.serialize()` to inspect issues in the
 editor or in the game. Pure data models are marked `@tool`. The client emits
-`validation_failed(operation, error, status, issues)` for a rejected call.
+`validation_failed(operation, error, status, issues)` for a contract violation
+and `operation_completed(operation, status, error, duration_ms, issue_count)`
+once for every call. Direct and grouped methods decode declared HTTP errors
+into `error_data` before returning. Grouped responses also expose `status_case`
+and typed readers for the matching status, range or default.
 The HTTP transport is a runtime dependency only.
 
 ## F#

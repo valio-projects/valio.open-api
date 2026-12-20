@@ -10,6 +10,7 @@ var _failures := 0
 
 func _initialize() -> void:
 	_test_paths_and_merge()
+	_test_response_contract()
 	_test_limits_and_fork()
 	_test_forms()
 	print("ValIO validation checks: %d, failures: %d" % [_checks, _failures])
@@ -41,6 +42,60 @@ func _test_paths_and_merge() -> void:
 	first.validation.merge(result)
 	_check(not first.validation.ok and second.validation.ok and second.validation.issues.is_empty(),
 			"response validation is never shared")
+
+
+func _test_response_contract() -> void:
+	var reply := Transport.Response.new()
+	_check(not reply.can_decode() and reply.duration_ms == 0 and not reply.has_error_data
+			and reply.error_data == null, "new response has no HTTP outcome or error model")
+	for status in [100, 199, 300, 400, 500, 599]:
+		reply.status = status
+		reply.error = ""
+		_check(reply.can_decode(), "custom transport may omit HTTP_ERROR for non-success")
+		reply.error = "HTTP_ERROR"
+		_check(reply.can_decode(), "non-success with a valid error payload")
+		reply.ok = true
+		_check(not reply.can_decode(), "non-success cannot be marked ok")
+		reply.ok = false
+	for status in [200, 299]:
+		reply.status = status
+		reply.error = ""
+		_check(not reply.can_decode(), "2xx needs successful transport")
+		reply.ok = true
+		_check(reply.can_decode(), "valid 2xx response")
+		reply.error = "HTTP_ERROR"
+		_check(not reply.can_decode(), "2xx with contradictory HTTP_ERROR")
+		reply.ok = false
+	reply.error = ""
+	for status in [-1, 0, 99, 600]:
+		reply.status = status
+		_check(not reply.can_decode(), "invalid HTTP status")
+	reply.status = 422
+	for code in ["NETWORK", "CANCELLED", "TIMEOUT", "BODY_TOO_LARGE", "INVALID_RESPONSE", "CUSTOM"]:
+		reply.error = code
+		_check(not reply.can_decode(), "transport or application failure blocks error decoding")
+	reply.error = "HTTP_ERROR"
+	reply.data = {"detail": "original"}
+	reply.validation.add("response.body", "TYPE_MISMATCH")
+	_check(not reply.can_decode() and reply.error == "HTTP_ERROR" and reply.data == {"detail": "original"}
+			and reply.validation.issues.size() == 1, "validation blocks conversion without mutating the response")
+	var missing := Transport.Response.missing()
+	_check(not missing.can_decode() and missing.status == 0 and missing.error == "INVALID_RESPONSE"
+			and not missing.validation.ok and missing.validation.issues.size() == 1
+			and missing.validation.issues[0].path == "response" and missing.validation.issues[0].code == "MISSING_RESPONSE",
+			"missing custom response has an independent diagnostic")
+	var broken := Transport.Response.new()
+	broken.status = 409
+	broken.ok = true
+	broken.normalize_failure()
+	_check(not broken.ok and broken.error == "INVALID_RESPONSE" and broken.status == 409
+			and broken.validation.issues[0].code == "HTTP_STATUS_MISMATCH", "HTTP error marked successful")
+	broken.validation = null
+	broken.normalize_failure()
+	_check(broken.validation.issues[0].code == "MISSING_VALIDATION", "missing validation rejected safely")
+	var cancelled := Transport.Response.new("CANCELLED")
+	cancelled.normalize_failure()
+	_check(cancelled.error == "CANCELLED" and cancelled.validation.ok, "explicit failure survives normalization")
 
 
 func _test_limits_and_fork() -> void:

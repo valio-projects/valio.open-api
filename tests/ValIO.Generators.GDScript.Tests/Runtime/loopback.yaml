@@ -64,6 +64,33 @@ paths:
             schema: { $ref: "#/components/schemas/SubmitForm" }
       responses:
         "204": { description: Form accepted. }
+  /cases:
+    get:
+      operationId: readCase
+      responses:
+        "1XX":
+          description: Progress.
+          content:
+            application/json:
+              schema: { type: integer }
+        "3XX":
+          description: Redirect.
+          content:
+            application/json:
+              schema: { type: string }
+        "304": { description: Not modified. }
+        "4XX":
+          description: Retry hint.
+          content:
+            application/json:
+              schema: { type: boolean, nullable: true }
+        default:
+          description: Remaining conflicts.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/EditConflict" }
   /upload:
     post:
       operationId: uploadItem

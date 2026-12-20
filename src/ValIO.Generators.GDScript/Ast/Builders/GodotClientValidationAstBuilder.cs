@@ -15,6 +15,19 @@ internal static class GodotClientValidationAstBuilder
     /// <summary>Reserves the public signal name when allocating method and argument identifiers.</summary>
     internal const string SignalName = "validation_failed";
 
+    /// <summary>Reserves the completion hook for observations after status-specific validation.</summary>
+    internal const string CompletedSignalName = "operation_completed";
+
+    /// <summary>Exposes a bounded diagnostic surface with no user inputs, tokens or response payloads.</summary>
+    /// <returns>The client completion signal shared by all transports and entry points.</returns>
+    public static GDScriptSignalNode Completed() => new(new(CompletedSignalName), [
+        new(new("operation"), TypeOf("String")),
+        new(new("status"), TypeOf("int")),
+        new(new("error"), TypeOf("String")),
+        new(new("duration_ms"), TypeOf("int")),
+        new(new("issue_count"), TypeOf("int"))
+    ], new CommentNode("Emitted once after decoding, including local rejections. Duration measures the transport in milliseconds."));
+
     /// <summary>Declares a typed editor-visible event without exposing a request or transport response.</summary>
     /// <returns>The signal shared by the positional and contract entry points.</returns>
     public static GDScriptSignalNode Signal() => new(new(SignalName), [
@@ -36,7 +49,7 @@ internal static class GodotClientValidationAstBuilder
     /// <param name="response">The completed local or transport response.</param>
     /// <returns>The return statement for the current method.</returns>
     public static ReturnStatementNode Report(ExpressionNode response) =>
-        new(Call("_report_validation", Id("_operation"), response));
+        new(Call("_complete", Id("_operation"), response));
 
     /// <summary>Copies only structural issues and restricts the signal to the two client validation error codes.</summary>
     /// <returns>The sole signal emitter, shared by local guards and transport failures.</returns>
@@ -47,10 +60,13 @@ internal static class GodotClientValidationAstBuilder
         var codes = new GDScriptArrayExpressionNode([Str("INVALID_REQUEST"), Str("INVALID_RESPONSE")]);
         var finish = new ReturnStatementNode(response);
         var snapshot = Id("snapshot");
-        return new MethodDeclarationNode(new("_report_validation"), TypeOf("Transport.Response"), [
+        return new MethodDeclarationNode(new("_complete"), TypeOf("Transport.Response"), [
             new(new("operation"), TypeOf("String")),
             new(new("response"), TypeOf("Transport.Response"))
         ], new BlockNode([
+            Expr(Invoke(Id(CompletedSignalName), "emit", Id("operation"), Member(response, "status"),
+                Invoke(response, "metric_error"), Member(response, "duration_ms"),
+                Invoke(Member(Member(response, "validation"), "issues"), "size"))),
             new IfStatementNode(Member(response, "ok"), new BlockNode([finish])),
             new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot, Invoke(codes, "has", error)),
                 new BlockNode([finish])),
@@ -75,15 +91,14 @@ internal static class GodotClientValidationAstBuilder
             Report(Id("response"))
         ]), documentation: new CommentNode("Rejects an invalid request before sending any bytes."));
 
-    /// <summary>Marks a rejected success payload without replacing any transport fields or diagnostics.</summary>
-    /// <returns>The private helper called by each failed decoding guard.</returns>
+    /// <summary>Marks a rejected payload without replacing the original data or HTTP status.</summary>
+    /// <returns>The static rejection helper in the standalone response decoder.</returns>
     public static MethodDeclarationNode InvalidResponse() =>
         new(new("_invalid_response"), TypeOf("Transport.Response"), [
-            new(new("_operation"), TypeOf("String")),
             new(new("response"), TypeOf("Transport.Response"))
         ], new BlockNode([
             Assign(Member(Id("response"), "ok"), Bool(false)),
             Assign(Member(Id("response"), "error"), Str("INVALID_RESPONSE")),
-            Report(Id("response"))
-        ]), documentation: new CommentNode("Preserves the original payload and its diagnostics."));
+            new ReturnStatementNode(Id("response"))
+        ]), isStatic: true, documentation: new CommentNode("Preserves the original payload and its diagnostics."));
 }

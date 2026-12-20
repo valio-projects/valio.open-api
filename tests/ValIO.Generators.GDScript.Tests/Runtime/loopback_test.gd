@@ -8,6 +8,20 @@ var _failed := false
 var _events: Array[String] = []
 
 
+class StatusTransport extends Http:
+	var code := 0
+	var payload: Variant
+
+	## Supplies status cases that a real HTTP stack would follow or consume internally.
+	func request(_method: HTTPClient.Method, _path: String, _query: Dictionary = {},
+			_request_headers: Dictionary = {}, _body: Variant = null) -> Response:
+		var reply := Response.new("HTTP_ERROR")
+		reply.status = code
+		reply.data = payload
+		reply.duration_ms = 17
+		return reply
+
+
 func _initialize() -> void:
 	_run.call_deferred()
 
@@ -21,6 +35,7 @@ func _run() -> void:
 	api.validation_failed.connect(_on_validation_failed)
 	var result: Api.ChangeItemResponse = await api.change_item_request(null)
 	_issue(result.validation, "request", "REQUIRED")
+	_check(result.status_case == Api.ChangeItemResponse.Status.UNDECLARED, "local rejection has no HTTP case")
 	var request := Api.ChangeItemRequest.new()
 	request.path = null
 	result = await api.change_item_request(request)
@@ -71,6 +86,8 @@ func _run() -> void:
 	result = await api.change_item_request(request)
 	_check(result.ok and result.status == 200 and result.has_data, "successful response: " + result.error)
 	_check(result.data is Api.ModelItemResult and result.data.revision == 7, "typed success value")
+	_check(result.status_case == Api.ChangeItemResponse.Status.HTTP_200, "matched success case")
+	_check(not result.has_error_data and result.error_data == null, "success has no error value")
 	_check(result.as_http_409() == null, "error reader excludes successful responses")
 	_check(result.headers.has("X-Revision: 7") and result.raw.get_string_from_utf8() == '{"revision":7}',
 			"original headers and bytes")
@@ -82,6 +99,8 @@ func _run() -> void:
 			"wrong JSON field type preserves the wire value outside typed data")
 	_check(result.validation == result.response.validation, "typed and wire diagnostics are shared")
 	_issue(result.validation, "response.body.revision", "INVALID_INTEGER")
+	_check(result.status_case == Api.ChangeItemResponse.Status.HTTP_200, "invalid body keeps the HTTP case")
+	_check(not result.has_error_data, "invalid success does not become an HTTP error value")
 	_check(_events == ["changeItem INVALID_RESPONSE 200 response.body.revision"], "one event for the malformed reply")
 
 	request.path.item_id = "conflict"
@@ -89,14 +108,17 @@ func _run() -> void:
 	_check(not result.ok and not result.has_data and result.data == null and result.status == 409
 			and result.error == "HTTP_ERROR" and result.response.data == {"reason": "changed"},
 			"HTTP errors remain available through the transport response")
+	match result.status_case:
+		Api.ChangeItemResponse.Status.HTTP_409:
+			_check(result.has_error_data and result.error_data.reason == "changed", "typed HTTP error")
+		_:
+			_check(false, "expected the declared conflict case")
 	var conflict := result.as_http_409()
-	_check(conflict != null and conflict.reason == "changed", "typed HTTP error")
+	_check(conflict != null and conflict == result.response.error_data, "typed reader uses the decoded error")
 	result.response.data = {"reason":false}
-	_check(result.as_http_409() == null, "unexpected error shape")
-	_issue(result.validation, "response.body.reason", "TYPE_MISMATCH")
-	_check(result.as_http_409() == null, "repeat a failed error read")
-	_issue(result.validation, "response.body.reason", "TYPE_MISMATCH")
-	_check(_events.size() == 1, "regular HTTP errors and lazy readers do not notify twice")
+	_check(result.as_http_409() == conflict and result.error_data == conflict, "reader never reparses the wire value")
+	_check(result.validation.ok and result.validation.issues.is_empty(), "reading the error leaves diagnostics unchanged")
+	_check(_events.size() == 1, "valid HTTP errors and repeated reads emit no validation events")
 
 	var form := Api.SubmitFormRequest.new()
 	form.body = Api.ModelSubmitForm.new()
@@ -119,9 +141,47 @@ func _run() -> void:
 	upload.body.file = PackedByteArray([0, 255, 13, 10, 128, 0])
 	sent = await api.upload_item_request(upload)
 	_check(sent.ok and sent.status == 204 and not sent.has_data, "multipart upload: " + sent.error)
+	await _status_cases()
 	if not _failed:
 		print("VALIO_LOOPBACK_OK")
 	quit(1 if _failed else 0)
+
+
+func _status_cases() -> void:
+	var transport := StatusTransport.new()
+	var api := Api.new(transport)
+	var request := Api.ReadCaseRequest.new()
+	transport.code = 103
+	transport.payload = 0.0
+	var result := await api.read_case_request(request)
+	_check(result.duration_ms == 17, "duration copied from the original response")
+	_check(result.status_case == Api.ReadCaseResponse.Status.HTTP_1XX and result.as_http_1xx(-1) == 0,
+			"informational range preserves zero")
+	transport.code = 302
+	transport.payload = "next"
+	result = await api.read_case_request(request)
+	_check(result.as_http_3xx() == "next" and result.as_http_1xx(-1) == -1, "redirect range")
+	transport.code = 304
+	transport.payload = null
+	result = await api.read_case_request(request)
+	_check(result.status_case == Api.ReadCaseResponse.Status.HTTP_304 and not result.has_error_data
+			and result.validation.ok, "explicit empty response overrides redirect range")
+	transport.code = 403
+	transport.payload = false
+	result = await api.read_case_request(request)
+	_check(result.has_error_data and not result.as_http_4xx(true), "false is present")
+	transport.payload = null
+	result = await api.read_case_request(request)
+	_check(result.has_error_data and result.error_data == null and result.as_http_4xx(true),
+			"nullable error preserves null and supplies a typed fallback")
+	transport.code = 500
+	transport.payload = [{"reason": "another edit"}]
+	result = await api.read_case_request(request)
+	var conflicts := result.as_http_default()
+	_check(result.status_case == Api.ReadCaseResponse.Status.DEFAULT and conflicts.size() == 1
+			and conflicts[0].reason == "another edit" and result.response.data[0] is Dictionary,
+			"default decodes typed error objects without replacing the original array")
+	transport.free()
 
 
 func _on_validation_failed(operation: String, error: String, status: int, issues: Array[Api.Validation.Issue]) -> void:

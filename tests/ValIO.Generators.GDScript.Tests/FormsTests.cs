@@ -79,10 +79,14 @@ public sealed class FormsTests
         };
         var context = await GenerateAsync(operation);
         context.Warnings.Should().BeEmpty();
-        context.GeneratedFiles.Single().Content.Should().Contain("Transport.encode_path_segment(id)")
-            .And.Contain("validation.add(\"request.path.id\", \"TYPE_MISMATCH\", \"Array\")")
-            .And.Contain("Validation.index(\"request.query.csv\"")
-            .And.Contain("Validation.index(\"request.headers.x_tags\"")
+        context.GeneratedFiles.Single(file => file.RelativePath == "request_validator.gd").Content.Should()
+            .Contain("validation.add(path, \"TYPE_MISMATCH\", \"Array\")")
+            .And.Contain("Validation.index(path");
+        context.GeneratedFiles.Single(file => file.RelativePath == "api_client.gd").Content.Should()
+            .Contain("Transport.encode_path_segment(id)")
+            .And.Contain("id, validation, \"request.path.id\"")
+            .And.Contain("csv, validation, \"request.query.csv\"")
+            .And.Contain("tags, validation, \"request.headers.x_tags\"")
             .And.Contain("\"id\": id_2")
             .And.Contain("\"csv\": Transport.QueryList.new(csv, \",\")")
             .And.Contain("\"words\": Transport.QueryList.new(words, \"%20\")")

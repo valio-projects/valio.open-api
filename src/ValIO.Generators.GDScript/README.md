@@ -58,7 +58,11 @@ func _ready() -> void:
 
 Each operation offers a direct method and an optional method ending in `_request`. Set `generateContracts` to false for direct methods only. Grouped requests expose separate path, query and header models when needed. The generated response contains the decoded success type, status, headers, error and raw bytes.
 
-For JSON object responses, typed readers such as `result.as_http_409()`, `result.as_http_4xx()` and `result.as_http_default()` check the status and validate the model. An exact status takes precedence over a range, and a range takes precedence over the default. Mixed success types expose their own readers, such as `result.as_http_200()`. A mismatch returns null. A network failure never selects an HTTP fallback. The original error remains in `result.response.data`. Treat diagnostic payloads as sensitive.
+Both entry points validate declared HTTP bodies before returning. Install the matching runtime with the client, including `request_validator.gd` and `response_decoder.gd` from the generated directory when present. The first file shares checks for parameter types and constraints. The second shares readers for equivalent response schemas. These checks also run with `generateContracts` disabled.
+
+The client selects an exact HTTP status, then a matching range, then the OpenAPI default. A network failure never selects an HTTP fallback. The direct method returns decoded successes in `data`. On an HTTP failure, `data` retains the original payload and `error_data` holds the validated error. Check `has_error_data` to distinguish a declared JSON null from a missing result. A schema mismatch returns `INVALID_RESPONSE` with the actual status and field paths in `validation.issues`. Unmatched statuses keep the transport result untyped. Treat raw bytes, headers and original payloads as sensitive.
+
+With contracts enabled, use `match result.status_case` and the response's nested `Status` enum. `Status.UNDECLARED` covers missing and unmatched HTTP statuses. Check `result.status` for the actual number. Typed readers such as `result.as_http_409()`, `result.as_http_4xx()` and `result.as_http_default()` reuse the decoded value. An unmatched reader returns null for object models or the supplied fallback for value types. For heterogeneous error types use the specific reader after checking `has_error_data`. The original error remains in `result.response.data`.
 
 Configure [bearer tokens, middleware and concurrent queries](../../godot/README.md) once per transport. See [form and file examples](../../godot/forms.md) for URL encoding and multipart uploads. A custom transport implements the abstract `request` method. Scripts use local preloads so that two generated APIs can coexist without competing global class names.
 
@@ -94,7 +98,7 @@ func _enter_tree() -> void:
 	assert(cart.samples[0].amount == 2)
 ```
 
-In the game, connect `client.validation_failed` to a method accepting `(operation: String, error: String, status: int, issues: Array[Api.Validation.Issue])`. Each rejected call emits once. The signal supplies an independent copy of the issues, without the model or raw response. Keep dynamic dictionary keys out of metrics. A local rejection has status zero. The [runtime guide](../../godot/README.md) covers interceptors, cancellation and credential handling.
+Connect `client.validation_failed` to a method accepting `(operation: String, error: String, status: int, issues: Array[Api.Validation.Issue])`. Each invalid request or response emits once. The signal supplies an independent copy of the issues, without the model or raw response. A valid HTTP error only emits `operation_completed(operation, status, error, duration_ms, issue_count)`. Connect this signal to `metrics.record` from `valio_metrics.gd` for bounded local counters. Duration covers the transport and middleware. A local rejection has status zero. Keep dynamic keys and payloads out of metrics. The [runtime guide](../../godot/README.md) covers interceptors, cancellation and credential handling.
 
 ## Tests
 

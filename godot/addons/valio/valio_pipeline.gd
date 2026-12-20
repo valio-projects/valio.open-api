@@ -12,6 +12,7 @@ signal completed(response: Response)
 
 var request: Request
 var response: Response
+var _started_ms := Time.get_ticks_msec()
 var _base_url: String
 var _headers: Dictionary
 var _provider: Callable
@@ -66,6 +67,7 @@ func start() -> void:
 
 ## Processes the decoded response once, in registration order.
 func accept(reply: Response) -> void:
+	reply.duration_ms = Time.get_ticks_msec() - _started_ms
 	for handler in _after:
 		if not handler.is_valid() or handler.get_argument_count() != 2:
 			reply.error = "INVALID_RESPONSE"
@@ -82,6 +84,7 @@ func accept(reply: Response) -> void:
 func finish(reply: Response) -> void:
 	if response != null:
 		return
+	reply.duration_ms = Time.get_ticks_msec() - _started_ms
 	response = reply
 	completed.emit(response)
 

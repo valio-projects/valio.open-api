@@ -135,7 +135,7 @@ public sealed class ClientTests
         context.GeneratedFiles.Should().ContainSingle();
     }
 
-    /// <summary>Ensures status ranges cannot overwrite explicit success values or decode HTTP failures.</summary>
+    /// <summary>Ensures exact statuses win over ranges and errors are decoded outside the success slot.</summary>
     /// <returns>A task that completes after rendering the client.</returns>
     [Test]
     public async Task ResponseConversionGivesExplicitStatusPrecedenceOverRange()
@@ -150,17 +150,20 @@ public sealed class ClientTests
             ]
         };
 
-        var code = await GenerateAsync(Context(operation));
-        code.Should().Contain("if not response.ok:").And.Contain("if response.status == 204:")
-            .And.Contain("response.status == 201").And.Contain("int(response.data)")
-            .And.Contain("ModelEntry.from_dict(").And.NotContain("response.status == 400")
-            .And.NotContain("response.data = response.data")
-            .And.Contain("validation = response.validation")
-            .And.Contain("return _invalid_response(_operation, response)")
+        var context = Context(operation);
+        var code = await GenerateAsync(context);
+        code.Should().Contain("if not response.can_decode():").And.Contain("if response.status == 204:")
+            .And.Contain("response.status == 201").And.Contain("response.status == 400")
+            .And.Contain("return _complete(_operation, ResponseDecoder.decode_entry(response))");
+        var decoder = context.GeneratedFiles.Single(file => file.RelativePath == "response_decoder.gd").Content;
+        decoder.Should().Contain("int(decoded)").And.Contain("ModelEntry.from_dict(")
+            .And.Contain("response.error_data = decoded").And.Contain("response.has_error_data = true")
+            .And.Contain("validation: Validation = response.validation")
+            .And.Contain("return _invalid_response(response)")
             .And.Contain("response.error = \"INVALID_RESPONSE\"", Exactly.Once())
             .And.Contain("validation.add(\"response.body\", \"INVALID_INTEGER\", \"int\")");
         code.IndexOf("if response.status == 204:", StringComparison.Ordinal)
-            .Should().BeLessThan(code.LastIndexOf("ModelEntry.from_dict(", StringComparison.Ordinal));
+            .Should().BeLessThan(code.IndexOf("if response.status >= 200:", StringComparison.Ordinal));
         code.Split('\n').Where(line => line.Contains("response.status", StringComparison.Ordinal))
             .Should().OnlyContain(line => !line.Contains(" and ") && !line.Contains(" or "));
     }
@@ -180,10 +183,14 @@ public sealed class ClientTests
                 new() { Name = "form", OriginalName = "X-Form", Type = Text, IsRequired = true, Constraints = new() { MaxLength = 64 } }
             ]
         };
-        var code = await GenerateAsync(Context(operation));
+        var context = Context(operation);
+        var code = await GenerateAsync(context);
         code.Should().Contain("func update_entry(form_2: String, validation_2: Variant = null)")
-            .And.Contain("validation.add(\"request.query.validation\", \"MIN_LENGTH\", \"String\")")
-            .And.Contain("validation.add(\"request.headers.x_form\", \"MAX_LENGTH\", \"String\")");
+            .And.Contain("validation_2, validation, \"request.query.validation\"")
+            .And.Contain("form_2, validation, \"request.headers.x_form\"");
+        context.GeneratedFiles.Single(file => file.RelativePath == "request_validator.gd").Content.Should()
+            .Contain("validation.add(path, \"MIN_LENGTH\", \"String\")")
+            .And.Contain("validation.add(path, \"MAX_LENGTH\", \"String\")");
     }
 
     /// <summary>Separates byte payload errors from JSON conversion and assigns exact error statuses before ranges.</summary>
@@ -206,14 +213,16 @@ public sealed class ClientTests
         var context = Context(operation);
         var code = await GenerateAsync(context);
         code.Should().Contain("validation.add(\"request.body\", \"TYPE_MISMATCH\", \"PackedByteArray\")")
-            .And.Contain("validation.add(\"response.body\", \"TYPE_MISMATCH\", \"PackedByteArray\")")
-            .And.Contain("ModelEntry.from_dict(response.data, validation, \"response.body\")");
+            .And.Contain("if response.status == 409:").And.Contain("if response.status >= 400:");
+        context.GeneratedFiles.Single(file => file.RelativePath == "response_decoder.gd").Content.Should()
+            .Contain("validation.add(\"response.body\", \"TYPE_MISMATCH\", \"PackedByteArray\")")
+            .And.Contain("ModelEntry.from_dict(decoded, validation, \"response.body\")", Exactly.Once());
         var response = context.GeneratedFiles.Single(file => file.RelativePath == "operations/update_entry/response.gd").Content;
-        response.Should().Contain("func as_http_409()").And.Contain("if status != 409:")
-            .And.Contain("func as_http_4xx()").And.Contain("if status == 409:")
-            .And.Contain("func as_http_default()").And.Contain("if status < 500:")
-            .And.Contain("if status > 599:").And.Contain("if not validation.ok:", Exactly.Times(3))
-            .And.Contain("ModelEntry.from_dict(response.data, validation, \"response.body\")", Exactly.Times(3));
+        response.Should().Contain("func as_http_409()").And.Contain("if code == 409:")
+            .And.Contain("func as_http_4xx()").And.Contain("return Status.HTTP_4XX")
+            .And.Contain("func as_http_default()").And.Contain("return Status.DEFAULT")
+            .And.Contain("error_data = source.error_data").And.Contain("return error_data")
+            .And.NotContain("from_dict(");
         response.Split('\n').Where(line => line.TrimStart().StartsWith("if ", StringComparison.Ordinal))
             .Should().OnlyContain(line => !line.Contains(" and ") && !line.Contains(" or "));
     }
@@ -294,8 +303,9 @@ public sealed class ClientTests
             .And.Contain("validation.add(\"request.path.id\", \"REQUIRED\", \"assigned value\")")
             .And.Contain("validation.add(\"request.query.id\", \"REQUIRED\", \"assigned value\")")
             .And.Contain("validation.add(\"request.headers.revision\", \"REQUIRED\", \"assigned value\")")
-            .And.Contain("validation.add(\"request.query.filter\", \"TYPE_MISMATCH\", \"bool\")")
+            .And.Contain("RequestValidator.check_bool(filter, validation, \"request.query.filter\")")
             .And.Contain("_transport.request(", Exactly.Once());
+        scripts["request_validator.gd"].Should().Contain("validation.add(path, \"TYPE_MISMATCH\", \"bool\")");
         scripts["operations/update_entry/request.gd"].Should().Contain("var path: Path = Path.new()")
             .And.Contain("var query: Query = Query.new()").And.Contain("var headers: Headers = Headers.new()")
             .And.Contain("var body: ModelEntry").And.Contain("preload(\"../../models/entry.gd\")");

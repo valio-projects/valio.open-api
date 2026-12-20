@@ -42,10 +42,11 @@ internal sealed class GodotClientAstBuilder(
         var bodies = new GodotRequestBodyAstBuilder(document, typeMapper, context.Configuration.GenerateModels,
             json, model => Id(Import(model)));
         var methods = new List<MethodDeclarationNode>();
-        var names = new HashSet<string>(StringComparer.Ordinal) { GodotClientValidationAstBuilder.SignalName };
+        var names = new HashSet<string>(StringComparer.Ordinal) { GodotClientValidationAstBuilder.SignalName, GodotClientValidationAstBuilder.CompletedSignalName };
         var contracts = new List<(string Name, IrOperation Operation, IReadOnlyList<GodotArgument> Arguments)>();
         var needsRequestError = false;
-        var needsResponseError = false;
+        var validators = new GodotParameterValidationAstBuilder(naming, document);
+        var decoder = new GodotResponseDecoderAstBuilder(naming, typeMapper, document, context.Configuration.GenerateModels, Import);
         foreach (var operation in document.Document.Clients.SelectMany(client => client.Operations))
         {
             ct.ThrowIfCancellationRequested();
@@ -57,14 +58,15 @@ internal sealed class GodotClientAstBuilder(
 
             var name = GDScriptNames.Unique(GDScriptNames.Identifier(naming, operation.MethodName), names);
             var arguments = GodotArgument.Bind(operation, naming, document);
-            var (method, checksRequest, checksResponse) = BuildMethod(name, operation, arguments, json, bodies);
+            var (method, checksRequest) = BuildMethod(name, operation, arguments, validators, bodies, decoder);
             methods.Add(method);
             needsRequestError |= options.GenerateContracts || checksRequest;
-            needsResponseError |= checksResponse;
             if (options.GenerateContracts)
                 contracts.Add((name, operation, arguments));
         }
 
+        // Keep model aliases visible on the public client when decoding moves to another script.
+        var decoderFile = decoder.BuildFile(options.TransportPath);
         // Reserve all original methods and type aliases before allocating the new overloads.
         var aliases = new HashSet<string>(_imports.Keys, StringComparer.Ordinal);
         var requests = new GodotRequestAstBuilder(naming, typeMapper, context, document);
@@ -88,8 +90,16 @@ internal sealed class GodotClientAstBuilder(
 
         if (needsRequestError)
             methods.Add(GodotClientValidationAstBuilder.InvalidRequest());
-        if (needsResponseError)
-            methods.Add(GodotClientValidationAstBuilder.InvalidResponse());
+        if (validators.BuildFile(options.TransportPath) is { } validatorFile)
+        {
+            files.Add("request_validator.gd", validatorFile);
+            _imports.Add("RequestValidator", Preload("RequestValidator", "request_validator.gd"));
+        }
+        if (decoderFile != null)
+        {
+            files.Add("response_decoder.gd", decoderFile);
+            _imports.Add("ResponseDecoder", Preload("ResponseDecoder", "response_decoder.gd"));
+        }
         methods.Add(GodotClientValidationAstBuilder.Reporter());
 
         files.Add("api_client.gd", new GDScriptFileNode([
@@ -97,6 +107,7 @@ internal sealed class GodotClientAstBuilder(
             new GDScriptConstantNode(new("Validation"), Member(Id("Transport"), "Validation")),
             .. _imports.Values,
             GodotClientValidationAstBuilder.Signal(),
+            GodotClientValidationAstBuilder.Completed(),
             new PropertyDeclarationNode(new("_transport"), TypeOf("Transport")),
             new MethodDeclarationNode(new("_init"), TypeOf("void"),
                 [new ParameterDeclarationNode(new("transport"), TypeOf("Transport"))],
@@ -111,12 +122,13 @@ internal sealed class GodotClientAstBuilder(
     /// <param name="name">The unique method name within this script.</param>
     /// <param name="operation">The normalized operation contract.</param>
     /// <param name="arguments">Bound arguments in their public positional order.</param>
-    /// <param name="json">Shared conversion logic for models and their containers.</param>
+    /// <param name="validators">Shared parameter checks for paths, queries and headers.</param>
+    /// <param name="decoder">The status dispatcher and shared payload readers.</param>
     /// <param name="bodies">The outgoing payload preparation and validation rules.</param>
     /// <returns>The typed coroutine and the validation helpers it requires.</returns>
-    private (MethodDeclarationNode Method, bool ChecksRequest, bool ChecksResponse) BuildMethod(string name,
-        IrOperation operation, IReadOnlyList<GodotArgument> arguments, GDScriptJsonAstBuilder json,
-        GodotRequestBodyAstBuilder bodies)
+    private (MethodDeclarationNode Method, bool ChecksRequest) BuildMethod(string name,
+        IrOperation operation, IReadOnlyList<GodotArgument> arguments, GodotParameterValidationAstBuilder validators,
+        GodotRequestBodyAstBuilder bodies, GodotResponseDecoderAstBuilder decoder)
     {
         var parameters = new List<ParameterDeclarationNode>();
         foreach (var argument in arguments)
@@ -129,7 +141,7 @@ internal sealed class GodotClientAstBuilder(
         }
 
         var statements = new List<StatementNode>();
-        GDScriptParameterAstBuilder.Validate(arguments, json, statements);
+        validators.Validate(arguments, statements);
         var body = bodies.Build(operation.RequestBody, statements);
         var requestChecks = statements.Count > 0;
         if (requestChecks)
@@ -144,21 +156,12 @@ internal sealed class GodotClientAstBuilder(
         var method = Member(Id("HTTPClient"), "METHOD_" + operation.HttpMethod.ToUpperInvariant());
         var send = new AwaitExpressionNode(Invoke(Id("_transport"), "request", method, pathExpression,
             new GDScriptDictionaryExpressionNode(query), headers, body));
-        var conversions = BuildResponseConversions(operation, json, requestChecks);
-        if (conversions.Count == 0)
-        {
-            statements.Add(GodotClientValidationAstBuilder.Report(send));
-        }
-        else
-        {
-            statements.Add(new VariableDeclarationStatementNode(new("response"), TypeOf("Transport.Response"), send));
-            statements.AddRange(conversions);
-            statements.Add(new ReturnStatementNode(Id("response")));
-        }
+        statements.Add(new VariableDeclarationStatementNode(new("response"), TypeOf("Transport.Response"), send));
+        decoder.Dispatch(operation, statements);
 
         var declaration = new MethodDeclarationNode(new(name), TypeOf("Transport.Response"), parameters, new BlockNode(statements),
             isAsync: true, documentation: GodotOperationDocumentation.Method(operation, arguments, grouped: false));
-        return (declaration, requestChecks, conversions.Count > 0);
+        return (declaration, requestChecks);
     }
 
     /// <summary>Keeps nullable object references typed and uses Variant for omittable value types.</summary>
@@ -212,74 +215,6 @@ internal sealed class GodotClientAstBuilder(
             new GDScriptDictionaryExpressionNode(headers)));
         statements.Add(new IfStatementNode(BodyPresent(), new BlockNode([Assign(Index(local, key), mime)])));
         return local;
-    }
-
-    /// <summary>Checks exact statuses before applying a wildcard or default to remaining successes.</summary>
-    /// <param name="operation">The operation declaring the status codes and representations.</param>
-    /// <param name="json">The model conversion builder.</param>
-    /// <param name="requestChecks">Whether the method already declared the request validation local.</param>
-    /// <returns>Guarded in-place assignments, or no statements for an untouched transport response.</returns>
-    private List<StatementNode> BuildResponseConversions(IrOperation operation, GDScriptJsonAstBuilder json, bool requestChecks)
-    {
-        var branches = GodotResponseSelection.Successes(operation)
-            .Select(item => (item.Status, Checks: ResponseChecks(item.Response, json))).ToArray();
-        if (branches.All(item => item.Checks.Count == 0))
-            return [];
-
-        var response = Id("response");
-        var finish = new ReturnStatementNode(response);
-        var validation = Member(response, "validation");
-        var statements = new List<StatementNode>
-        {
-            new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "ok")),
-                new BlockNode([GodotClientValidationAstBuilder.Report(response)])),
-            requestChecks ? Assign(Id("validation"), validation)
-                : new VariableDeclarationStatementNode(new("validation"), TypeOf("Validation"), validation)
-        };
-        var fallback = branches.Any(item => item.Status is null && item.Checks.Count > 0);
-        foreach (var (status, checks) in branches)
-        {
-            if (status is null)
-                statements.AddRange(checks);
-            else if (checks.Count > 0 || fallback)
-                statements.Add(new IfStatementNode(new BinaryExpressionNode(Member(response, "status"), BinaryOperator.Equal,
-                    Num(status.Value)), new BlockNode([.. checks, finish])));
-        }
-        return statements;
-    }
-
-    /// <summary>Validates one successful representation, preserving the original bytes and rejected payload.</summary>
-    /// <param name="response">The matched response declaration.</param>
-    /// <param name="json">Shared decoding and issue reporting for JSON values.</param>
-    /// <returns>Independent shape guards and the conversion for this status.</returns>
-    private List<StatementNode> ResponseChecks(IrResponse response, GDScriptJsonAstBuilder json)
-    {
-        var data = Member(Id("response"), "data");
-        var path = Str("response.body");
-        var invalid = new ReturnStatementNode(Call("_invalid_response", Id("_operation"), Id("response")));
-        var media = GodotResponseSelection.MediaTypes(response);
-        if (media.Count > 0 && !media.Any(GodotResponseSelection.IsJson))
-        {
-            return [
-                new IfStatementNode(new BinaryExpressionNode(data, BinaryOperator.Equal, Null()),
-                    new BlockNode([new ReturnStatementNode(Id("response"))])),
-                new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot, Is(data, "PackedByteArray")),
-                    new BlockNode([
-                        Expr(Invoke(Id("validation"), "add", path, Str("TYPE_MISMATCH"), Str("PackedByteArray"))),
-                        invalid
-                    ]))
-            ];
-        }
-        if (GodotResponseSelection.JsonType(response) is not { } type ||
-            !context.Configuration.GenerateModels && typeMapper.GetImportTarget(type) is not null ||
-            json.DecodeInPlace(type, data, [invalid], path) is not { } conversion)
-            return [];
-
-        var checks = new List<StatementNode>();
-        if (media.Any(name => !GodotResponseSelection.IsJson(name)))
-            checks.Add(new IfStatementNode(Is(data, "PackedByteArray"), new BlockNode([new ReturnStatementNode(Id("response"))])));
-        checks.AddRange(conversion.Statements);
-        return checks;
     }
 
     /// <summary>Preloads a model once under a local name distinct from Godot built-in types.</summary>
