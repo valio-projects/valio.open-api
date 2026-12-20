@@ -76,6 +76,10 @@ public sealed class CSharpGenerationOptions
     /// <value>Whether to emit validation attributes.</value>
     public bool GenerateValidationAttributes { get; set; }
 
+    /// <summary>Enables structured validation of HTTP arguments and typed JSON responses.</summary>
+    /// <value>False by default to preserve the existing client guards and exceptions.</value>
+    public bool DetailedValidation { get; set; }
+
     /// <summary>Gets or sets the generated query-parameter calling convention.</summary>
     /// <value>The calling convention; unsupported styles are rejected before generation.</value>
     public QueryParametersStyle QueryParametersStyle { get; set; } = QueryParametersStyle.IndividualParameters;

@@ -65,6 +65,34 @@ public sealed class CSharpDependencyInjectionTests
             .And.NotContain("Authorization");
     }
 
+    /// <summary>Uses the same unoccupied name for the client, interface, decorator and DI registration.</summary>
+    /// <returns>The generation and cross-file name checks.</returns>
+    [Test]
+    public async Task SchemaCollision_ReservesPeerNamesAndReusesTheResolvedClientName()
+    {
+        var options = EnabledOptions();
+        options.GenerateTraces = true;
+        var source = CreateContext(options);
+        var context = new GenerationContext
+        {
+            Configuration = source.Configuration,
+            PluginOptions = options,
+            IrDocument = new IrDocument(source.IrDocument)
+            {
+                Models = [new() { Name = "StatusApi", Properties = [] }, new() { Name = "StatusApiClient", Properties = [] }],
+                Clients = [CreateClient("StatusApi"), CreateClient("StatusApiClient2")]
+            }
+        };
+        await Generate(context);
+        var files = context.GeneratedFiles.ToDictionary(file => file.RelativePath, file => file.Content);
+        files["Api/StatusApiClient.cs"].Should().Contain("class StatusApiClient3 : IStatusApiClient3");
+        files["Api/IStatusApiClient3.cs"].Should().Contain("interface IStatusApiClient3");
+        files["Api/StatusApiClient3OpenTelemetryDecorator.cs"].Should().Contain("class StatusApiClient3TelemetryDecorator");
+        files["Api/DependencyInjection.cs"].Should().Contain("AddHttpClient<IStatusApiClient3, StatusApiClient3>")
+            .And.Contain("AddHttpClient<IStatusApiClient2, StatusApiClient2>");
+        context.IrDocument.Clients[0].Name.Should().Be("StatusApi");
+    }
+
     /// <summary>Compiles generated clients and exercises their registrations without network calls.</summary>
     /// <returns>The asynchronous isolated compiler and runtime checks.</returns>
     [Test]
