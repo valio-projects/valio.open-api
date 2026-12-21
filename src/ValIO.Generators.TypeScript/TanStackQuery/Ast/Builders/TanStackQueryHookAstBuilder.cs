@@ -179,8 +179,8 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     /// <para>
     /// With one, <c>TData</c> becomes the exported result alias, declared as the union of the bodies of the
     /// successful (2xx) variants of the result union — <c>Extract&lt;{Op}Results, { isSuccessful: true }&gt;["body"]</c>,
-    /// where a documented 2xx response without a body contributes <c>undefined</c> — and the client call is finished
-    /// with <c>.then(unwrap)</c>, so failures reject the query/mutation instead of resolving as data.
+    /// with a documented bodyless success represented by <c>null</c> for queries and <c>undefined</c> for mutations.
+    /// The unwrap function runs first so HTTP failures still reject the query or mutation.
     /// </para>
     /// <para>
     /// An operation without any response body has no result union — its client resolves to <c>void</c> — so there is
@@ -201,20 +201,49 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         }
 
         var unwrap = _resultUnwrap;
+        var normalizeEmpty = !isMutation && operation.Responses.Any(response =>
+            response.Type == null && int.TryParse(response.StatusCode, out var status) && status is >= 200 and < 300);
+        var clientType = _typeBuilder.BuildDataType(resultTypeName);
+        var successful = new TypeLiteralNode([
+            new TypeLiteralMember("isSuccessful", new SimpleTypeNode(new("boolean"), isPrimitive: true, literalValue: true))
+        ]);
+        TypeNode bodyType = new IndexedAccessTypeNode(TanStackQueryTypeBuilder.GenericType("Extract", clientType, successful),
+            new SimpleTypeNode(new("string"), literalValue: "body"));
+        if (normalizeEmpty)
+            bodyType = TanStackQueryTypeBuilder.Union(
+                TanStackQueryTypeBuilder.GenericType("Exclude", bodyType, TanStackQueryTypeBuilder.SimpleType("undefined", isPrimitive: true)),
+                TanStackQueryTypeBuilder.SimpleType("null", isPrimitive: true));
         var aliasName = $"{hookBaseName}{(isMutation ? "Mutation" : "Query")}Result";
         var documentation = new CommentNode(
-            $"Body of a successful (2xx) {operation.MethodName} response: the client result after {unwrap.FunctionName}, which throws on failures.",
+            $"Body of a successful (2xx) {operation.MethodName} response: the client result after {unwrap.FunctionName}, which throws on failures." +
+            (normalizeEmpty ? " A successful response without a body is cached as null." : ""),
             CommentKind.JSDoc);
 
         return new HookResultShape(
-            _typeBuilder.BuildDataType(resultTypeName),
+            clientType,
             TanStackQueryTypeBuilder.SimpleType(aliasName),
-            new RawTypeNode($"Extract<{resultTypeName}, {{ isSuccessful: true }}>[\"body\"]"),
+            bodyType,
             documentation,
             unwrap,
-            clientCall => new CallExpressionNode(
-                new MemberAccessExpressionNode(clientCall, new IdentifierNode("then")),
-                new ExpressionNode[] { new IdentifierExpressionNode(new IdentifierNode(unwrap.FunctionName)) }.ToImmutableList()));
+            clientCall => FinishUnwrappedCall(clientCall, unwrap, normalizeEmpty));
+    }
+
+    /// <summary>Projects the successful body and keeps undefined out of the TanStack query cache.</summary>
+    /// <param name="clientCall">The response promise after any configured error and cursor checks.</param>
+    /// <param name="unwrap">The caller's success projection, which can reject failed responses.</param>
+    /// <param name="normalizeEmpty">Whether this query declares a successful response without a body.</param>
+    /// <returns>A promise preserving all defined values, including false, zero and empty strings.</returns>
+    private static ExpressionNode FinishUnwrappedCall(ExpressionNode clientCall, ResultUnwrap unwrap, bool normalizeEmpty)
+    {
+        var projected = new CallExpressionNode(new MemberAccessExpressionNode(clientCall, new("then")),
+            [new IdentifierExpressionNode(new(unwrap.FunctionName))]);
+        if (!normalizeEmpty)
+            return projected;
+
+        var normalize = new ArrowFunctionExpressionNode([new ParameterDeclarationNode(new("body"), type: null)],
+            new BinaryExpressionNode(new IdentifierExpressionNode(new("body")), BinaryOperator.NullishCoalescing,
+                new LiteralExpressionNode(null, LiteralKind.Null)));
+        return new CallExpressionNode(new MemberAccessExpressionNode(projected, new("then")), [normalize]);
     }
 
     /// <summary>
