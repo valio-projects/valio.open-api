@@ -11,6 +11,8 @@ var _events: Array[String] = []
 class StatusTransport extends Http:
 	var code := 0
 	var payload: Variant
+	var response_headers := PackedStringArray()
+	var raw_body := PackedByteArray()
 
 	## Supplies status cases that a real HTTP stack would follow or consume internally.
 	func request(_method: HTTPClient.Method, _path: String, _query: Dictionary = {},
@@ -18,6 +20,8 @@ class StatusTransport extends Http:
 		var reply := Response.new("HTTP_ERROR")
 		reply.status = code
 		reply.data = payload
+		reply.headers = response_headers
+		reply.raw = raw_body
 		reply.duration_ms = 17
 		return reply
 
@@ -172,8 +176,31 @@ func _status_cases() -> void:
 	_check(result.has_error_data and not result.as_http_4xx(true), "false is present")
 	transport.payload = null
 	result = await api.read_case_request(request)
+	_check(not result.has_error_data and result.validation.ok and result.error == "HTTP_ERROR",
+			"empty error body is distinct from nullable JSON")
+	transport.raw_body = "null".to_utf8_buffer()
+	result = await api.read_case_request(request)
 	_check(result.has_error_data and result.error_data == null and result.as_http_4xx(true),
 			"nullable error preserves null and supplies a typed fallback")
+	transport.raw_body = PackedByteArray()
+	transport.code = 422
+	transport.response_headers = PackedStringArray(["Content-Type: application/json"])
+	transport.payload = "missing"
+	result = await api.read_case_request(request)
+	_check(result.has_error_data and result.as_http_422() == "missing", "plain JSON schema")
+	transport.response_headers = PackedStringArray(["CONTENT-TYPE: Application/Problem+JSON; charset=utf-8"])
+	transport.payload = {"reason": "missing"}
+	result = await api.read_case_request(request)
+	_check(result.has_error_data and result.as_http_422() is Api.ModelEditConflict
+			and result.as_http_422().reason == "missing", "media type selects the alternate schema")
+	transport.payload = "wrong schema"
+	result = await api.read_case_request(request)
+	_check(not result.has_error_data and result.error == "INVALID_RESPONSE",
+			"do not fall back to another schema after a decoding failure")
+	transport.response_headers = PackedStringArray(["Content-Type: application/other+json"])
+	result = await api.read_case_request(request)
+	_issue(result.validation, "response.headers.content-type", "UNSUPPORTED_MEDIA_TYPE")
+	transport.response_headers = PackedStringArray()
 	transport.code = 500
 	transport.payload = [{"reason": "another edit"}]
 	result = await api.read_case_request(request)

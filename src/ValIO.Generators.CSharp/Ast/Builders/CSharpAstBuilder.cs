@@ -239,7 +239,8 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         // «свойство не в required») вправе прислать null. OpenAPI 3.0 не умеет ставить nullable рядом с
         // $ref, поэтому для примитивов признак приходит из схемы, а для enum-$ref теряется — компенсируем
         // здесь. Reference-типы ($ref на модель) не трогаем: им null присваивается штатно.
-        if (!property.IsRequired && type is not NullableTypeNode && IsEnumReference(property.Type))
+        var optionalEnum = !property.IsRequired && type is not NullableTypeNode && IsEnumReference(property.Type);
+        if (optionalEnum)
         {
             type = new NullableTypeNode(type);
         }
@@ -253,7 +254,9 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var attributes = new List<AttributeNode>();
         if (_options.DetailedValidation && EmitClientValidationRules)
         {
-            foreach (var arguments in ValidationRuleArguments(property.Type, property.IsRequired, property.Constraints))
+            // Match the nullable enum projection used for optional OpenAPI 3.0 references.
+            var validationType = optionalEnum ? new IrNullableType { InnerType = property.Type } : property.Type;
+            foreach (var arguments in ValidationRuleArguments(validationType, property.IsRequired, property.Constraints))
                 attributes.Add(new AttributeNode(new IdentifierNode("ApiValidationRule"), arguments));
         }
         

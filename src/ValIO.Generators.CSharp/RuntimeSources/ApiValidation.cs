@@ -336,6 +336,9 @@ internal sealed class ApiValidation(string operation, ApiValidationOptions? opti
                 Add("response.body", "BODY_TOO_LARGE", "bounded JSON", "oversized");
                 throw new ApiValidationException(_issues);
             }
+            // Boxing default(T) would make an empty optional value look like a confirmed zero or false.
+            if (bytes.IsEmpty && !rules[0].Required)
+                return null;
             return Decode<T>(status, bytes.IsEmpty, rules[0].Required, () => JsonDocument.Parse(bytes), rules);
         };
 

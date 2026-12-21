@@ -144,6 +144,8 @@ The transport sets `HTTPRequest.max_redirects = 0`. Native Godot stops at a redi
 
 For a non-2xx response, the generated client leaves the transport payload in `data`. When the matching error schema decodes successfully, the client stores the typed result in `error_data` and sets `has_error_data`. Use that flag to distinguish an accepted JSON null from an absent result.
 
+`reply.has_body()` recognizes either decoded data or nonempty wire bytes. A custom transport returning an explicit JSON null must populate `raw` with `"null".to_utf8_buffer()`. For a status with distinct JSON schemas, the generated reader selects the schema using `reply.media_type()` from the response headers. A missing or unrecognized Content-Type produces `UNSUPPORTED_MEDIA_TYPE` at `response.headers.content-type`. A malformed body stays associated with its declared schema.
+
 `reply.can_decode()` checks for status 100–599 and successful validation. A 2xx response requires `ok` and an empty error. Other statuses require `ok == false` and either an empty error or `HTTP_ERROR`. If a custom transport returns null, `Transport.Response.missing()` provides an `INVALID_RESPONSE` with a `MISSING_RESPONSE` issue at `response`.
 
 `duration_ms` measures elapsed time from the start of the transport pipeline through request middleware, token acquisition, network I/O and response middleware. All response callbacks see the elapsed time measured before the first `after_response` callback. Status and error observers see the final duration. The measurement excludes these observers and generated model conversion. Calls rejected before the pipeline starts report zero.
