@@ -8,6 +8,51 @@ and standalone C++17/20/23 (`runtime: "std"`). Both use the shared IR and langua
 - Standalone clients use cpp-httplib and nlohmann JSON behind generated runtime and serializer files.
   `apiStyle` selects `sync`, `async`, or `both`; `clientShape` selects `class` or `interface+impl`.
 
+## Unreal HTTP telemetry
+
+`emitHttpTelemetry` is an optional JSON boolean in `projects.<name>.options`. The default is
+`false`. Omit it or set it to `false` to keep the existing output and support older UE plugins.
+Enabling it requires `runtime` set to `ue` or left at its UE default. A string such as
+`"true"` or enabling it for `std` produces a configuration error.
+
+```json
+{
+  "projects": {
+    "GameApi": {
+      "language": "cpp",
+      "schema": "./openapi.json",
+      "outputPath": "./Generated",
+      "generateClients": true,
+      "options": {
+        "runtime": "ue",
+        "emitHttpTelemetry": true
+      }
+    }
+  }
+}
+```
+
+The shared native and Blueprint request builder receives one extra call per operation.
+
+```cpp
+RequestBuilder.SetTraceOperation(TEXT("GetOrder"), TEXT("/v2/orders/{orderId}"));
+```
+
+The two labels are the normalized method name before naming prefixes or suffixes and the
+unexpanded OpenAPI path. The hook receives no request arguments, URL, query string, header,
+body, or response data. The ValIO UE plugin owns request and response observations and any
+export. Generation needs no telemetry SDK and adds no SDK includes. Compiling enabled
+clients requires a ValIO UE runtime that exposes `FValIORequestBuilder::SetTraceOperation`,
+including when telemetry export is disabled.
+
+Use stable labels in the specification. Keep secrets and resource IDs out of operation
+names and literal path segments. Use named path parameters for dynamic values. Generation
+with telemetry enabled rejects unsafe labels without printing the supplied values.
+Names allow 1–128 ASCII letters, digits, periods, underscores and hyphens. Paths start
+with `/`, allow up to 256 ASCII characters and can also contain slashes, tildes and
+`{name}` placeholders. Empty or nested placeholders, repeated slashes, `.` and `..`
+segments, numeric IDs, GUID segments, queries and fragments are rejected.
+
 ## Standalone dependency boundaries
 
 `Models/*.h` and `Enums/*.h` contain only type definitions and standard library dependencies.

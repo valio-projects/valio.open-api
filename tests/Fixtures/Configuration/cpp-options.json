@@ -30,6 +30,20 @@
     "addUnrealEngineIncludesInHeaders": false,
     "baseAsyncActionClassName": "UCustomAsync"
   },
+  "ue-telemetry-enabled": {
+    "runtime": "ue",
+    "emitHttpTelemetry": true
+  },
+  "ue-telemetry-disabled": {
+    "emitHttpTelemetry": false
+  },
+  "invalid-telemetry-flag": {
+    "emitHttpTelemetry": "true"
+  },
+  "invalid-telemetry-runtime": {
+    "runtime": "std",
+    "emitHttpTelemetry": true
+  },
   "serializers-disabled": {
     "emitSerializers": false
   },

@@ -59,10 +59,14 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     /// <param name="client">The owning client contract.</param>
     /// <param name="operation">The endpoint operation contract.</param>
     /// <returns>The endpoint declaration and implementation ASTs.</returns>
+    /// <exception cref="InvalidOperationException">An enabled telemetry label is unsafe for the Unreal runtime.</exception>
     public (CppHeaderFileNode Header, CppSourceFileNode Source) BuildEndpoint(
         IrClient client,
         IrOperation operation)
     {
+        if (_options.EmitHttpTelemetry)
+            UETraceMetadata.Validate(operation);
+
         var modelLookup = ModelsByName;
         var header = BuildEndpointHeader(client, operation);
         var source = BuildEndpointSource(client, operation, modelLookup);
@@ -665,6 +669,14 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                 new IdentifierNode("SetRequestName")),
             new ExpressionNode[] { UeText(operation.MethodName) }.ToImmutableList());
         statements.Add(new ExpressionStatementNode(setRequestNameCall));
+
+        if (_options.EmitHttpTelemetry)
+        {
+            // Both native Send and the Blueprint factory use this builder. Never pass the formatted Path.
+            statements.Add(new ExpressionStatementNode(new CallExpressionNode(
+                new MemberAccessExpressionNode(new IdentifierExpressionNode(new("RequestBuilder")), new("SetTraceOperation")),
+                [UeText(operation.OriginalMethodName), UeText(operation.Path)])));
+        }
 
         statements.Add(new ReturnStatementNode(new IdentifierExpressionNode(new IdentifierNode("RequestBuilder"))));
 
