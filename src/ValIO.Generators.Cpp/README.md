@@ -32,6 +32,56 @@ builder's `MarkInvalidRequest()`. This runtime requirement also applies when tra
   a builder survives later edits to its URL and body. A successful transport still
   needs a matching response status, body contract and successful DTO decoding.
 
+## Unreal field rules and Blueprint access
+
+The `cpp-ue-rules` step exports one contract per module. Set a distinct
+`moduleApiMacro` for every UE module. For `WIREPROOF_API` the generated sources are
+`Public/Rules/WIREPROOFRules.h`, `Public/Rules/WIREPROOFRulesLibrary.h` and
+`Private/Rules/WIREPROOFRulesLibrary.cpp`. Schemas without exported rules or formats
+do not need these files. Regenerate the module as a unit and remove obsolete generated files.
+
+Native code can include the constants header alone. For the [WireProof endpoint](../../tests/Fixtures/UnrealWire/openapi.json)
+the limit is optional, defaults to eight and accepts even values from zero to one hundred.
+
+```cpp
+#include "Rules/WIREPROOFRules.h"
+#include "Endpoints/WireProofRead/WireProofReadParams.h"
+
+using Rules = FWIREPROOFRules;
+FWireProofReadParams Params;
+Params.Query.Limit = Rules::WireProofRead_Query_Limit_DefaultValue;
+Params.Query.ValIOOptionalPresence_Limit = EValIOFieldPresence::Value;
+static_assert(Rules::WireProofRead_Query_Limit_IntegerMin <= Rules::WireProofRead_Query_Limit_DefaultValue);
+static_assert(Rules::WireProofRead_Query_Limit_DefaultValue <= Rules::WireProofRead_Query_Limit_IntegerMax);
+```
+
+A schema default is an [annotation](https://json-schema.org/understanding-json-schema/reference/annotations).
+For optional defaulted inputs the initial presence is `Missing`. Set `Value` to send
+the initialized value explicitly. Reading a getter in a widget never mutates a request.
+Testing the presence flag retains the distinction between no default, an explicit JSON null,
+zero, false and an empty string. `DefaultJson` preserves structured values and exact numbers.
+Use `DefaultValue` when the schema has a native constant representation.
+
+- In Blueprint, use **Get WireProofRead Query Limit Rules**, then **Break Val IO Field Rules**.
+  Check `bHasMin`, `bHasMax`, `bHasMultipleOf`, `bHasDefault` and the corresponding values.
+  **Get WireProofRead Query Limit Default** returns an integer pin. Text defaults return a
+  string pin. A JSON pin retains the full value for null, complex or lossless dynamic cases.
+- Each symbol includes its owning model or operation and location. Path, query, header,
+  body, response and nested collection constraints retain separate identities.
+  Numeric controls include closed and open bounds, exact strings for large values and
+  integral limits for native comparisons. Use `MinExact`, `MaxExact` or `MultipleOfExact`
+  on the reflected record if converting to `double` would lose precision.
+- String rules cover lengths and pattern. Collection rules carry item counts, uniqueness
+  and property counts. Required and nullable are independent. Named guards are shared
+  by generated initializers, request validation, response decoding and Blueprint queries.
+- UnrealHeaderTool needs literal editor metadata, so the generator also renders
+  `ClampMin`, `ClampMax`, UI bounds, step and text length where applicable.
+  Open bounds use the next admissible native value and editor numbers avoid exponent
+  notation. Cooked validation uses the C++ rules and needs no editor metadata.
+
+Build the [editor-only fixture](../../tests/Fixtures/UnrealWire/README.md) with the matching
+ValIO plugin to exercise UHT, native validation and Blueprint reflection together.
+
 ## Unreal HTTP telemetry
 
 `emitHttpTelemetry` is an optional JSON boolean in `projects.<name>.options`. The default is

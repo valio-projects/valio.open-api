@@ -184,8 +184,10 @@ public sealed class UENamedVariantTests
         };
         var client = new IrClient { Name = "Readings", Operations = [operation] };
         renderer.Render(builder.BuildEndpointFiles(client, operation).Source).Should()
-            .Contain("response.SuccessBody.all_of").And.Contain("TryGetField(TEXT(\"common\"))")
-            .And.Contain("TryGetField(TEXT(\"name\"))").And.Contain("TryGetField(TEXT(\"note\"))");
+            .Contain("response.SuccessBody.all_of")
+            .And.Contain("FValIOJsonSerializer::TryGetExactField(VariantObject, TEXT(\"common\"))")
+            .And.Contain("FValIOJsonSerializer::TryGetExactField(CandidateObject, TEXT(\"name\"))")
+            .And.Contain("FValIOJsonSerializer::TryGetExactField(CandidateObject, TEXT(\"note\"))");
     }
 
     /// <summary>Checks unsigned wire formats using reflected storage that spans the complete domain.</summary>
@@ -223,6 +225,84 @@ public sealed class UENamedVariantTests
             .Contain($"{native} Count{initializer};").And.Contain($"TArray<{native}> History;");
         renderer.Render(builder.BuildParamsHeader(operation, "Counts")).Should().Contain($"{native} Body{initializer};");
         renderer.Render(builder.BuildResultHeader(operation, "Counts")).Should().Contain($"{native} SuccessBody{initializer};");
+    }
+
+    /// <summary>Includes the concrete item declaration in the standalone alias and in every reflected consumer.</summary>
+    /// <param name="dictionary">Whether the alias is a string-keyed dictionary instead of an array.</param>
+    [TestCase(true)]
+    [TestCase(false)]
+    public void NamedCollectionHeadersResolveModelDependenciesBeforeReflection(bool dictionary)
+    {
+        var item = new IrModel { Name = "EntryDto", OriginalName = "Entry", Properties = [Field("Name", Text)] };
+        var reference = Reference(item.Name);
+        var collection = new IrModel
+        {
+            Name = "EntriesDto", OriginalName = "Entries", Properties = [],
+            ScalarType = dictionary
+                ? new IrDictionaryType { KeyType = Text, ValueType = reference }
+                : new IrArrayType { ElementType = reference },
+            Constraints = dictionary ? new() { MinProperties = 1 } : new() { MinItems = 2 }
+        };
+        var envelope = new IrModel { Name = "Envelope", Properties = [Field("Entries", Reference(collection.Name))] };
+        var context = CppDocumentContextFactory.Create([envelope, collection, item]);
+        var builder = new CppAstBuilder(new CppGenerationOptions(), context);
+        var renderer = new CppAstRenderer();
+        var native = dictionary ? "TMap<FString, FEntryDto>" : "TArray<FEntryDto>";
+        renderer.Render(builder.BuildModelHeader(collection)).Should()
+            .Contain("#include \"Entry.h\"").And.NotContain("EntryDto.h")
+            .And.Contain($"using FEntriesDto = {native};").And.NotContain("USTRUCT(").And.NotContain(".generated.h");
+        renderer.Render(builder.BuildModelHeader(envelope)).Should()
+            .Contain("#include \"Entry.h\"").And.Contain($"{native} Entries;")
+            .And.NotContain("#include \"Entries.h\"").And.NotContain("FEntriesDto Entries;")
+            .And.Contain(dictionary ? "ValIOMinProperties = \"1\"" : "ValIOMinItems = \"2\"");
+        renderer.Render(builder.BuildModelHeader(item)).Should().Contain("FString Name;").And.Contain("Entry.generated.h");
+    }
+
+    /// <summary>Uses the enum header only when the alias stores a native enum whose wire spelling survives reflection.</summary>
+    /// <param name="token">The actual string sent by the server.</param>
+    /// <param name="native">The storage selected for each map value.</param>
+    /// <param name="include">The header declaring that storage type.</param>
+    [TestCase("InUse", "EModeDto", "../Enums/Mode.h")]
+    [TestCase("in-use", "FValIOJsonValue", "Serialization/ValIOJsonValue.h")]
+    public void NamedDictionariesResolveWireEnumsBeforeSelectingIncludes(string token, string native, string include)
+    {
+        var mode = new IrEnum
+        {
+            Name = "ModeDto", OriginalName = "Mode", BaseType = IrEnumBaseType.String,
+            Values = [new() { Name = "InUse", Value = token }]
+        };
+        var map = new IrModel
+        {
+            Name = "Modes", Properties = [],
+            ScalarType = new IrDictionaryType { KeyType = Text, ValueType = Reference(mode.Name) }
+        };
+        var context = CppDocumentContextFactory.Create([map], [mode]);
+        var builder = new CppAstBuilder(new CppGenerationOptions(), context);
+        new CppAstRenderer().Render(builder.BuildModelHeader(map)).Should()
+            .Contain($"#include \"{include}\"").And.Contain($"using FModes = TMap<FString, {native}>;")
+            .And.NotContain("ModeDto.h").And.NotContain(".generated.h");
+    }
+
+    /// <summary>Stores an inner collection as JSON at the UHT boundary, including through a nullable named alias.</summary>
+    [Test]
+    public void NestedNamedCollectionsResolveBeforeChoosingTheRuntimeHeader()
+    {
+        var row = new IrModel { Name = "Row", Properties = [], ScalarType = new IrArrayType { ElementType = Text } };
+        var rows = new IrModel
+        {
+            Name = "Rows", Properties = [],
+            ScalarType = new IrNullableType { InnerType = new IrArrayType { ElementType = Reference(row.Name) } }
+        };
+        var table = new IrModel { Name = "Table", Properties = [Field("Data", Reference(rows.Name))] };
+        var context = CppDocumentContextFactory.Create([table, rows, row]);
+        var builder = new CppAstBuilder(new CppGenerationOptions(), context);
+        var renderer = new CppAstRenderer();
+        renderer.Render(builder.BuildModelHeader(rows)).Should()
+            .Contain("#include \"Serialization/ValIOJsonValue.h\"").And.Contain("using FRows = TArray<FValIOJsonValue>;")
+            .And.NotContain("Row.h");
+        renderer.Render(builder.BuildModelHeader(table)).Should()
+            .Contain("TArray<FValIOJsonValue> Data;").And.Contain("ValIONullablePresenceX_64617461_Data")
+            .And.NotContain("TArray<TArray<");
     }
 
     /// <summary>Rejects recursive alternatives that never reach a concrete object boundary.</summary>

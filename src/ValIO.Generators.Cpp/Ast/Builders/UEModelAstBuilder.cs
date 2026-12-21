@@ -64,10 +64,12 @@ public sealed class UEModelAstBuilder : AstBuilderBase
         CppTypeReferenceCollector.EnsureNonRecursive(model, propertiesToUse, enumNames);
         // Keep all original positions for aggregate initialization in existing native callers.
         var fields = propertiesToUse.Select(property => BuildField(property, category)).ToList();
-        foreach (var property in propertiesToUse)
+        for (var index = 0; index < propertiesToUse.Count; index++)
         {
+            var property = propertiesToUse[index];
             var state = UETypeMapper.BuildPresenceField(_naming.PropertyName(property.Name), property.Type,
-                property.IsRequired, category, editAnywhere: false, wireName: property.OriginalName);
+                property.IsRequired, category, editAnywhere: fields[index].Specifiers.EditAnywhere, wireName: property.OriginalName,
+                constraints: property.Constraints);
             if (state is not null)
                 fields.Add(state);
         }
@@ -94,7 +96,7 @@ public sealed class UEModelAstBuilder : AstBuilderBase
 
     /// <summary>Exposes a native alias while reflected call sites use its concrete target directly.</summary>
     /// <remarks>There is no USTRUCT in an alias header, so UHT does not create a generated header for it.</remarks>
-    /// <param name="model">The declared scalar or variant.</param>
+    /// <param name="model">The declared scalar, collection or variant.</param>
     /// <param name="fileName">The header name before any declaration affix.</param>
     /// <param name="alias">The generated native type name.</param>
     /// <returns>A standalone header with the declaration's documentation.</returns>
@@ -103,15 +105,25 @@ public sealed class UEModelAstBuilder : AstBuilderBase
         var includes = new List<CppIncludeDirectiveNode>();
         if (_options.AddUnrealEngineIncludesInHeaders)
             includes.Add(new("CoreMinimal.h"));
-        var scalar = model.ScalarType;
-        if (scalar is null || UETypeMapper.RequiresJsonValueHeader(scalar))
+        var schema = model.ScalarType is null ? null : _typeMapper.ResolveType(model.ScalarType);
+        if (schema is null || UETypeMapper.RequiresJsonValueHeader(schema))
             includes.Add(new(UETypeMapper.JsonValueHeader));
-        var type = scalar is null
+        if (schema is not null)
+        {
+            var models = new HashSet<string>();
+            var enums = new HashSet<string>();
+            var originalNames = new Dictionary<string, string>(StringComparer.Ordinal);
+            CollectTypeReferences(schema, models, enums, EnumNames);
+            CollectOriginalNames(schema, originalNames);
+            AddDependencyIncludes(includes, models, enums, originalNames);
+        }
+        var type = schema is null
             ? new Core.Ast.Nodes.Types.SimpleTypeNode(new("FValIOJsonValue"))
-            : _typeMapper.MapType(scalar);
+            : _typeMapper.MapType(schema);
         var brief = model.Composition is { } composition
             ? $"{model.Name} preserves the original JSON for {composition.Kind} alternatives."
-            : $"{model.Name} scalar.";
+            : schema is not null && UETypeMapper.ValueType(schema) is IrArrayType or IrDictionaryType
+                ? $"{model.Name} collection." : $"{model.Name} scalar.";
         return new CppHeaderFileNode(fileName, headerComment: BuildCopyrightComment(), includes: includes,
             usingAliases: [new CppUsingAliasNode(new(alias), type, documentation: StdDocumentation.Create(brief, model.Description))]);
     }
@@ -137,12 +149,12 @@ public sealed class UEModelAstBuilder : AstBuilderBase
     private UPropertyFieldNode BuildField(IrProperty property, string category)
     {
         var type = _typeMapper.MapType(property.Type);
-        var defaultValue = _typeMapper.BuildDefaultValue(property.Type);
+        var defaultValue = _typeMapper.InputDefault(property.Type, property.Constraints);
 
         return new UPropertyFieldNode(
             name: new IdentifierNode(_naming.PropertyName(property.Name)),
             type: type,
-            specifiers: UPropertySpecifiers.ModelField(category),
+            specifiers: UETypeMapper.InputSpecifiers(property.Type, property.Constraints, category, parameter: false),
             defaultValue: defaultValue,
             documentation: StdDocumentation.Create($"{property.Name} field.", property.Description));
     }
@@ -162,6 +174,8 @@ public sealed class UEModelAstBuilder : AstBuilderBase
             includes.Add(new("CoreMinimal.h"));
         if (propertiesToUse.Count != 0)
             includes.Add(new(UETypeMapper.JsonValueHeader));
+        if (_typeMapper.Rules.Header is { } rules)
+            includes.Add(new("../" + rules));
 
         var referencedModels = new HashSet<string>();
         var referencedEnums = new HashSet<string>();
@@ -176,16 +190,35 @@ public sealed class UEModelAstBuilder : AstBuilderBase
             CollectTypeReferences(property.Type, referencedModels, referencedEnums, enumNames);
         }
 
-        foreach (var refModel in referencedModels.Where(m => m != model.Name).OrderBy(x => x))
-            includes.Add(new CppIncludeDirectiveNode(_naming.ModelFileName(orig.GetValueOrDefault(refModel, refModel))));
-
-        foreach (var refEnum in referencedEnums.OrderBy(x => x))
-            includes.Add(new CppIncludeDirectiveNode($"../{_naming.EnumIncludePath(orig.GetValueOrDefault(refEnum, refEnum))}"));
-
-        // .generated.h должен быть всегда последним (требование UHT)
+        AddDependencyIncludes(includes, referencedModels.Where(name => name != model.Name), referencedEnums, orig);
+        // UHT requires the generated header to follow all declarations used by the reflected fields.
         includes.Add(new CppIncludeDirectiveNode(fileName.Replace(".h", _options.GeneratedHeaderSuffix)));
 
         return includes;
+    }
+
+    /// <summary>Includes the concrete declarations used by both native aliases and reflected model fields.</summary>
+    /// <param name="includes">The header's ordered includes before any UHT-generated include.</param>
+    /// <param name="models">The referenced struct names after affix transforms.</param>
+    /// <param name="enums">The referenced native enum names after affix transforms.</param>
+    /// <param name="originalNames">Original schema names used for filenames.</param>
+    private void AddDependencyIncludes(List<CppIncludeDirectiveNode> includes, IEnumerable<string> models,
+        IEnumerable<string> enums, IReadOnlyDictionary<string, string> originalNames)
+    {
+        foreach (var name in models.OrderBy(name => name, StringComparer.Ordinal))
+        {
+            var file = originalNames.GetValueOrDefault(name, name);
+            if (file == name && ModelsByName.TryGetValue(name, out var model))
+                file = model.OriginalName;
+            includes.Add(new(_naming.ModelFileName(file)));
+        }
+        foreach (var name in enums.OrderBy(name => name, StringComparer.Ordinal))
+        {
+            var file = originalNames.GetValueOrDefault(name, name);
+            if (file == name && EnumsByName.TryGetValue(name, out var declaration))
+                file = declaration.OriginalName;
+            includes.Add(new("../" + _naming.EnumIncludePath(file)));
+        }
     }
 
     /// <summary>
@@ -203,9 +236,9 @@ public sealed class UEModelAstBuilder : AstBuilderBase
     private static Dictionary<string, string> BuildOriginalNameMap(IrModel model, IReadOnlyList<IrProperty> propertiesToUse)
         => CppTypeReferenceCollector.BuildOriginalNameMap(model, propertiesToUse);
 
-    /// <summary>
-    /// Рекурсивно собирает сопоставления «affix-имя ссылки → исходное имя» из IrType.
-    /// </summary>
+    /// <summary>Collects original filenames for all declaration references inside a named container.</summary>
+    /// <param name="type">The projected value or collection type.</param>
+    /// <param name="orig">A map from transformed identifiers to original schema names.</param>
     private static void CollectOriginalNames(IrType type, Dictionary<string, string> orig)
         => CppTypeReferenceCollector.CollectOriginalNames(type, orig);
 

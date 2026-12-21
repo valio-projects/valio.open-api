@@ -10,15 +10,19 @@ using ValIO.Generators.Cpp.Services;
 
 namespace ValIO.Generators.Cpp.Ast.Builders;
 
-/// <summary>
-/// Строитель AST для UE enum (UENUM) из IR представления.
-/// Генерирует CppHeaderFileNode, содержащий UEnumDeclarationNode.
-/// </summary>
+/// <summary>Builds native enum declarations and JSON aliases for schemas beyond UHT's limits.</summary>
 public sealed class UEEnumAstBuilder
 {
+    /// <summary>Supplies the same member and file identifiers used by the type mapper.</summary>
     private readonly UENamingConvention _naming;
+
+    /// <summary>Supplies module-specific reflection and file settings.</summary>
     private readonly CppGenerationOptions _options;
 
+    /// <summary>Creates a header builder for the current Unreal module.</summary>
+    /// <param name="naming">The naming rules used by the rest of the generated module.</param>
+    /// <param name="options">The module's generation settings.</param>
+    /// <exception cref="ArgumentNullException">Either argument is missing.</exception>
     public UEEnumAstBuilder(UENamingConvention naming, CppGenerationOptions options)
     {
         _naming = naming ?? throw new ArgumentNullException(nameof(naming));
@@ -33,8 +37,17 @@ public sealed class UEEnumAstBuilder
         var enumName = _naming.EnumName(irEnum.Name);
         // File name uses the ORIGINAL (pre-affix) name so the emitted file/include doesn't change with affixes.
         var fileName = _naming.EnumFileName(irEnum.OriginalName);
+        var documentation = StdDocumentation.Create($"{irEnum.Name} enum.", irEnum.Description);
+        var header = _options.Copyright != null ? new CommentNode(_options.Copyright, CommentKind.MultiLine) : null;
+        if (!UETypeMapper.SupportsNativeEnum(irEnum, _naming))
+        {
+            var alias = new CppUsingAliasNode(new(enumName), new SimpleTypeNode(new("FValIOJsonValue")),
+                documentation: documentation);
+            return new CppHeaderFileNode(fileName, headerComment: header,
+                includes: [new(UETypeMapper.JsonValueHeader)], usingAliases: [alias]);
+        }
 
-        // UE Blueprints требуют uint8 как базовый тип для UENUM
+        // Blueprint enums use uint8, with the final ordinal reserved for UHT's sentinel.
         var underlyingType = new SimpleTypeNode(new IdentifierNode("uint8"), isPrimitive: true);
 
         var values = irEnum.Values
@@ -50,16 +63,16 @@ public sealed class UEEnumAstBuilder
             underlyingType: underlyingType,
             values: values,
             category: category,
-            documentation: StdDocumentation.Create($"{irEnum.Name} enum.", irEnum.Description));
+            documentation: documentation);
 
         var includes = new List<CppIncludeDirectiveNode>();
         if (_options.AddUnrealEngineIncludesInHeaders)
             includes.Add(new("CoreMinimal.h"));
-        includes.Add(new(fileName.Replace(".h", _options.GeneratedHeaderSuffix))); // .generated.h последним (UHT)
+        includes.Add(new(fileName.Replace(".h", _options.GeneratedHeaderSuffix))); // UHT requires this include last.
 
         return new CppHeaderFileNode(
             fileName: fileName,
-            headerComment: _options.Copyright != null ? new CommentNode(_options.Copyright, CommentKind.MultiLine) : null,
+            headerComment: header,
             includes: includes,
             declarations: new AstNode[] { enumNode });
     }

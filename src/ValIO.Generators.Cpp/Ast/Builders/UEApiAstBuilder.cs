@@ -129,7 +129,6 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             new(_options.ValIOMultipartFormDataIncludePath),
             new(_options.ValIOTypesIncludePath),
             new(_options.ValIOResponseIncludePath),
-            new("Containers/StringConv.h"),
             new("Serialization/ValIOJsonSerializer.h"),
             new("Serialization/ValIOQueryStringBuilder.h"),
             new("Serialization/ValIOTemporal.h"),
@@ -140,6 +139,17 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         };
 
         var libraryMembers = BuildOperationLibraryImplementations(client.Name, operation, validation, checks);
+        if (operation.Responses.Any(response => response.Headers.Any(header => header.Type is not null) ||
+            response.ContentTypes.Any(type => type.StartsWith("text/", StringComparison.OrdinalIgnoreCase)) ||
+            response.MediaTypes.Any(type => type.Name.StartsWith("text/", StringComparison.OrdinalIgnoreCase))))
+        {
+            includes.Add(new("Dom/JsonObject.h"));
+            includes.Add(new("Dom/JsonValue.h"));
+        }
+        if (operation.Responses.Any(response => response.Headers.Any(header => header.ContentType is not null)))
+            includes.Add(new(UETypeMapper.JsonValueHeader));
+        if (_typeMapper.Rules.Header is { } rules)
+            includes.Add(new(rules));
         if (validation.UsesPattern)
         {
             includes.Add(new("Internationalization/Internationalization.h"));
@@ -588,6 +598,26 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     private static ExpressionNode EncodeComponent(ExpressionNode value) => new CallExpressionNode(
         new MemberAccessExpressionNode(Id("FValIOQueryStringBuilder"), new("EncodeComponent"), useScopeOperator: true), [value]);
 
+    /// <summary>Maps a reflected enum to its declared wire literals before validation or HTTP encoding.</summary>
+    /// <param name="declaration">The schema containing the wire values.</param>
+    /// <param name="value">The reflected argument.</param>
+    /// <param name="naming">The generated member naming convention.</param>
+    /// <param name="literal">The desired string or numeric representation of an entry.</param>
+    /// <param name="fallback">The fallback for an invalid native ordinal, which fails validation before dispatch.</param>
+    /// <returns>A selection expression using the reflected enum members.</returns>
+    internal static ExpressionNode EnumWireValue(IrEnum declaration, ExpressionNode value, UENamingConvention naming,
+        Func<IrEnumValue, ExpressionNode> literal, ExpressionNode fallback)
+    {
+        var result = fallback;
+        foreach (var entry in declaration.Values.Reverse())
+        {
+            var member = new MemberAccessExpressionNode(Id(naming.EnumName(declaration.Name)),
+                new(naming.PropertyName(entry.Name)), useScopeOperator: true);
+            result = new ConditionalExpressionNode(new BinaryExpressionNode(value, BinaryOperator.Equal, member), literal(entry), result);
+        }
+        return result;
+    }
+
     /// <summary>Preserves the original wire spelling of a scalar, including enums with non-ordinal values.</summary>
     /// <param name="schema">The declared scalar type.</param>
     /// <param name="value">The expression yielding the reflected field.</param>
@@ -600,17 +630,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             return new CallExpressionNode(new MemberAccessExpressionNode(value, new("ToWireString")));
         var type = UETypeMapper.ValueType(schema);
         if (type is IrModelReference reference && EnumsByName.TryGetValue(reference.ModelName, out var declaration))
-        {
-            ExpressionNode result = UeText(string.Empty);
-            foreach (var entry in declaration.Values.Reverse())
-            {
-                var member = new MemberAccessExpressionNode(Id(_naming.EnumName(reference.ModelName)),
-                    new(_naming.PropertyName(entry.Name)), useScopeOperator: true);
-                result = new ConditionalExpressionNode(new BinaryExpressionNode(value, BinaryOperator.Equal, member),
-                    UeText(Convert.ToString(entry.Value, System.Globalization.CultureInfo.InvariantCulture) ?? entry.Name), result);
-            }
-            return result;
-        }
+            return EnumWireValue(declaration, value, _naming, entry => UeText(UETypeMapper.EnumText(entry)), UeText(string.Empty));
         return type switch
         {
             IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String or IrPrimitiveKind.DateTime or IrPrimitiveKind.Date or IrPrimitiveKind.Time } => value,
@@ -618,7 +638,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Integer or IrPrimitiveKind.Long } =>
                 new CallExpressionNode(Id("LexToString"), [value]),
             IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Number } => new CallExpressionNode(
-                new MemberAccessExpressionNode(Id("FString"), new("Printf"), useScopeOperator: true), [UeText("%.17g"), value]),
+                new MemberAccessExpressionNode(Id("FValIOJsonSerializer"), new("FormatNumber"), useScopeOperator: true), [value]),
             IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Uuid } => new CallExpressionNode(
                 new MemberAccessExpressionNode(value, new("ToString")),
                 [new MemberAccessExpressionNode(Id("EGuidFormats"), new("DigitsWithHyphens"), useScopeOperator: true)]),
@@ -790,7 +810,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             else
             {
                 value = !UETypeMapper.UsesJsonValue(type) && type is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Integer or IrPrimitiveKind.Long
-                    or IrPrimitiveKind.Number or IrPrimitiveKind.Boolean } ? field : WireText(type, field);
+                    or IrPrimitiveKind.Boolean } ? field : WireText(type, field);
             }
             supplied.Add(InvokeBuilder(method, UeText(query.OriginalName), value));
             statements.AddRange(UEValidationAstBuilder.WhenSupplied(
@@ -816,11 +836,11 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             var supplied = new List<StatementNode>();
             BuildRequestBody(supplied, body, field, modelLookup);
             List<StatementNode>? nullBody = null;
-            if (IsJsonBody(body) && UETypeMapper.IsNullable(body.Type))
+            if (body.IsJson && UETypeMapper.IsNullable(body.Type))
             {
                 nullBody = [InvokeBuilder("SetJsonBody", UeText("null"))];
-                if (!body.IsJson)
-                    nullBody.Add(InvokeBuilder("SetContentType", UeText(body.ContentType!)));
+                if (body.ContentType is not (null or "application/json"))
+                    nullBody.Add(InvokeBuilder("SetContentType", UeText(body.ContentType)));
             }
             statements.AddRange(UEValidationAstBuilder.WhenSupplied(
                 UEValidationAstBuilder.Presence(field, body.Type, body.IsRequired), supplied, nullBody));
@@ -861,17 +881,10 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     private static ExpressionStatementNode InvokeBuilder(string method, params ExpressionNode[] arguments) =>
         new(new CallExpressionNode(new MemberAccessExpressionNode(Id("RequestBuilder"), new(method)), arguments));
 
-    /// <summary>Recognizes JSON media types, including vendor schemas and content-type parameters.</summary>
+    /// <summary>Shares the core JSON media classification with the parameter header builder.</summary>
     /// <param name="body">The selected request representation.</param>
-    /// <returns>Whether the body must be written through the JSON serializer.</returns>
-    internal static bool IsJsonBody(IrRequestBody body)
-    {
-        if (body.IsJson)
-            return true;
-        var mediaType = body.ContentType!.Split(';', 2)[0].Trim();
-        return mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase)
-            || mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase);
-    }
+    /// <returns>Whether the body accepts JSON values, including an explicit JSON null.</returns>
+    internal static bool IsJsonBody(IrRequestBody body) => body.IsJson;
 
     /// <summary>Writes the declared body using a compatible native serializer.</summary>
     /// <param name="statements">The build method statements.</param>
@@ -892,7 +905,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             return;
         }
 
-        if (IsJsonBody(body))
+        if (body.IsJson)
         {
             if (type is IrModelReference model && modelLookup.ContainsKey(model.ModelName))
             {
@@ -907,7 +920,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                     genericTypeArgument: new SimpleTypeNode(new("FProperty")));
                 statements.Add(InvokeBuilder("SetJsonBodyFromProperty", property, new UnaryExpressionNode(UnaryOperator.AddressOf, field)));
             }
-            if (body.IsJson)
+            if (body.ContentType is null or "application/json")
                 return;
         }
         else if (type is IrPrimitiveType && IrTypeQueries.IsFileOrBinary(type))
@@ -915,11 +928,13 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             statements.Add(InvokeBuilder("SetBinaryBody", new CallExpressionNode(Id("MakeArrayView"), [field]), UeText(body.ContentType!)));
             return;
         }
-        else if (type is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String or IrPrimitiveKind.Date
-            or IrPrimitiveKind.Time or IrPrimitiveKind.DateTime }
-            && body.ContentType!.StartsWith("text/", StringComparison.OrdinalIgnoreCase))
+        else if (body.ContentType!.StartsWith("text/", StringComparison.OrdinalIgnoreCase) &&
+            (type is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String or IrPrimitiveKind.Date or IrPrimitiveKind.Time
+                or IrPrimitiveKind.DateTime or IrPrimitiveKind.Uuid or IrPrimitiveKind.Boolean or IrPrimitiveKind.Integer
+                or IrPrimitiveKind.Long or IrPrimitiveKind.Number } or UEEnumType ||
+                type is IrModelReference enumType && _typeMapper.IsEnumReference(enumType.ModelName)))
         {
-            statements.Add(InvokeBuilder("SetPlainTextBody", field));
+            statements.Add(InvokeBuilder("SetPlainTextBody", WireText(body.Type, field)));
         }
         else if (type is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String }
             && body.ContentType!.Split(';', 2)[0].Trim().Equals("application/xml", StringComparison.OrdinalIgnoreCase))
@@ -1133,7 +1148,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             new CallExpressionNode(new MemberAccessExpressionNode(Id("RequestId"), new("IsValid"))),
             new BlockNode([new ExpressionStatementNode(new BinaryExpressionNode(
                 BuildExpressionFromPath("Request.Meta.RequestId"), BinaryOperator.Assign, Id("RequestId"), isAssignment: true))])));
-        if (operation.RequestBody is { } body && IsJsonBody(body))
+        if (operation.RequestBody is { IsJson: true } body)
         {
             var check = UEValidationAstBuilder.SerializationCheck(resultTypeName);
             if (body.IsRequired && !UETypeMapper.IsOptional(body.Type))
@@ -1204,8 +1219,17 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                 new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)),
                 isAssignment: true)));
 
-        var nonSuccessChain = BuildNonSuccessResponseChain(UEResultAstBuilder.GetNonSuccessResponses(operation), validation);
-        if (hasSuccessBody && !string.Equals(operation.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
+        if (operation.Responses.Any(response => response.Headers.Count != 0) &&
+            ResponseCases(operation.Responses, validation.ReadHeaders) is { } headers)
+        {
+            var completed = new BinaryExpressionNode(new CallExpressionNode(new MemberAccessExpressionNode(Id("Response"),
+                new("IsSuccess"))), BinaryOperator.LogicalOr, new BinaryExpressionNode(
+                new CallExpressionNode(new MemberAccessExpressionNode(Id("Response"), new("GetErrorType"))),
+                BinaryOperator.Equal, new MemberAccessExpressionNode(Id("EValIOErrorType"), new("HttpError"), useScopeOperator: true)));
+            statements.Add(new IfStatementNode(completed, headers));
+        }
+        var head = string.Equals(operation.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase);
+        if (hasSuccessBody && !head)
         {
             foreach (var response in operation.Responses.Where(r => r.Type is null && r.StatusCode.StartsWith('2')))
             {
@@ -1219,17 +1243,24 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                     new BlockNode([new ReturnStatementNode(new IdentifierExpressionNode(new IdentifierNode("Out")))])));
             }
 
-            var payload = operation.Responses.First(r => r.StatusCode.StartsWith('2') && r.Type is not null);
+            var payloads = operation.Responses.Where(r => r.StatusCode.StartsWith('2') && r.Type is not null).ToArray();
             var success = new CallExpressionNode(new MemberAccessExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)), new IdentifierNode("IsSuccess")));
-            statements.Add(new IfStatementNode(success, validation.ReadBody(payload, "SuccessBody")));
+            var decode = ResponseCases(payloads, response =>
+                validation.ReadBody(response, _resultBuilder.ResponseField(operation, response)));
+            if (decode is not null)
+                statements.Add(new IfStatementNode(success, decode));
         }
-        if (nonSuccessChain != null && !string.Equals(operation.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
+        if (!head && ResponseCases(UEResultAstBuilder.GetNonSuccessResponses(operation),
+            response => validation.ReadBody(response, _naming.ResultBodyFieldName(response.StatusCode))) is { } nonSuccessChain)
         {
             var status = new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)),
                 new IdentifierNode("StatusCode"));
+            var received = new BinaryExpressionNode(
+                new CallExpressionNode(new MemberAccessExpressionNode(Id("Response"), new("GetErrorType"))),
+                BinaryOperator.Equal, new MemberAccessExpressionNode(Id("EValIOErrorType"), new("HttpError"), useScopeOperator: true));
             statements.Add(new IfStatementNode(new BinaryExpressionNode(status, BinaryOperator.GreaterThanOrEqual,
-                new LiteralExpressionNode(300, LiteralKind.Number)), nonSuccessChain));
+                new LiteralExpressionNode(300, LiteralKind.Number)), new BlockNode([new IfStatementNode(received, nonSuccessChain)])));
         }
 
         statements.Add(new ReturnStatementNode(new IdentifierExpressionNode(new IdentifierNode("Out"))));
@@ -1343,11 +1374,11 @@ public sealed class UEApiAstBuilder : AstBuilderBase
 
     // ===== Helper methods =====
 
-    /// <summary>Dispatches HTTP errors to exact codes before a range or default schema.</summary>
-    /// <param name="responses">The non-success declarations from the operation.</param>
-    /// <param name="validation">The shared JSON branch validators.</param>
-    /// <returns>The ordered error branches, or null when no error schema matches.</returns>
-    private BlockNode? BuildNonSuccessResponseChain(IReadOnlyList<IrResponse> responses, UEValidationAstBuilder validation)
+    /// <summary>Dispatches header or body checks to exact codes before a range or default schema.</summary>
+    /// <param name="responses">The response declarations applicable to this phase.</param>
+    /// <param name="read">Builds the checks for one matching status.</param>
+    /// <returns>The ordered branches, or null when no declarations require checking.</returns>
+    private static BlockNode? ResponseCases(IReadOnlyList<IrResponse> responses, Func<IrResponse, BlockNode> read)
     {
         BlockNode? chain = null;
         var status = new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Response")),
@@ -1355,7 +1386,9 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         foreach (var response in responses.OrderByDescending(r => r.StatusCode == "default" ? 2 :
                      r.StatusCode.EndsWith("XX", StringComparison.OrdinalIgnoreCase) ? 1 : 0))
         {
-            var body = validation.ReadBody(response, _naming.ResultBodyFieldName(response.StatusCode));
+            var body = read(response);
+            if (body.Statements.Count == 0 && chain is null)
+                continue;
             if (response.StatusCode == "default")
             {
                 chain = body;

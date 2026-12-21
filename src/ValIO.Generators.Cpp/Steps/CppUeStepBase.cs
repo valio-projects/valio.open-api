@@ -50,6 +50,7 @@ public abstract class CppUeStepBase : ICodeGenerationStep
     /// <returns>A new facade bound to the request's finalized IR document.</returns>
     protected static CppAstBuilder CreateBuilder(GenerationContext context)
     {
-        return new CppAstBuilder(EffectiveOptions(context), context.DocumentContext);
+        return new CppAstBuilder(EffectiveOptions(context), context.DocumentContext,
+            context.Configuration.GenerateModels, context.Configuration.GenerateClients);
     }
 }

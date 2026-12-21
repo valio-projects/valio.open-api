@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Constraints;
 using ValIO.Core.IR.Enums;
@@ -36,6 +37,18 @@ public sealed partial class UETypeMapper
 {
     /// <summary>Stores resolved aliases by generated identity. The constructor completes the index before use.</summary>
     private readonly Dictionary<string, IrType> _valueSchemas = new(StringComparer.Ordinal);
+
+    /// <summary>Keeps a use-site default's merged rule identity stable across header and validator projection.</summary>
+    private readonly ConcurrentDictionary<IrModelReference, IrPropertyConstraints> _overrides =
+        new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Keeps each original field's identity when inheritance plans return new property lists.</summary>
+    private readonly ConcurrentDictionary<IrProperty, IrProperty> _projectedProperties =
+        new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Shares the exact argument instances indexed by the module's rule registry with endpoint builders.</summary>
+    private readonly ConcurrentDictionary<IrOperation, IrOperation> _projectedOperations =
+        new(ReferenceEqualityComparer.Instance);
 
     /// <summary>Distinguishes named values from models that can own a reflected struct.</summary>
     /// <param name="model">The declaration to classify.</param>
@@ -113,6 +126,9 @@ public sealed partial class UETypeMapper
         }
         else
             value = ResolveType(model.ScalarType!, active);
+        // The declaration retains defaults alongside the local constraints omitted by branch translation.
+        if (model.Constraints is not null)
+            value = value.WithConstraints(model.Constraints);
         active.Remove(model.Name);
         _valueSchemas.Add(model.Name, value);
         return value;
@@ -121,17 +137,22 @@ public sealed partial class UETypeMapper
     /// <summary>Resolves aliases before deciding presence, reflection includes and JSON checks.</summary>
     /// <param name="type">The source schema at any nesting depth.</param>
     /// <returns>The Unreal schema without changing the original IR document.</returns>
-    internal IrType ResolveType(IrType type) => _valueSchemas.Count == 0 ? type : ResolveType(type, null);
+    internal IrType ResolveType(IrType type) => ResolveType(type, null);
 
     /// <summary>Projects references through wrappers and containers while retaining local constraints.</summary>
     /// <param name="type">The current schema node.</param>
     /// <param name="active">The active alias expansion path, or null once the index has been populated.</param>
+    /// <param name="allowNativeEnums">Whether the caller writes an explicit enum-to-text mapping for HTTP parameters.</param>
     /// <returns>The equivalent schema for Unreal reflection.</returns>
     /// <exception cref="NotSupportedException">Alias expansion encounters a cycle during initialization.</exception>
-    private IrType ResolveType(IrType type, HashSet<string>? active)
+    private IrType ResolveType(IrType type, HashSet<string>? active, bool allowNativeEnums = false)
     {
+        if (active is null && _valueSchemas.Count == 0 && _wireEnums.Count == 0)
+            return type;
         if (type is IrModelReference reference)
         {
+            if (_wireEnums.TryGetValue(reference.ModelName, out var enumeration))
+                return allowNativeEnums && enumeration.Native ? type : enumeration.WithConstraints(type.Constraints);
             if (!_valueSchemas.TryGetValue(reference.ModelName, out var value))
             {
                 if (active is null || !DocumentContext.ModelsByName.TryGetValue(reference.ModelName, out var declaration)
@@ -142,13 +163,29 @@ public sealed partial class UETypeMapper
             if (reference.Constraints is null || value.Constraints == reference.Constraints)
                 return value;
             var constrained = value.WithConstraints(reference.Constraints);
-            return value.Constraints is null ? constrained : new IrIntersectionType { Types = [value, constrained] };
+            if (value.Constraints is null)
+                return constrained;
+            // A use-site default changes initialization without adding a second validation predicate.
+            var inherited = new IrPropertyConstraints(value.Constraints)
+            {
+                DefaultValue = reference.Constraints.DefaultValue,
+                IsExplicitNullDefault = reference.Constraints.IsExplicitNullDefault
+            };
+            if (inherited == reference.Constraints ||
+                reference.Constraints == new IrPropertyConstraints
+                {
+                    DefaultValue = reference.Constraints.DefaultValue,
+                    IsExplicitNullDefault = reference.Constraints.IsExplicitNullDefault
+                })
+                return reference.Constraints.HasDefault
+                    ? value.WithConstraints(_overrides.GetOrAdd(reference, inherited)) : value;
+            return new IrIntersectionType { Types = [value, constrained], Constraints = reference.Constraints };
         }
         return type switch
         {
-            IrNullableType n => new IrNullableType(n) { InnerType = ResolveType(n.InnerType, active) },
-            IrOptionalType o => new IrOptionalType(o) { InnerType = ResolveType(o.InnerType, active) },
-            IrArrayType a => new IrArrayType(a) { ElementType = ResolveType(a.ElementType, active) },
+            IrNullableType n => new IrNullableType(n) { InnerType = ResolveType(n.InnerType, active, allowNativeEnums) },
+            IrOptionalType o => new IrOptionalType(o) { InnerType = ResolveType(o.InnerType, active, allowNativeEnums) },
+            IrArrayType a => new IrArrayType(a) { ElementType = ResolveType(a.ElementType, active, allowNativeEnums) },
             IrDictionaryType d => new IrDictionaryType(d)
             {
                 KeyType = ResolveType(d.KeyType, active),
@@ -164,25 +201,38 @@ public sealed partial class UETypeMapper
     /// <param name="properties">The model fields in declaration order.</param>
     /// <returns>Fields with the same concrete types used by generated validation and serialization.</returns>
     internal IReadOnlyList<IrProperty> ResolveProperties(IReadOnlyList<IrProperty> properties) =>
-        _valueSchemas.Count == 0 ? properties : properties.Select(property =>
-        {
-            var type = ResolveType(property.Type);
-            return new IrProperty(property) { Type = type, Constraints = property.Constraints ?? type.Constraints };
-        }).ToArray();
+        _valueSchemas.Count == 0 && _wireEnums.Count == 0 ? properties :
+            properties.Select(property => _projectedProperties.GetOrAdd(property, ProjectProperty)).ToArray();
+
+    /// <summary>Resolves each original property independently, including inherited alias constraints.</summary>
+    /// <param name="property">The member from the source document.</param>
+    /// <returns>The field whose type and constraints are used by headers, validation and rule declarations.</returns>
+    private IrProperty ProjectProperty(IrProperty property)
+    {
+        var type = ResolveType(property.Type);
+        return new IrProperty(property) { Type = type, Constraints = property.Constraints ?? type.Constraints ?? ValueType(type).Constraints };
+    }
 
     /// <summary>Resolves named scalar inputs before constructing URL, header and validation expressions.</summary>
     /// <param name="parameter">The declared HTTP parameter.</param>
     /// <returns>The parameter with its projected value schema and applicable constraints.</returns>
     private IrParameter ResolveParameter(IrParameter parameter)
     {
-        var type = ResolveType(parameter.Type);
-        return new IrParameter(parameter) { Type = type, Constraints = parameter.Constraints ?? type.Constraints };
+        var type = ResolveType(parameter.Type, null, allowNativeEnums: true);
+        return new IrParameter(parameter) { Type = type, Constraints = parameter.Constraints ?? type.Constraints ?? ValueType(type).Constraints };
     }
 
     /// <summary>Projects every operation representation consistently for the independent UE generation steps.</summary>
     /// <param name="operation">The unmodified operation from the document.</param>
     /// <returns>The operation used to emit its parameter header, result header and endpoint code.</returns>
-    internal IrOperation ResolveOperation(IrOperation operation) => _valueSchemas.Count == 0 ? operation : new IrOperation(operation)
+    internal IrOperation ResolveOperation(IrOperation operation) =>
+        _valueSchemas.Count == 0 && _wireEnums.Count == 0 ? operation :
+            _projectedOperations.GetOrAdd(operation, ProjectOperation);
+
+    /// <summary>Projects request and response schemas once for the owning operation.</summary>
+    /// <param name="operation">The operation registered in the current document.</param>
+    /// <returns>An Unreal view retaining all original wire keys and source metadata.</returns>
+    private IrOperation ProjectOperation(IrOperation operation) => new(operation)
     {
         PathParameters = operation.PathParameters.Select(ResolveParameter).ToArray(),
         QueryParameters = operation.QueryParameters.Select(ResolveParameter).ToArray(),

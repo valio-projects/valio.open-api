@@ -5,6 +5,7 @@ using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Types;
+using ValIO.Core.IR.Utilities;
 using ValIO.Generators.Cpp.Ast.Nodes;
 using ValIO.Generators.Cpp.Ast.Nodes.UE;
 using ValIO.Generators.Cpp.Ast.Nodes.UE.Specifiers;
@@ -85,9 +86,10 @@ public sealed class UEResultAstBuilder : AstBuilderBase
             requiresJsonValue |= AddPresence(fields, category, "SuccessBody", successResponse.Type);
         }
 
-        // Each declared error status keeps its own typed payload.
-        var nonSuccessResponses = GetNonSuccessResponses(operation);
-        foreach (var r in nonSuccessResponses)
+        // Distinct success payloads and every declared error use their own reflected slots.
+        var otherResponses = operation.Responses.Where(response => !response.StatusCode.StartsWith('2') ||
+            response.Type != null && ResponseField(operation, response) != "SuccessBody").ToArray();
+        foreach (var r in otherResponses)
         {
             var fieldName = _naming.ResultBodyFieldName(r.StatusCode);
             var bodyType = r.Type != null ? _typeMapper.MapType(r.Type) : new SimpleTypeNode(new IdentifierNode("FString"));
@@ -97,7 +99,7 @@ public sealed class UEResultAstBuilder : AstBuilderBase
                 specifiers: UPropertySpecifiers.ResultField(category),
                 defaultValue: r.Type is null ? null : _typeMapper.BuildDefaultValue(r.Type),
                 documentation: new CommentNode(
-                    $"@brief Error response body.\n@details Valid when StatusCode is {r.StatusCode}.{(string.IsNullOrWhiteSpace(r.Description) ? "" : $" {r.Description}")}",
+                    $"@brief Response body for {r.StatusCode}.\n@details Valid when StatusCode is {r.StatusCode}.{(string.IsNullOrWhiteSpace(r.Description) ? "" : $" {r.Description}")}",
                     CommentKind.MultiLine)));
             if (r.Type is { } type)
                 requiresJsonValue |= AddPresence(fields, category, fieldName, type);
@@ -135,9 +137,9 @@ public sealed class UEResultAstBuilder : AstBuilderBase
         var referenced = new Dictionary<string, string>(StringComparer.Ordinal);
         if (successResponse?.Type is { } successType)
             CppTypeReferenceCollector.CollectOriginalNames(successType, referenced);
-        foreach (var response in nonSuccessResponses)
-            if (response.Type is { } errorType)
-                CppTypeReferenceCollector.CollectOriginalNames(errorType, referenced);
+        foreach (var response in otherResponses)
+            if (response.Type is { } otherType)
+                CppTypeReferenceCollector.CollectOriginalNames(otherType, referenced);
         foreach (var (name, original) in referenced)
         {
             var path = enumNames.Contains(name)
@@ -189,6 +191,27 @@ public sealed class UEResultAstBuilder : AstBuilderBase
     {
         return FindSuccessResponse(operation)?.Type != null;
     }
+
+    /// <summary>Keeps the original success slot for compatible response declarations with status-specific guards.</summary>
+    /// <param name="operation">The normalized operation contract.</param>
+    /// <param name="response">The exact or range response to decode.</param>
+    /// <returns>The reflected field that can retain this status's payload and presence state.</returns>
+    internal string ResponseField(IrOperation operation, IrResponse response)
+    {
+        if (response.StatusCode.StartsWith('2') && response.Type is { } actual &&
+            FindSuccessResponse(operation)?.Type is { } primary &&
+            CompatiblePayload(primary, actual))
+            return "SuccessBody";
+        return _naming.ResultBodyFieldName(response.StatusCode);
+    }
+
+    /// <summary>Determines whether two representations can share one reflected result slot.</summary>
+    /// <param name="primary">The schema used to declare the field.</param>
+    /// <param name="actual">The schema selected for this status and media type.</param>
+    /// <returns>True when the same value and presence layout can retain both payloads.</returns>
+    internal static bool CompatiblePayload(IrType primary, IrType actual) =>
+        primary.Equals(actual) || IrTypeComparer.AreSemanticallyEqual(primary.WithConstraints(null),
+            actual.WithConstraints(null), ignorePresence: false);
 
     /// <summary>Finds the response providing the existing success field's type.</summary>
     /// <param name="operation">The normalized operation contract.</param>

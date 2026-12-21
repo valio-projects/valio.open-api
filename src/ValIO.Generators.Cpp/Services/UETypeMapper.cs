@@ -4,6 +4,7 @@ using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.IR;
+using ValIO.Core.IR.Constraints;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Core.IR.Utilities;
@@ -32,6 +33,8 @@ public sealed partial class UETypeMapper
     {
         _naming = naming ?? throw new ArgumentNullException(nameof(naming));
         DocumentContext = documentContext ?? throw new ArgumentNullException(nameof(documentContext));
+        foreach (var declaration in documentContext.Document.Enums)
+            IndexEnum(declaration);
         foreach (var model in documentContext.Document.Models.Where(IsValueDeclaration))
             ResolveDeclaration(model, new HashSet<string>(StringComparer.Ordinal));
     }
@@ -114,7 +117,7 @@ public sealed partial class UETypeMapper
     public static bool UsesJsonValue(IrType type, bool element = false)
     {
         var value = ValueType(type);
-        return IsUInt64(value) || value is UEVariantType or IrUnionType or IrIntersectionType or
+        return IsUInt64(value) || value is UEEnumType or UEVariantType or IrUnionType or IrIntersectionType or
             IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Any or IrPrimitiveKind.Null } ||
             element && (IsNullable(type) || IsOptional(type) || value is IrArrayType or IrDictionaryType ||
                 IsFileOrBinaryType(value));
@@ -182,22 +185,31 @@ public sealed partial class UETypeMapper
     /// <param name="editAnywhere">Whether the value can be edited in a parameter details panel.</param>
     /// <param name="wireName">The original JSON name for a model field.</param>
     /// <param name="json">Whether the input can carry an explicit JSON null.</param>
+    /// <param name="constraints">The declaration's initialization and validation rules.</param>
+    /// <param name="parameter">The parameter carrying an independent legacy default, if applicable.</param>
     /// <returns>The reflected state member, or null when no wire key or presence state is needed.</returns>
     /// <exception cref="NotSupportedException">The runtime cannot represent the original field name.</exception>
     internal static UPropertyFieldNode? BuildPresenceField(string fieldName, IrType type, bool required,
-        string category, bool editAnywhere, string? wireName = null, bool json = true)
+        string category, bool editAnywhere, string? wireName = null, bool json = true,
+        IrPropertyConstraints? constraints = null, IrParameter? parameter = null)
     {
         var state = PresenceName(fieldName, type, required, wireName);
         if (state is null)
             return null;
 
         var hidden = required && !IsOptional(type) && !IsNullable(type) && !UsesJsonValue(type);
+        var defaults = DefaultRules(type, constraints);
+        var omitDefault = (defaults is not null || parameter?.DefaultValue is not null) && (!required || IsOptional(type));
+        var initial = omitDefault ? "Missing" :
+            defaults is { IsExplicitNullDefault: true } && json && IsNullable(type) ? "Null" : "Auto";
         var details = UsesJsonValue(type)
             ? "Auto follows the JSON value's state. Value requires a concrete JSON value."
             : "Auto uses the current value. Value includes empty strings, false and zero.";
         if (IsUInt64(type))
             details += " Use Make JSON UInt64 from Decimal String to preserve every digit.";
         details += !required || IsOptional(type) ? " Missing omits the field." : " This field is required.";
+        if (omitDefault)
+            details += " Starts omitted. Select Value to send the field explicitly.";
         if (IsNullable(type))
             details += json ? " Null sends an explicit JSON null." : " This input cannot represent JSON null.";
 
@@ -217,7 +229,7 @@ public sealed partial class UETypeMapper
                 }
             },
             defaultValue: new MemberAccessExpressionNode(
-                new IdentifierExpressionNode(new("EValIOFieldPresence")), new("Auto"), useScopeOperator: true),
+                new IdentifierExpressionNode(new("EValIOFieldPresence")), new(initial), useScopeOperator: true),
             documentation: new CommentNode($"@brief Presence of {fieldName}.\n@details {details}", CommentKind.MultiLine));
     }
 
@@ -250,7 +262,7 @@ public sealed partial class UETypeMapper
             IrOptionalType optional => MapOptionalType(optional),
             IrUnionType union => MapUnionType(union),
             IrIntersectionType intersection => MapIntersectionType(intersection),
-            UEVariantType => SimpleType("FValIOJsonValue"),
+            UEEnumType or UEVariantType => SimpleType("FValIOJsonValue"),
             _ => throw new NotSupportedException($"Unrecognized Unreal schema type '{irType.GetType().Name}'.")
         };
     }
@@ -310,7 +322,7 @@ public sealed partial class UETypeMapper
     /// <returns>A reflected item type retaining dynamic and null values.</returns>
     private TypeNode MapElement(IrType type)
     {
-        var element = ResolveType(type);
+        var element = ResolveType(type, null, allowNativeEnums: true);
         return UsesJsonValue(element, element: true) ? SimpleType("FValIOJsonValue") : MapType(element);
     }
 
@@ -380,7 +392,7 @@ public sealed partial class UETypeMapper
     /// <returns>The scalar initializer or null when the type supplies its own initialization.</returns>
     public ExpressionNode? BuildDefaultValue(IrType irType)
     {
-        return ValueType(ResolveType(irType)) switch
+        return ValueType(ResolveType(irType, null, allowNativeEnums: true)) switch
         {
             IrPrimitiveType primitive when IsUInt64(primitive) => null,
             IrModelReference reference when DocumentContext.EnumsByName.TryGetValue(reference.ModelName, out var declaration)

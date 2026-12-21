@@ -6,6 +6,7 @@ using ValIO.Core.IR.Types;
 using ValIO.Generators.Cpp.Ast.Builders;
 using ValIO.Generators.Cpp.Ast.Renderers;
 using ValIO.Generators.Cpp.Models;
+using ValIO.Generators.Cpp.Services;
 
 namespace ValIO.Generators.Cpp.Tests.Builders;
 
@@ -130,6 +131,310 @@ public sealed class UEFieldPresenceTests
         number.Should().NotContain("AsNumber()");
     }
 
+    /// <summary>Checks exact decimal divisibility on native inputs and lossless JSON tokens.</summary>
+    [Test, SetCulture("ru-RU")]
+    public void DecimalAndIntegerMultiplesUseTheOriginalWireNumber()
+    {
+        var amount = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Number, Constraints = new() { MultipleOf = 0.1m } };
+        var count = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer, Constraints = new() { MultipleOf = 2m } };
+        var (_, _, source) = Render(amount, parameters: [new() { Name = "count", Type = count, IsRequired = false }]);
+        InOrder(source, "Params.Query.ValIOOptionalPresence_Count != EValIOFieldPresence::Missing",
+            "IsMultipleOf(Params.Query.Count,", "request.query.count.multiple_of",
+            "IsMultipleOf(Params.Body,", "request.body.multiple_of");
+        InOrder(source, "TryGetDouble(JsonValue, JsonValueNumber)", "IsMultipleOf(JsonValue,",
+            "response.SuccessBody.multiple_of", "JsonValueToProperty");
+        source.Should().NotContain("IsMultipleOf(JsonValueNumber,").And.NotContain("0,1");
+        Action invalid = () => Render(amount.WithConstraints(new() { MultipleOf = 0 }));
+        invalid.Should().Throw<NotSupportedException>();
+    }
+
+    /// <summary>Requires array bounds and uniqueness before item-level validation in either direction.</summary>
+    [Test]
+    public void CollectionSizeUniquenessAndMemberConstraintsAreIndependent()
+    {
+        var samples = new IrArrayType
+        {
+            Constraints = new() { MinItems = 1, MaxItems = 4, UniqueItems = true },
+            ElementType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer, Constraints = new() { Min = -20, Max = 20 } }
+        };
+        var (_, _, source) = Render(samples);
+        InOrder(source, "Params.Body.Num() <", "request.body.min_items", "Params.Body.Num() >", "request.body.max_items",
+            "HasUniqueItems(FindFProperty<FProperty>(Params.StaticStruct(), TEXT(\"Body\")), &Params.Body)",
+            "request.body.unique_items", "request.body[].minimum", "request.body[].maximum");
+        InOrder(source, "JsonValue->AsArray().Num() <", "response.SuccessBody.min_items", "JsonValue->AsArray().Num() >",
+            "response.SuccessBody.max_items", "HasUniqueItems(JsonValue)", "response.SuccessBody.unique_items",
+            "response.SuccessBody[].minimum", "response.SuccessBody[].maximum");
+        Render(samples.WithConstraints(new() { UniqueItems = false })).Source.Should().NotContain("HasUniqueItems(");
+    }
+
+    /// <summary>Counts emitted keys independently of nullability in objects and containers.</summary>
+    [Test]
+    public void PropertyCountIncludesNullAndExcludesMissingMembers()
+    {
+        var model = new IrModel
+        {
+            Name = "Notes",
+            Properties = [
+                new() { Name = "Title", OriginalName = "title", Type = Text, IsRequired = true },
+                new() { Name = "Note", OriginalName = "note", Type = new IrNullableType { InnerType = Text }, IsRequired = false }
+            ]
+        };
+        var type = new IrModelReference { ModelName = model.Name, Constraints = new() { MinProperties = 1, MaxProperties = 2 } };
+        var (_, _, source) = Render(type, model: model);
+        source.Should().Contain("1 + (Params.Body.ValIOOptionalNullablePresenceX_6E6F7465_Note == EValIOFieldPresence::Missing ? 0 : 1)")
+            .And.Contain("request.body.min_properties").And.Contain("request.body.max_properties");
+        InOrder(source, "JsonObject->Values.Num() <", "response.SuccessBody.min_properties",
+            "JsonObject->Values.Num() >", "response.SuccessBody.max_properties", "JsonObjectToStruct");
+        var map = new IrDictionaryType { KeyType = Text, ValueType = Any, Constraints = type.Constraints };
+        var mapped = Render(map).Source;
+        mapped.Should().Contain("Params.Body.Num() <").And.Contain("JsonValueObject->Values.Num() >");
+    }
+
+    /// <summary>Ensures allOf inheritance keeps each declaration's object bounds on the emitted keys.</summary>
+    [Test]
+    public void ParentAndChildPropertyLimitsAreBothChecked()
+    {
+        var basis = new IrModel
+        {
+            Name = "BaseRecord", Constraints = new() { MinProperties = 1 },
+            Properties = [new() { Name = "Title", OriginalName = "title", Type = Text, IsRequired = true }]
+        };
+        var child = new IrModel
+        {
+            Name = "ChildRecord", Constraints = new() { MaxProperties = 2 },
+            Properties = [new() { Name = "Note", OriginalName = "note", Type = Text, IsRequired = false }],
+            Composition = new() { Kind = IrCompositionKind.AllOf, Types = [new IrModelReference { ModelName = basis.Name }] }
+        };
+        var (_, _, source) = Render(new IrModelReference { ModelName = child.Name }, models: [basis, child]);
+        foreach (var prefix in new[] { "request.body", "response.SuccessBody" })
+            source.Should().Contain(prefix + ".min_properties", Exactly.Once()).And.Contain(prefix + ".max_properties", Exactly.Once());
+    }
+
+    /// <summary>Exercises limits declared alongside a composition while preserving unrelated JSON kinds.</summary>
+    [Test]
+    public void SiblingLimitsApplyOnlyToTheirRespectiveJsonKinds()
+    {
+        var type = new IrUnionType
+        {
+            Kind = IrUnionKind.AnyOf,
+            Types = [Text, new IrArrayType { ElementType = Any }, new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Long }],
+            Constraints = new() { MinLength = 1, MaxItems = 5, Min = 9007199254740993m, MultipleOf = 2 }
+        };
+        var (_, _, source) = Render(type);
+        InOrder(source, "Candidate->Type == EJson::String", "CountCodePoints(Candidate->AsString())",
+            "Candidate->Type == EJson::Array", "Candidate->AsArray().Num() >", "Candidate->Type == EJson::Number",
+            "TryGetInt64(Candidate, SignedValue)", "IsMultipleOf(Candidate,", "TryGetUInt64(Candidate, UnsignedValue)",
+            "TryGetDouble(Candidate, CandidateNumber)");
+    }
+
+    /// <summary>Checks that normal code generation references the shared schema definitions in both directions.</summary>
+    [Test]
+    public void EndpointUsesTheModuleRuleHeaderForRequestBodyResponseBodyAndHeaders()
+    {
+        var type = Text.WithConstraints(new() { MinLength = 2, MaxLength = 60, Pattern = "^hello" });
+        var response = new IrResponse
+        {
+            StatusCode = "200",
+            Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Long, Constraints = new() { Min = 100, MultipleOf = 5 } },
+            Headers = [new() { Name = "Limit",
+                Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Number, Constraints = new() { ExclusiveMax = 1.25m } } }]
+        };
+        var (_, _, source) = Render(type, sharedRules: true, responses: [response]);
+        source.Should().Contain("#include \"Rules/MODULERules.h\"")
+            .And.Contain("FMODULERules::Save_Body_MinLength")
+            .And.Contain("FMODULERules::Save_Body_MaxLength")
+            .And.Contain("FRegexPattern(FMODULERules::Save_Body_Pattern)")
+            .And.Contain("FMODULERules::Save_Response200_Body_IntegerMin")
+            .And.Contain("FMODULERules::Save_Response200_Body_MultipleOf")
+            .And.Contain("FMODULERules::Save_Response200_Header_Limit_ExclusiveMax")
+            .And.NotContain("TEXT(\"^hello\")");
+    }
+
+    /// <summary>Validates required and optional HTTP response fields before returning the success body.</summary>
+    [Test]
+    public void HeaderFailuresPreserveTransportAndRejectRepeatedScalars()
+    {
+        var (_, _, source) = Render(Text, headers: [
+            new() { Name = "X-Sequence", IsRequired = true,
+                Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Long, Format = "uint64", Constraints = new() { Min = 10 } } },
+            new() { Name = "X-Enabled", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Boolean } },
+            new() { Name = "X-Note", Type = Text.WithConstraints(new() { MaxLength = 12 }) },
+            new() { Name = "X-Date", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Date } }
+        ]);
+        InOrder(source, "Out.Response = Response;", "Response.IsSuccess() || Response.GetErrorType() == EValIOErrorType::HttpError",
+            "Response.StatusCode == 200", "Response.GetHeaderValues(TEXT(\"X-Sequence\"))",
+            "response.header.X-Sequence.missing", "Out.Response.MarkDeserializationError()", "return Out;",
+            "response.header.X-Sequence.repeated", "MakeShared<FJsonValueNumberString>(HeaderValues0[0])",
+            "TryGetUInt64(HeaderValue, HeaderValueInteger)", "response.header.X-Sequence.minimum",
+            "response.header.X-Enabled.expected_boolean", "MakeShared<FJsonValueBoolean>",
+            "MakeShared<FJsonValueString>(HeaderValues2[0])", "response.header.X-Note.max_length",
+            "response.header.X-Date.invalid_date", "Response.GetBodyAsJsonValue()");
+        source.Should().NotContain("response.header.X-Note.missing").And.NotContain("response.header.X-Enabled.missing");
+    }
+
+    /// <summary>Combines repeated simple array fields before checking the size, uniqueness and individual members.</summary>
+    [Test]
+    public void ArrayHeadersValidateTheWholeListAndRejectUnsupportedObjectEncodings()
+    {
+        var array = new IrArrayType
+        {
+            ElementType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer, Format = "uint8" },
+            Constraints = new() { MaxItems = 3, UniqueItems = true }
+        };
+        var (_, _, source) = Render(Text, headers: [
+            new() { Name = "X-Indices", Type = array },
+            new() { Name = "X-Shape", Type = new IrArrayType { ElementType = new IrDictionaryType { KeyType = Text, ValueType = Text } } }
+        ]);
+        InOrder(source, "Response.GetHeaderValues(TEXT(\"X-Indices\"))", "for (const auto& Line : HeaderValues0)",
+            "Line.ParseIntoArray(HeaderParts, TEXT(\",\"), false)", "Part.TrimStartAndEnd()", "HeaderItems.Add(HeaderItem)",
+            "MakeShared<FJsonValueArray>(MoveTemp(HeaderItems))", "response.header.X-Indices.max_items",
+            "HasUniqueItems(HeaderValue)", "response.header.X-Indices.unique_items",
+            "response.header.X-Indices[].format_maximum", "response.header.X-Shape.unsupported_type");
+        source.Should().NotContain("response.header.X-Indices.repeated");
+    }
+
+    /// <summary>Checks simple object headers without depending on member order or an enum's reflected ordinal.</summary>
+    /// <param name="explode">Whether the wire uses key=value rather than alternating comma tokens.</param>
+    [TestCase(true)]
+    [TestCase(false)]
+    public void ObjectHeadersCheckKeysAndDeclaredValuesBeforePublishing(bool explode)
+    {
+        var state = new IrEnum { Name = "State", BaseType = IrEnumBaseType.Integer, Values = [new() { Name = "Ready", Value = 404 }] };
+        var description = new IrModel
+        {
+            Name = "Info",
+            Properties = [
+                new() { Name = "Modified", OriginalName = "modified", IsRequired = true,
+                    Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Date } },
+                new() { Name = "State", OriginalName = "state", IsRequired = true, Type = new IrModelReference { ModelName = state.Name } }
+            ]
+        };
+        var (_, _, source) = Render(Text, model: description, enums: [state], headers: [
+            new() { Name = "X-Info", Type = new IrModelReference { ModelName = description.Name }, Explode = explode }
+        ]);
+        if (explode)
+            source.Should().Contain("Split(TEXT(\"=\"), &HeaderKey, &HeaderText)").And.NotContain("ExpectHeaderValue");
+        else
+            source.Should().Contain("if (ExpectHeaderValue)").And.Contain("ExpectHeaderValue = true;")
+                .And.NotContain("Split(TEXT(\"=\"), &HeaderKey, &HeaderText)");
+        InOrder(source, "Response.GetHeaderValues(TEXT(\"X-Info\"))", "MakeShared<FJsonObject>()",
+            "response.header.X-Info.empty_key", "HeaderObject->HasField(HeaderKey)", "response.header.X-Info.duplicate_key",
+            "HeaderKey.Equals(TEXT(\"modified\"), ESearchCase::CaseSensitive)", "MakeShared<FJsonValueString>(HeaderText)",
+            "HeaderKey.Equals(TEXT(\"state\"), ESearchCase::CaseSensitive)", "MakeShared<FJsonValueNumberString>(HeaderText)",
+            "HeaderObject->SetField(HeaderKey, HeaderMember)", "response.header.X-Info.unexpected_key",
+            "MakeShared<FJsonValueObject>(HeaderObject)", "response.header.X-Info.modified.missing",
+            "response.header.X-Info.modified.invalid_date", "HeaderValueObjectField2Enum != 404",
+            "response.header.X-Info.state.enum_value");
+        source.Should().Contain("response.header.X-Info.malformed_object").And.NotContain("response.header.X-Info.unsupported_type");
+    }
+
+    /// <summary>Distinguishes simple string maps from headers declaring an actual JSON representation.</summary>
+    [Test]
+    public void MapHeadersAndJsonHeadersUseDifferentWireCodecs()
+    {
+        var map = new IrDictionaryType { KeyType = Text, ValueType = Text, Constraints = new() { MaxProperties = 4 } };
+        var (_, _, source) = Render(Text, headers: [
+            new() { Name = "X-Labels", Type = map },
+            new() { Name = "X-Payload", Type = map, ContentType = "application/example+json" }
+        ]);
+        InOrder(source, "Response.GetHeaderValues(TEXT(\"X-Labels\"))", "HeaderObject->HasField(HeaderKey)",
+            "HeaderObject->SetField(HeaderKey, HeaderMember)", "response.header.X-Labels.max_properties",
+            "Response.GetHeaderValues(TEXT(\"X-Payload\"))", "response.header.X-Payload.repeated",
+            "FValIOJsonValue::TryParse(HeaderValues1[0], ParsedHeader)", "response.header.X-Payload.invalid_json",
+            "response.header.X-Payload.max_properties");
+        source.Should().Contain("Line.ParseIntoArray(", Exactly.Once());
+    }
+
+    /// <summary>Checks raw text scalar spellings in both directions without treating them as quoted JSON strings.</summary>
+    /// <param name="kind">The declared scalar kind.</param>
+    /// <param name="wire">The expression producing the outgoing text.</param>
+    /// <param name="check">The exact response check for this scalar.</param>
+    [TestCase(IrPrimitiveKind.Uuid, "Params.Body.ToString(EGuidFormats::DigitsWithHyphens)", "FGuid::ParseExact")]
+    [TestCase(IrPrimitiveKind.Boolean, "Params.Body ? TEXT(\"true\") : TEXT(\"false\")", "response.SuccessBody.expected_boolean")]
+    [TestCase(IrPrimitiveKind.Long, "LexToString(Params.Body)", "TryGetInt64(JsonValue, JsonValueInteger)")]
+    [TestCase(IrPrimitiveKind.Number, "FValIOJsonSerializer::FormatNumber(Params.Body)", "TryGetDouble(JsonValue, JsonValueNumber)")]
+    public void PlainTextScalarsUseTheirActualWireSpelling(IrPrimitiveKind kind, string wire, string check)
+    {
+        var (_, _, source) = Render(new IrPrimitiveType { PrimitiveKind = kind },
+            contentType: "text/plain; charset=utf-8", responseMedia: "text/plain");
+        source.Should().Contain("SetPlainTextBody(").And.Contain(wire).And.Contain("SetContentType(TEXT(\"text/plain; charset=utf-8\"))")
+            .And.NotContain("GetBodyAsJsonValue()").And.NotContain("SetJsonBodyFromProperty");
+        InOrder(source, "!Response.BodyBytes.IsEmpty() && !Response.IsTextBody()", "response.SuccessBody.invalid_text",
+            "Response.GetBodyAsString()", check, "JsonValueToProperty", "Out.SuccessBody = MoveTemp(DecodedBody);");
+    }
+
+    /// <summary>Retains arbitrary octets and byte bounds independently of other successful response kinds.</summary>
+    [Test]
+    public void BinaryAndTextStatusesUseIndependentDecoders()
+    {
+        var bytes = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Binary, Constraints = new() { MinLength = 1, MaxLength = 100 } };
+        var (parameters, result, source) = Render(bytes, contentType: "application/octet-stream", responses: [
+            new() { StatusCode = "200", Type = Text, ContentTypes = ["text/plain"] },
+            new() { StatusCode = "201", Type = bytes, ContentTypes = ["application/octet-stream"] }
+        ]);
+        parameters.Should().Contain("TArray<uint8> Body;");
+        result.Should().Contain("FString SuccessBody;").And.Contain("TArray<uint8> Body201;");
+        InOrder(source, "Params.Body.Num() < 1", "request.body.min_length", "Params.Body.Num() > 100",
+            "request.body.max_length", "SetBinaryBody(MakeArrayView(Params.Body), TEXT(\"application/octet-stream\"))");
+        InOrder(source, "Response.StatusCode == 201", "Response.BodyBytes.Num() < 1", "response.Body201.min_length",
+            "Response.BodyBytes.Num() > 100", "response.Body201.max_length", "Out.Body201 = Response.BodyBytes;",
+            "Response.StatusCode == 200", "Response.GetBodyAsString()", "Out.SuccessBody = MoveTemp(DecodedText)");
+        source.Should().NotContain("GetBodyAsJsonValue()").And.NotContain("CountCodePoints(Params.Body)");
+    }
+
+    /// <summary>Selects compatible representations by content type and rejects an incompatible result losslessly.</summary>
+    [Test]
+    public void MultipleRepresentationsUseTheSelectedMediaTypeOrFailExplicitly()
+    {
+        var (_, _, source) = Render(Text, responses: [new()
+        {
+            StatusCode = "200", Type = Text, ContentTypes = ["application/json", "text/plain", "application/octet-stream"],
+            MediaTypes = [
+                new() { Name = "application/json", Type = Text },
+                new() { Name = "text/plain", Type = Text.WithConstraints(new() { MaxLength = 14 }) },
+                new() { Name = "application/octet-stream", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Binary } }
+            ]
+        }]);
+        InOrder(source, "FString ResponseMediaType = Response.GetContentType()", ".TrimStartAndEnd();",
+            "ResponseMediaType.Split(TEXT(\";\"), &Mime, nullptr)", "ResponseMediaType = Mime.TrimStartAndEnd();",
+            "ResponseMediaType.Equals(TEXT(\"application/json\"), ESearchCase::IgnoreCase)", "Response.GetBodyAsJsonValue()",
+            "ResponseMediaType.Equals(TEXT(\"text/plain\"), ESearchCase::IgnoreCase)", "Response.GetBodyAsString()",
+            "response.SuccessBody.max_length", "ResponseMediaType.Equals(TEXT(\"application/octet-stream\"), ESearchCase::IgnoreCase)",
+            "response.SuccessBody.incompatible_media_type", "response.SuccessBody.unsupported_media_type");
+        source.Should().NotContain("Out.SuccessBody = Response.BodyBytes;");
+    }
+
+    /// <summary>Checks that success statuses retain their own schemas, including distinct payload storage.</summary>
+    [Test]
+    public void SuccessStatusSelectsTheCorrectBodyAndLimits()
+    {
+        var (_, result, source) = Render(Text, responses: [
+            new() { StatusCode = "200", Type = Text.WithConstraints(new() { MinLength = 1 }) },
+            new() { StatusCode = "201", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Long, Constraints = new() { Min = 10 } } },
+            new() { StatusCode = "2XX", Type = Text.WithConstraints(new() { MaxLength = 8 }) }
+        ]);
+        result.Should().Contain("FString SuccessBody;").And.Contain("int64 Body201").And.NotContain("Body2XX");
+        source.Should().Contain("response.SuccessBody.min_length").And.Contain("response.SuccessBody.max_length")
+            .And.Contain("response.Body201.minimum").And.Contain("Out.Body201 = MoveTemp(DecodedBody);");
+        InOrder(source, "Response.StatusCode == 201", "TryGetInt64(JsonValue, JsonValueInteger)",
+            "response.Body201.minimum", "Out.Body201 = MoveTemp(DecodedBody);",
+            "Response.StatusCode / 100 == 2", "response.SuccessBody.max_length");
+    }
+
+    /// <summary>Checks bodyless responses and prioritizes exact status declarations over ranges and defaults.</summary>
+    [Test]
+    public void HeadResponseHeadersUseStatusPrecedenceWithoutReadingTheBody()
+    {
+        var (_, _, source) = Render(Text, verb: "HEAD", responses: [
+            new() { StatusCode = "default", Headers = [new() { Name = "X-Fallback", IsRequired = true }] },
+            new() { StatusCode = "2XX", Headers = [new() { Name = "X-Range", IsRequired = true }] },
+            new() { StatusCode = "204", Headers = [new() { Name = "X-Exact", IsRequired = true }] }
+        ]);
+        InOrder(source, "Response.StatusCode == 204", "response.header.X-Exact.missing", "Response.StatusCode / 100 == 2",
+            "response.header.X-Range.missing", "response.header.X-Fallback.missing");
+        source.Should().NotContain("GetBodyAs").And.NotContain("BodyBytes");
+    }
+
     /// <summary>Checks that JSON omission, null and ordinary empty strings use distinct branches.</summary>
     [Test]
     public void NullableJsonRootCarriesPresenceThroughBothDirections()
@@ -186,6 +491,37 @@ public sealed class UEFieldPresenceTests
         var explicitNull = Render(new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Null }).Source;
         explicitNull.Should().Contain("request.body.expected_null").And.Contain("response.SuccessBody.expected_null")
             .And.Contain("Out.SuccessBody = FValIOJsonValue::Null()").And.Contain("SetJsonBody(TEXT(\"null\"))");
+    }
+
+    /// <summary>Checks that collection aliases retain the real item model, includes and constraints in both directions.</summary>
+    /// <param name="dictionary">Whether the alias represents a string-keyed map instead of an array.</param>
+    [TestCase(true)]
+    [TestCase(false)]
+    public void NamedCollectionAliasesKeepTheirItemShapeAndContainerChecks(bool dictionary)
+    {
+        var item = new IrModel
+        {
+            Name = "EntryDto", OriginalName = "Entry",
+            Properties = [new() { Name = "Name", OriginalName = "name", Type = Text.WithConstraints(new() { MinLength = 1 }),
+                IsRequired = true }]
+        };
+        var reference = new IrModelReference { ModelName = item.Name, OriginalModelName = item.OriginalName };
+        var alias = new IrModel
+        {
+            Name = "Entries", Properties = [],
+            ScalarType = dictionary ? new IrDictionaryType { KeyType = Text, ValueType = reference }
+                : new IrArrayType { ElementType = reference },
+            Constraints = dictionary ? new() { MinProperties = 1 } : new() { MinItems = 1, UniqueItems = true }
+        };
+        var (parameters, result, source) = Render(new IrModelReference { ModelName = alias.Name }, models: [item, alias]);
+        var native = dictionary ? "TMap<FString, FEntryDto>" : "TArray<FEntryDto>";
+        parameters.Should().Contain(native + " Body;").And.Contain("Entry.h\"").And.NotContain("Entries.h\"");
+        result.Should().Contain(native + " SuccessBody;").And.Contain("Entry.h\"").And.NotContain("Entries.h\"");
+        foreach (var owner in new[] { "request.body", "response.SuccessBody" })
+            source.Should().Contain(owner + (dictionary ? ".min_properties" : ".min_items"))
+                .And.Contain(owner + (dictionary ? "{}" : "[]") + ".name.min_length");
+        source.Should().Contain("SetJsonBodyFromProperty").And.Contain("JsonValueToProperty")
+            .And.NotContain("SetJsonBodyFromStruct<FEntries>");
     }
 
     /// <summary>Checks nested reflected values that cannot be represented directly by UHT containers.</summary>
@@ -334,14 +670,39 @@ public sealed class UEFieldPresenceTests
             }
         };
         var (_, _, source) = Render(new IrModelReference { ModelName = pet.Name }, models: [dog, cat, pet]);
-        source.Should().Contain("CandidateObject->TryGetField(TEXT(\"bark\"))")
-            .And.Contain("CandidateObject->TryGetField(TEXT(\"purr\"))")
+        source.Should().Contain("FValIOJsonSerializer::TryGetExactField(CandidateObject, TEXT(\"bark\"))")
+            .And.Contain("FValIOJsonSerializer::TryGetExactField(CandidateObject, TEXT(\"purr\"))")
+            .And.NotContain("->TryGetField(")
             .And.NotContain("Tag.Equals(TEXT(\"Dog\")").And.NotContain("Tag.Equals(TEXT(\"CatDto\")");
-        InOrder(source, "VariantObject->TryGetField(TEXT(\"name\"))", "VariantObject->TryGetField(TEXT(\"kind\"))",
+        InOrder(source, "FValIOJsonSerializer::TryGetExactField(VariantObject, TEXT(\"name\"))",
+            "FValIOJsonSerializer::TryGetExactField(VariantObject, TEXT(\"kind\"))",
             "!TagValue.IsValid()", "TagValue->Type != EJson::String", "TagValue->AsString()",
             "Tag.Equals(TEXT(\"dog\"), ESearchCase::CaseSensitive) ? URecordsSaveLibraryMatches1(Candidate) : false",
             "Tag.Equals(TEXT(\"Cat\"), ESearchCase::CaseSensitive) ? URecordsSaveLibraryMatches2(Candidate) : false",
             "return Matches == 1;");
+    }
+
+    /// <summary>Ensures a self-referencing variant checks every descendant with a finite set of helpers.</summary>
+    [Test]
+    public void RecursiveVariantEmitsOneForwardDeclarationAndReusesTheRootMatcher()
+    {
+        var reference = new IrModelReference { ModelName = "Tree" };
+        var branch = new IrModel
+        {
+            Name = "Branch", Properties = [new() { Name = "Children", OriginalName = "children",
+                Type = new IrArrayType { ElementType = reference }, IsRequired = true }]
+        };
+        var root = new IrModel
+        {
+            Name = reference.ModelName, Properties = [],
+            Composition = new() { Kind = IrCompositionKind.OneOf, Types = [Text, new IrModelReference { ModelName = branch.Name }] }
+        };
+        var (_, _, source) = Render(reference, models: [branch, root]);
+        source.Should().Contain("bool URecordsSaveLibraryMatches0(", Exactly.Times(2))
+            .And.Contain("bool URecordsSaveLibraryMatches2(", Exactly.Once()).And.NotContain("LibraryMatches3(");
+        InOrder(source, "bool URecordsSaveLibraryMatches0(", "Candidate);", "bool URecordsSaveLibraryMatches2(",
+            "TryGetExactField(CandidateObject, TEXT(\"children\"))", "URecordsSaveLibraryMatches0(CandidateObjectField1Item)",
+            "bool URecordsSaveLibraryMatches0(", "return Matches == 1;");
     }
 
     /// <summary>Ensures dynamic alternatives accept only exact enum values with their declared JSON types.</summary>
@@ -359,6 +720,25 @@ public sealed class UEFieldPresenceTests
         InOrder(source, "Candidate->Type != EJson::String", "CandidateEnum.Equals(TEXT(\"in-use\"), ESearchCase::CaseSensitive)",
             "Candidate->Type != EJson::Number", "TryGetInt64(Candidate, CandidateEnum)", "CandidateEnum != 404");
         source.Should().NotContain("EState::").And.NotContain("ECode::");
+    }
+
+    /// <summary>Preserves non-ordinal numeric and non-identifier string values in standalone enum bodies.</summary>
+    /// <param name="numeric">Whether the enum uses integer wire tokens.</param>
+    [TestCase(true)]
+    [TestCase(false)]
+    public void CustomEnumBodiesCheckTheDeclaredValueBeforeDispatchAndConversion(bool numeric)
+    {
+        var state = new IrEnum
+        {
+            Name = "State", BaseType = numeric ? IrEnumBaseType.Integer : IrEnumBaseType.String,
+            Values = [new() { Name = "InUse", Value = numeric ? 404 : "in-use" }]
+        };
+        var (parameters, result, source) = Render(new IrModelReference { ModelName = state.Name }, enums: [state]);
+        parameters.Should().Contain("FValIOJsonValue Body;");
+        result.Should().Contain("FValIOJsonValue SuccessBody;");
+        var test = numeric ? "Enum != 404" : "Enum.Equals(TEXT(\"in-use\"), ESearchCase::CaseSensitive)";
+        InOrder(source, "request.body.enum_type", "RequestJson0" + test, "request.body.enum_value", "SetJsonBodyFromProperty");
+        InOrder(source, "response.SuccessBody.enum_type", "JsonValue" + test, "response.SuccessBody.enum_value", "JsonValueToProperty");
     }
 
     /// <summary>Uses schema constants for ICU patterns and checks initialization before constructing the matcher.</summary>
@@ -401,17 +781,22 @@ public sealed class UEFieldPresenceTests
     /// <param name="responseMedia">The operation's response representation.</param>
     /// <param name="models">The declarations used by a composed payload.</param>
     /// <param name="enums">The declared string and integer enumerations.</param>
+    /// <param name="headers">Response header declarations for the success code.</param>
+    /// <param name="sharedRules">Whether to include the generated contract rule header or test standalone AST rendering.</param>
+    /// <param name="verb">The operation verb, including bodyless HEAD.</param>
+    /// <param name="responses">Optional exact, range and fallback status fixtures.</param>
     /// <returns>The parameter header, result header and native implementation.</returns>
     private static (string Parameters, string Result, string Source) Render(IrType type, bool required = true,
         IrModel? model = null, IrParameter[]? parameters = null, string contentType = "application/json",
-        string responseMedia = "application/json", IrModel[]? models = null, IrEnum[]? enums = null)
+        string responseMedia = "application/json", IrModel[]? models = null, IrEnum[]? enums = null,
+        IrResponseHeader[]? headers = null, bool sharedRules = false, string verb = "POST", IrResponse[]? responses = null)
     {
         var operation = new IrOperation
         {
-            MethodName = "Save", Path = "/records", HttpMethod = "POST",
+            MethodName = "Save", Path = "/records", HttpMethod = verb,
             PathParameters = [], QueryParameters = parameters ?? [], HeaderParameters = parameters ?? [],
-            RequestBody = new() { Type = type, IsRequired = required, ContentType = contentType },
-            Responses = [new() { StatusCode = "200", Type = type, ContentTypes = [responseMedia] }]
+            RequestBody = verb == "HEAD" ? null : new() { Type = type, IsRequired = required, ContentType = contentType },
+            Responses = responses ?? [new() { StatusCode = "200", Type = type, ContentTypes = [responseMedia], Headers = headers ?? [] }]
         };
         var client = new IrClient { Name = "Records", Operations = [operation] };
         IrModel[] declarations = models ?? (model is null ? [] : [model]);
@@ -421,10 +806,17 @@ public sealed class UEFieldPresenceTests
             TypeDependencies = new() { Dependencies = new Dictionary<string, IReadOnlyList<string>>(),
                 TopologicalOrder = declarations.Select(declaration => declaration.Name).ToArray() }
         };
-        var builder = new CppAstBuilder(new CppGenerationOptions(), new IrDocumentContext(document));
+        var context = new IrDocumentContext(document);
+        var naming = new UENamingConvention();
+        var mapper = new UETypeMapper(naming, context);
+        var options = new CppGenerationOptions();
+        var result = new UEResultAstBuilder(mapper, naming, options, context);
+        var arguments = new UEParamsAstBuilder(mapper, naming, options, context);
+        var api = new UEApiAstBuilder(mapper, naming, options, result, context);
+        var source = sharedRules ? new CppAstBuilder(options, context).BuildEndpointFiles(client, operation).Source
+            : api.BuildEndpoint(client, operation).Source;
         var renderer = new CppAstRenderer();
-        return (renderer.Render(builder.BuildParamsHeader(operation, client.Name)),
-            renderer.Render(builder.BuildResultHeader(operation, client.Name)),
-            renderer.Render(builder.BuildEndpointFiles(client, operation).Source));
+        return (renderer.Render(arguments.Build(operation, client.Name)),
+            renderer.Render(result.Build(operation, client.Name)), renderer.Render(source));
     }
 }

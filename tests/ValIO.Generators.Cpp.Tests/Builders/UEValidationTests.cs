@@ -6,6 +6,7 @@ using ValIO.Core.IR.Types;
 using ValIO.Generators.Cpp.Ast.Builders;
 using ValIO.Generators.Cpp.Ast.Renderers;
 using ValIO.Generators.Cpp.Models;
+using ValIO.Generators.Cpp.Services;
 
 namespace ValIO.Generators.Cpp.Tests.Builders;
 
@@ -29,9 +30,9 @@ public sealed class UEValidationTests
             .And.Contain("if (Params.Headers.Trace.Contains(TEXT(\"\\r\")))")
             .And.Contain("if (Params.Headers.Trace.Contains(TEXT(\"\\n\")))")
             .And.Contain("RequestBuilder.SetHeader(TEXT(\"X-Trace\"), Params.Headers.Trace)")
-            .And.Contain("RequestBuilder.AddQueryParam(TEXT(\"search.score\"), Params.Query.Score)")
-            .And.Contain("if (FTCHARToUTF32(*Params.Body.Title).Length() < 2)")
-            .And.Contain("if (FTCHARToUTF32(*Params.Body.Title).Length() > 40)");
+            .And.Contain("RequestBuilder.AddQueryParam(TEXT(\"search.score\"), FValIOJsonSerializer::FormatNumber(Params.Query.Score))")
+            .And.Contain("if (FValIOJsonSerializer::CountCodePoints(Params.Body.Title) < 2)")
+            .And.Contain("if (FValIOJsonSerializer::CountCodePoints(Params.Body.Title) > 40)");
         var checks = new[]
         {
             "path.id.minimum", "path.id.maximum", "query.search.score.non_finite", "query.search.score.exclusive_minimum",
@@ -73,7 +74,7 @@ public sealed class UEValidationTests
         var (_, source) = Render(Record);
         CheckOrder(source, "FSaveResult Out = {};", "Out.Response = Response;", "Response.StatusCode == 204", "return Out;",
             "if (Response.IsSuccess())", "response.SuccessBody.empty", "response.SuccessBody.invalid_json_object",
-            "JsonObject->TryGetField(TEXT(\"title\"))", "response.SuccessBody.title.missing", "return Out;",
+            "FValIOJsonSerializer::TryGetExactField(JsonObject, TEXT(\"title\"))", "response.SuccessBody.title.missing", "return Out;",
             "response.SuccessBody.title.null", "return Out;", "response.SuccessBody.title.expected_string", "return Out;",
             "response.SuccessBody.title.min_length", "response.SuccessBody.title.max_length",
             "response.SuccessBody.count.missing", "response.SuccessBody.count.invalid_integer",
@@ -96,8 +97,9 @@ public sealed class UEValidationTests
         CheckOrder(source, "response.SuccessBody.details[].code.max_length", "response.SuccessBody.limits.expected_object",
             "response.SuccessBody.limits{}.invalid_value", "response.SuccessBody.limits{}.expected_number",
             "response.SuccessBody.limits{}.minimum", "return Out;", "FValIOJsonSerializer::JsonObjectToStruct");
-        source.Should().Contain("JsonObjectField4ObjectField1 = JsonObjectField4Object->TryGetField")
-            .And.Contain("JsonObjectField5ItemObjectField1 = JsonObjectField5ItemObject->TryGetField")
+        source.Should().Contain("JsonObjectField4ObjectField1 = FValIOJsonSerializer::TryGetExactField(JsonObjectField4Object,")
+            .And.Contain("JsonObjectField5ItemObjectField1 = FValIOJsonSerializer::TryGetExactField(JsonObjectField5ItemObject,")
+            .And.NotContain("->TryGetField(")
             .And.NotContain("Pair.Key");
     }
 
@@ -111,7 +113,8 @@ public sealed class UEValidationTests
             "response.SuccessBody[].expected_object", "response.SuccessBody[].title.missing",
             "FindFProperty<FProperty>(Out.StaticStruct(), TEXT(\"SuccessBody\"))",
             "FValIOJsonSerializer::JsonValueToProperty(JsonValue, BodyProperty, &DecodedBody)",
-            "Out.SuccessBody = MoveTemp(DecodedBody);", "if (Response.StatusCode >= 300)", "if (Response.StatusCode == 404)",
+            "Out.SuccessBody = MoveTemp(DecodedBody);", "if (Response.StatusCode >= 300)",
+            "if (Response.GetErrorType() == EValIOErrorType::HttpError)", "if (Response.StatusCode == 404)",
             "response.Body404.code.missing", "if (Response.StatusCode / 100 == 4)", "response.Body4XX.code.missing",
             "response.BodyDefault.code.missing");
         source.Should().NotContain("GetBodyAs<TArray").And.NotContain("FJsonObjectConverter::JsonValueToUProperty");
@@ -204,9 +207,13 @@ public sealed class UEValidationTests
             ],
             TypeDependencies = new() { Dependencies = new Dictionary<string, IReadOnlyList<string>>(), TopologicalOrder = ["Detail", "Record"] }
         };
-        var builder = new CppAstBuilder(new CppGenerationOptions(), new IrDocumentContext(document));
+        var context = new IrDocumentContext(document);
+        var naming = new UENamingConvention();
+        var mapper = new UETypeMapper(naming, context);
+        var options = new CppGenerationOptions();
+        var result = new UEResultAstBuilder(mapper, naming, options, context);
+        var api = new UEApiAstBuilder(mapper, naming, options, result, context);
         var renderer = new CppAstRenderer();
-        return (renderer.Render(builder.BuildResultHeader(operation, client.Name)),
-            renderer.Render(builder.BuildEndpointFiles(client, operation).Source));
+        return (renderer.Render(result.Build(operation, client.Name)), renderer.Render(api.BuildEndpoint(client, operation).Source));
     }
 }

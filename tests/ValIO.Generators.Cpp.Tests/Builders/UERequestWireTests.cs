@@ -58,7 +58,7 @@ public sealed class UERequestWireTests
             .And.Contain("Parts3.Add(FValIOQueryStringBuilder::EncodeComponent(Item))")
             .And.Contain("FString::Join(Parts3, TEXT(\",\"))")
             .And.Contain("EncodeComponent(LexToString(RouteParams.Count))")
-            .And.Contain("EncodeComponent(FString::Printf(TEXT(\"%.17g\"), RouteParams.Ratio))");
+            .And.Contain("EncodeComponent(FValIOJsonSerializer::FormatNumber(RouteParams.Ratio))");
     }
 
     /// <summary>Checks the preserved native callable signature and the per-action cancellation handle.</summary>
@@ -118,6 +118,16 @@ public sealed class UERequestWireTests
         }
         Render("/assets", body: new IrModelReference { ModelName = "Upload" }).Source.Should()
             .Contain("SetJsonBodyFromStruct<FUpload>(Params.Body)");
+    }
+
+    /// <summary>Preserves the specified vendor content type on both explicit null and ordinary JSON values.</summary>
+    [Test]
+    public void NullableJsonPreservesParameterizedMediaOnBothBranches()
+    {
+        var source = Render("/assets", body: new IrNullableType { InnerType = Text },
+            contentType: "application/vnd.assets+json; charset=utf-8").Source;
+        source.Should().Contain("SetContentType(TEXT(\"application/vnd.assets+json; charset=utf-8\"))", Exactly.Times(2))
+            .And.Contain("SetJsonBody(TEXT(\"null\"))").And.Contain("SetJsonBodyFromProperty");
     }
 
     /// <summary>Verifies that grouped native byte buffers, text and XML have a real body field and native writer.</summary>

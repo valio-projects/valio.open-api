@@ -157,6 +157,8 @@ public sealed class UEParamsAstBuilder : AstBuilderBase
         var includes = new List<CppIncludeDirectiveNode>();
         if (_options.AddUnrealEngineIncludesInHeaders)
             includes.Add(new("CoreMinimal.h"));
+        if (_typeMapper.Rules.Header is { } rules)
+            includes.Add(new("../../" + rules));
         if (operation.PathParameters.Concat(operation.QueryParameters).Concat(operation.HeaderParameters)
                 .Any(parameter => NeedsRuntimeHeader(parameter.Type, parameter.IsRequired)) ||
             rb is not null && NeedsRuntimeHeader(rb.Type, rb.IsRequired))
@@ -234,12 +236,13 @@ public sealed class UEParamsAstBuilder : AstBuilderBase
         fields.Add(new UPropertyFieldNode(
             name: new IdentifierNode(fieldName),
             type: _typeMapper.MapType(body.Type),
-            specifiers: UPropertySpecifiers.ParamField(category),
-            defaultValue: _typeMapper.BuildDefaultValue(body.Type),
+            specifiers: UETypeMapper.InputSpecifiers(body.Type, body.Type.Constraints, category, parameter: true),
+            defaultValue: _typeMapper.InputDefault(body.Type, body.Type.Constraints),
             documentation: new CommentNode(string.IsNullOrWhiteSpace(body.Description)
                 ? brief : $"{brief}\n@details {body.Description}", CommentKind.MultiLine)));
         var state = UETypeMapper.BuildPresenceField(fieldName, body.Type, body.IsRequired, category,
-            editAnywhere: true, json: UEApiAstBuilder.IsJsonBody(body));
+            editAnywhere: true, json: UEApiAstBuilder.IsJsonBody(body),
+            constraints: body.Type.Constraints);
         if (state is not null)
             fields.Add(state);
     }
@@ -255,7 +258,8 @@ public sealed class UEParamsAstBuilder : AstBuilderBase
         foreach (var parameter in parameters)
         {
             var state = UETypeMapper.BuildPresenceField(_naming.PropertyName(parameter.Name), parameter.Type,
-                parameter.IsRequired, category, editAnywhere: true, json: false);
+                parameter.IsRequired, category, editAnywhere: true, json: false,
+                constraints: parameter.Constraints, parameter: parameter);
             if (state is not null)
                 fields.Add(state);
         }
@@ -263,18 +267,19 @@ public sealed class UEParamsAstBuilder : AstBuilderBase
         return fields;
     }
 
-    /// <summary>
-    /// Строит одно поле из IrParameter
-    /// </summary>
+    /// <summary>Builds a parameter with its native input controls and original wire constraints.</summary>
+    /// <param name="param">The normalized input schema.</param>
+    /// <param name="category">The operation category shown in Blueprint.</param>
+    /// <returns>The reflected parameter field.</returns>
     private UPropertyFieldNode BuildParamField(IrParameter param, string category)
     {
         var type = _typeMapper.MapType(param.Type);
-        var defaultValue = _typeMapper.BuildDefaultValue(param.Type);
+        var defaultValue = _typeMapper.InputDefault(param.Type, param.Constraints, param);
 
         return new UPropertyFieldNode(
             name: new IdentifierNode(_naming.PropertyName(param.Name)),
             type: type,
-            specifiers: UPropertySpecifiers.ParamField(category),
+            specifiers: UETypeMapper.InputSpecifiers(param.Type, param.Constraints, category, parameter: true),
             defaultValue: defaultValue,
             documentation: !string.IsNullOrWhiteSpace(param.Description)
                 ? new CommentNode($"@brief {param.Description}", CommentKind.MultiLine) : null);

@@ -135,7 +135,7 @@ public class CppUePipelineTests
             .And.Contain("FString ValidationError;");
         files["Private/Endpoints/GetOrderById.cpp"].Should()
             .Contain("Response.StatusCode == 204")
-            .And.Contain("JsonObject->TryGetField(TEXT(\"buildingId\"))")
+            .And.Contain("FValIOJsonSerializer::TryGetExactField(JsonObject, TEXT(\"buildingId\"))")
             .And.Contain("response.SuccessBody.buildingId.missing")
             .And.Contain("FValIOJsonSerializer::JsonObjectToStruct(JsonObject, FBuildingModel::StaticStruct(), &DecodedBody)")
             .And.Contain("Out.Response.MarkDeserializationError();");
