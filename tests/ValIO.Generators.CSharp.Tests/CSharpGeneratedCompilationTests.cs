@@ -112,6 +112,8 @@ public sealed class CSharpGeneratedCompilationTests
                         { Constraints = new IrPropertyConstraints { MinLength = 2, MaxLength = 8, Pattern = "^[a-z]+$" } },
                     new IrProperty(Property("quantity", "Quantity", integer)) { Constraints = limit },
                     Property("state", "State", new IrModelReference { ModelName = "State" }),
+                    new IrProperty(Property("previousState", "PreviousState", new IrModelReference { ModelName = "State" }))
+                        { IsRequired = false },
                     Property("memo", "Memo", new IrNullableType { InnerType = text })
                 ]
             },
