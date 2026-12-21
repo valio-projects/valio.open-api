@@ -5,6 +5,7 @@ using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
+using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Generators.Cpp.Ast.Nodes;
 using ValIO.Generators.Cpp.Ast.Nodes.UE;
@@ -176,6 +177,16 @@ internal sealed class UEContractRulesAstBuilder(UETypeMapper mapper, UENamingCon
         yield return new Constant("Nullable", Boolean(UETypeMapper.IsNullable(field.Type)), Property: "bNullable");
         if (!string.IsNullOrEmpty(field.Format))
             yield return new Constant("Format", Text(field.Format), Property: "Format");
+        if (UETypeMapper.ValueType(field.Type) is IrPrimitiveType
+            { PrimitiveKind: IrPrimitiveKind.Integer or IrPrimitiveKind.Long }
+            && UETypeMapper.NarrowInteger(field.Format) is { } wire)
+        {
+            yield return new Constant("HasFormatRange", Boolean(true), Property: "bHasFormatRange");
+            yield return new Constant("FormatMin", new IdentifierExpressionNode(new("MIN_" + wire)),
+                Property: "FormatMin", Type: "int64");
+            yield return new Constant("FormatMax", new IdentifierExpressionNode(new("MAX_" + wire)),
+                Property: "FormatMax", Type: "int64");
+        }
 
         foreach (var (member, number) in new (UEFieldRule, decimal?)[]
         {

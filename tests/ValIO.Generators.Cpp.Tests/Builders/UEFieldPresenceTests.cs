@@ -75,14 +75,14 @@ public sealed class UEFieldPresenceTests
     /// <param name="min">The smallest admitted value.</param>
     /// <param name="max">The largest admitted value.</param>
     /// <param name="parser">The exact parser for the reflected storage width.</param>
-    [TestCase("uint8", "0", "255", "TryGetInt32")]
-    [TestCase("uint16", "0", "65535", "TryGetInt32")]
-    [TestCase("ushort", "0", "65535", "TryGetInt32")]
-    [TestCase("uint32", "0", "4294967295", "TryGetInt64")]
-    [TestCase("int8", "-128", "127", "TryGetInt32")]
-    [TestCase("sbyte", "-128", "127", "TryGetInt32")]
-    [TestCase("int16", "-32768", "32767", "TryGetInt32")]
-    [TestCase("short", "-32768", "32767", "TryGetInt32")]
+    [TestCase("uint8", "MIN_uint8", "MAX_uint8", "TryGetInt32")]
+    [TestCase("uint16", "MIN_uint16", "MAX_uint16", "TryGetInt32")]
+    [TestCase("ushort", "MIN_uint16", "MAX_uint16", "TryGetInt32")]
+    [TestCase("uint32", "MIN_uint32", "MAX_uint32", "TryGetInt64")]
+    [TestCase("int8", "MIN_int8", "MAX_int8", "TryGetInt32")]
+    [TestCase("sbyte", "MIN_int8", "MAX_int8", "TryGetInt32")]
+    [TestCase("int16", "MIN_int16", "MAX_int16", "TryGetInt32")]
+    [TestCase("short", "MIN_int16", "MAX_int16", "TryGetInt32")]
     public void IntegerFormatsEnforceBothEndsOfTheWireRange(string format, string min, string max, string parser)
     {
         var type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer, Format = format };
@@ -402,6 +402,51 @@ public sealed class UEFieldPresenceTests
             "response.SuccessBody.max_length", "ResponseMediaType.Equals(TEXT(\"application/octet-stream\"), ESearchCase::IgnoreCase)",
             "response.SuccessBody.incompatible_media_type", "response.SuccessBody.unsupported_media_type");
         source.Should().NotContain("Out.SuccessBody = Response.BodyBytes;");
+    }
+
+    /// <summary>Distinguishes a mandatory profile response from a history endpoint allowing an empty 204.</summary>
+    [Test]
+    public void UndeclaredSuccessCannotPublishAnEmptyModel()
+    {
+        var envelope = new IrModel
+        {
+            Name = "Envelope", Properties = [new() { Name = "Result", OriginalName = "result", Type = Text, IsRequired = true }]
+        };
+        var payload = new IrModelReference { ModelName = envelope.Name };
+        var ok = new IrResponse { StatusCode = "200", Type = payload, ContentTypes = ["application/json"] };
+        var (_, profileResult, profile) = Render(payload, model: envelope, verb: "GET", responses: [ok]);
+        profileResult.Should().Contain("return Response.IsSuccess();");
+        InOrder(profile, "Out.StatusCode = Response.StatusCode;", "Out.Response = Response;", "if (Response.IsSuccess())",
+            "if (Response.StatusCode == 200)", "response.SuccessBody.result.missing", "Out.SuccessBody = MoveTemp(DecodedBody);",
+            "else", "Out.ValidationError = TEXT(\"response.unexpected_status\");", "Out.Response.MarkDeserializationError();",
+            "return Out;");
+        profile.Should().NotContain("Response.StatusCode == 204");
+
+        var (_, _, history) = Render(payload, model: envelope, verb: "GET", responses: [ok, new() { StatusCode = "204" }]);
+        InOrder(history, "Out.Response = Response;", "if (Response.IsSuccess())", "if (Response.StatusCode == 204)",
+            "return Out;", "else", "if (Response.StatusCode == 200)", "Out.SuccessBody = MoveTemp(DecodedBody);",
+            "response.unexpected_status", "Out.Response.MarkDeserializationError();");
+    }
+
+    /// <summary>Checks bodyless operations and makes an explicit status override wider schema declarations.</summary>
+    [Test]
+    public void BodylessSuccessStillRequiresADeclaredStatus()
+    {
+        var empty = new IrResponse { StatusCode = "204" };
+        var (_, _, revoke) = Render(Text, responses: [empty]);
+        InOrder(revoke, "if (Response.IsSuccess())", "if (Response.StatusCode == 204)", "return Out;", "else",
+            "response.unexpected_status", "Out.Response.MarkDeserializationError();");
+        revoke.Should().NotContain("Response.GetBodyAs");
+
+        var (_, _, range) = Render(Text, responses: [empty, new() { StatusCode = "2XX", Type = Text }]);
+        InOrder(range, "if (Response.StatusCode == 204)", "return Out;", "if (Response.StatusCode / 100 == 2)",
+            "Response.GetBodyAsJsonValue()", "Out.SuccessBody = MoveTemp(DecodedBody);");
+        range.Should().NotContain("response.unexpected_status");
+
+        var (_, _, fallback) = Render(Text, responses: [empty, new() { StatusCode = "default", Type = Text }]);
+        InOrder(fallback, "if (Response.IsSuccess())", "if (Response.StatusCode == 204)", "return Out;",
+            "Out.BodyDefault = MoveTemp(DecodedBody);", "if (Response.StatusCode >= 300)");
+        fallback.Should().NotContain("response.unexpected_status");
     }
 
     /// <summary>Checks that success statuses retain their own schemas, including distinct payload storage.</summary>
@@ -795,7 +840,7 @@ public sealed class UEFieldPresenceTests
         {
             MethodName = "Save", Path = "/records", HttpMethod = verb,
             PathParameters = [], QueryParameters = parameters ?? [], HeaderParameters = parameters ?? [],
-            RequestBody = verb == "HEAD" ? null : new() { Type = type, IsRequired = required, ContentType = contentType },
+            RequestBody = verb is "HEAD" or "GET" ? null : new() { Type = type, IsRequired = required, ContentType = contentType },
             Responses = responses ?? [new() { StatusCode = "200", Type = type, ContentTypes = [responseMedia], Headers = headers ?? [] }]
         };
         var client = new IrClient { Name = "Records", Operations = [operation] };

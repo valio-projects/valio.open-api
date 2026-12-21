@@ -1332,10 +1332,10 @@ internal sealed class UEValidationAstBuilder(UETypeMapper mapper, UENamingConven
         IrPrimitiveType primitive, ExpressionNode value, IrPropertyConstraints? constraints)
     {
         var range = UETypeMapper.IntegerRange(primitive.Format);
-        if (range is { } narrow)
+        if (UETypeMapper.NarrowInteger(primitive.Format) is { } wire)
         {
-            yield return (new BinaryExpressionNode(value, BinaryOperator.LessThan, Number(narrow.Min)), "format_minimum");
-            yield return (new BinaryExpressionNode(value, BinaryOperator.GreaterThan, Number(narrow.Max)), "format_maximum");
+            yield return (new BinaryExpressionNode(value, BinaryOperator.LessThan, Id("MIN_" + wire)), "format_minimum");
+            yield return (new BinaryExpressionNode(value, BinaryOperator.GreaterThan, Id("MAX_" + wire)), "format_maximum");
         }
         if (constraints is null)
             yield break;
@@ -1450,7 +1450,7 @@ internal sealed class UEValidationAstBuilder(UETypeMapper mapper, UENamingConven
     /// <summary>Marks an unsuccessful typed decode on the response copy and returns the partially initialized result.</summary>
     /// <param name="diagnostic">The fixed schema path and rule.</param>
     /// <returns>The terminal read failure block, with no supplied response data in the diagnostic.</returns>
-    private static BlockNode ReadFailure(string diagnostic) =>
+    internal static BlockNode ReadFailure(string diagnostic) =>
         new([
             Assign(Member(Id("Out"), "ValidationError"), Text(diagnostic)),
             new ExpressionStatementNode(Invoke(Member(Id("Out"), "Response"), "MarkDeserializationError")),

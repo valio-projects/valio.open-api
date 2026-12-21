@@ -7,6 +7,7 @@ using ValIO.Core.IR;
 using ValIO.Core.IR.Constraints;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
+using ValIO.Core.Utilities;
 
 namespace ValIO.Generators.Cpp.Services;
 
@@ -62,6 +63,9 @@ public sealed partial class UETypeMapper
             return null;
         if (schema is IrModelReference reference && DocumentContext.EnumsByName.TryGetValue(reference.ModelName, out var declaration))
         {
+            // A raw declaration reference may precede field projection. JSON aliases have no C++ enumerators.
+            if (_wireEnums.TryGetValue(reference.ModelName, out var wire) && !wire.Native)
+                return null;
             var numeric = declaration.BaseType == IrEnumBaseType.Integer;
             var item = declaration.Values.FirstOrDefault(entry => numeric
                 ? json.ValueKind == JsonValueKind.Number && json.TryGetInt64(out var number) && EnumNumber(entry) == number
@@ -114,22 +118,43 @@ public sealed partial class UETypeMapper
         {
             if (!double.TryParse(token, NumberStyles.Float, culture, out var number) || !double.IsFinite(number))
                 throw new NotSupportedException("An Unreal double default must be finite.");
+            // Above the mantissa limit a successful double parse can change an integer ID.
+            // Compare decimal values, including exponent notation, before emitting the native constant.
+            if (number == 0 || Math.Abs(number) >= 9007199254740992d)
+            {
+                try
+                {
+                    using var original = JsonDocument.Parse(token);
+                    using var stored = JsonDocument.Parse(number.ToString("F0", culture));
+                    if (!JsonElement.DeepEquals(original.RootElement, stored.RootElement))
+                        throw new NotSupportedException("An Unreal double default would lose integer precision or underflow.");
+                }
+                catch (JsonException error)
+                {
+                    throw new NotSupportedException("The Unreal numeric default requires a JSON number.", error);
+                }
+            }
             var literal = number.ToString("R", culture);
             if (!literal.Contains('.') && !literal.Contains('E'))
                 literal += ".0";
             return new LiteralExpressionNode(literal, LiteralKind.Number);
         }
+        // A JSON Schema integer may also be spelled 4.0 or 4e0. Check the mathematical value
+        // before conversion so an excessive number of fraction digits cannot round to a valid integer.
+        if (!ExactDecimal.TryParse(token, out var exact) || decimal.Truncate(exact) != exact)
+            throw new NotSupportedException("The declared default is not an exact integer in the Unreal wire range.");
         if (IsUInt64(primitive))
         {
-            if (!ulong.TryParse(token, NumberStyles.None, culture, out var unsigned))
+            if (exact is < ulong.MinValue or > ulong.MaxValue)
                 throw new NotSupportedException("The declared default is outside the uint64 range.");
-            return new LiteralExpressionNode(unsigned.ToString(culture) + "ULL", LiteralKind.Number);
+            return new LiteralExpressionNode(((ulong)exact).ToString(culture) + "ULL", LiteralKind.Number);
         }
         var wide = primitive.PrimitiveKind == IrPrimitiveKind.Long || IsUInt32(primitive);
         var (min, max) = IntegerRange(primitive.Format) ?? (wide
             ? ((decimal)long.MinValue, (decimal)long.MaxValue) : (int.MinValue, int.MaxValue));
-        if (!long.TryParse(token, NumberStyles.AllowLeadingSign, culture, out var integer) || integer < min || integer > max)
+        if (exact < min || exact > max)
             throw new NotSupportedException("The declared integer default is outside the Unreal wire format range.");
+        var integer = (long)exact;
         if (integer == long.MinValue || !wide && integer == int.MinValue)
             return new IdentifierExpressionNode(new(wide ? "MIN_int64" : "MIN_int32"));
         return new LiteralExpressionNode(integer.ToString(culture) + (wide ? "LL" : string.Empty), LiteralKind.Number);

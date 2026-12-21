@@ -93,7 +93,14 @@
           "selection": { "anyOf": [ { "type": "boolean" }, { "type": "string" } ] },
           "mode": { "$ref": "#/components/schemas/WireProofMode" },
           "code": { "$ref": "#/components/schemas/WireProofCode" },
-          "note": { "type": "string", "nullable": true },
+          "note": { "type": "string", "nullable": true, "default": null },
+          "visible": { "type": "boolean", "default": false },
+          "priority": { "type": "integer", "format": "uint16", "minimum": 1, "default": 1 },
+          "externalId": { "type": "string", "format": "uuid", "default": "12345678-9abc-4def-8123-456789abcdef" },
+          "sequence": { "type": "integer", "format": "int64", "minimum": -9223372036854775808, "default": -9223372036854775808 },
+          "revision": { "type": "integer", "format": "uint64", "maximum": 18446744073709551615, "default": 18446744073709551615 },
+          "caption": { "type": "string", "default": "" },
+          "samplesPreset": { "type": "array", "items": { "type": "integer" }, "default": [0, 7] },
           "label": { "type": "string", "minLength": 2, "maxLength": 8, "default": "ready" }
         }
       },
@@ -106,7 +113,7 @@
           "file": { "type": "string", "format": "binary" },
           "fileName": { "type": "string" },
           "mimeType": { "type": "string" },
-          "caption": { "type": "string" }
+          "caption": { "type": "string", "minLength": 1, "maxLength": 12 }
         }
       },
       "WireProofEnvelope": {

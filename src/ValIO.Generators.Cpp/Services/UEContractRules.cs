@@ -53,12 +53,11 @@ internal sealed class UEContractRules
         var prefix = options.ModuleApiMacro;
         if (prefix.EndsWith("_API", StringComparison.OrdinalIgnoreCase))
             prefix = prefix[..^4];
-        Stem = Identifier(prefix, "ValIOGenerated") + "Rules";
-
         var document = mapper.DocumentContext.Document;
+        var naming = new UENamingConvention();
+        Stem = AvailableStem(Identifier(prefix, "ValIOGenerated") + "Rules", document, naming);
         if (models || clients)
         {
-            var naming = new UENamingConvention();
             foreach (var enumeration in document.Enums)
             {
                 if (enumeration.Constraints is not { } metadata)
@@ -73,11 +72,11 @@ internal sealed class UEContractRules
                 var parent = Identifier(model.Name);
                 if (model.ScalarType is not null || model.Constraints is not null)
                 {
-                    IrType root = model.ScalarType is null
-                        ? new IrModelReference { ModelName = model.Name }
-                        : mapper.ResolveType(model.ScalarType);
+                    // A nominal reference alone does not carry the nullability of a named composition.
+                    var root = mapper.ResolveType(model.ScalarType ?? new IrModelReference { ModelName = model.Name });
                     Register(parent + "_Value", model.OriginalName, root, true, model.Constraints);
                 }
+                // Register named alternatives here once. Register only walks anonymous unions and intersections.
                 if (model.Composition is not null)
                     RegisterBranches(parent, model.Composition.Types.Select(mapper.ResolveType));
                 foreach (var property in mapper.ResolveProperties(model.Properties))
@@ -262,11 +261,54 @@ internal sealed class UEContractRules
         }
     }
 
+    /// <summary>Reserves both the constants struct and the reflected library before emitting any includes.</summary>
+    /// <remarks>
+    /// Header basenames follow original schema names while C++ and reflection use affixed declarations.
+    /// Unreal drops the F and U prefixes from reflected structs and classes. Only the endpoint header
+    /// and its library can overlap the rule names, as other endpoint types end in Params, Result or Async.
+    /// </remarks>
+    /// <param name="candidate">The conventional module prefix followed by Rules.</param>
+    /// <param name="document">The full document, shared even when models and clients are generated separately.</param>
+    /// <param name="naming">The module's filename and identifier conventions.</param>
+    /// <returns>The original pair of names when available, otherwise the first available numbered pair.</returns>
+    private static string AvailableStem(string candidate, IrDocument document, UENamingConvention naming)
+    {
+        var occupied = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "ValIOFieldRules", "ValIOFieldRulesLibrary"
+        };
+        foreach (var model in document.Models)
+        {
+            occupied.Add(naming.StructName(model.Name)[1..]);
+            occupied.Add(Path.GetFileNameWithoutExtension(naming.ModelFileName(model.OriginalName)));
+        }
+        foreach (var enumeration in document.Enums)
+        {
+            occupied.Add(naming.EnumName(enumeration.Name));
+            occupied.Add(Path.GetFileNameWithoutExtension(naming.EnumFileName(enumeration.OriginalName)));
+        }
+        foreach (var client in document.Clients)
+        foreach (var operation in client.Operations)
+        {
+            occupied.Add(naming.OperationLibraryClassName(client.Name, operation.MethodName)[1..]);
+            occupied.Add(Path.GetFileNameWithoutExtension(naming.EndpointHeaderFileName(operation.OriginalMethodName)));
+        }
+
+        var stem = candidate;
+        for (var index = 2; occupied.Contains(stem) || occupied.Contains(stem + "Library"); index++)
+            stem = candidate + index.ToString(CultureInfo.InvariantCulture);
+        return stem;
+    }
+
     /// <summary>Disambiguates punctuation and case collisions without process-dependent hashes.</summary>
     /// <param name="candidate">The candidate after identifier normalization.</param>
     /// <returns>A unique identifier within the module's single constant namespace.</returns>
     private string UniqueName(string candidate)
     {
+        // Sanitized IR identifiers can start with an underscore followed by a digit. Identifier
+        // removes the separator, so repair only the leading segment and keep e.g. Response200 intact.
+        if (char.IsAsciiDigit(candidate[0]))
+            candidate = "Field" + candidate;
         var name = candidate;
         for (var index = 2; !_names.Add(name); index++)
             name = candidate + "_" + index.ToString(CultureInfo.InvariantCulture);

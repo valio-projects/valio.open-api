@@ -58,6 +58,10 @@ public sealed partial class UETypeMapper
             ? number : throw new NotSupportedException($"Unreal enum member '{value.Name}' needs a signed 64-bit integer.");
 
     /// <summary>Checks UHT's byte-sized enum range, identifier rules and case-insensitive name table.</summary>
+    /// <remarks>
+    /// CoreMinimal, standard headers and the Windows platform headers can define object-like macros.
+    /// Their names are case-sensitive and expand even inside a scoped expression such as EConstant::PI.
+    /// </remarks>
     /// <param name="declaration">The enum before Unreal naming conversions.</param>
     /// <param name="naming">The naming rules used by the enum builder.</param>
     /// <returns>Whether a native declaration can retain every member and UHT's generated maximum sentinel.</returns>
@@ -70,7 +74,8 @@ public sealed partial class UETypeMapper
         foreach (var member in declaration.Values)
         {
             var name = naming.PropertyName(member.Name);
-            if (string.IsNullOrEmpty(name) || !char.IsAsciiLetter(name[0]) || !name.All(char.IsAsciiLetterOrDigit)
+            if (name is "PI" or "NULL" or "EOF" or "TRUE" or "FALSE" ||
+                string.IsNullOrEmpty(name) || !char.IsAsciiLetter(name[0]) || !name.All(char.IsAsciiLetterOrDigit)
                 || prefix + name.Length >= 1024 || !names.Add(name))
                 return false;
         }

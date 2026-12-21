@@ -71,6 +71,11 @@ Use `DefaultValue` when the schema has a native constant representation.
   Numeric controls include closed and open bounds, exact strings for large values and
   integral limits for native comparisons. Use `MinExact`, `MaxExact` or `MultipleOfExact`
   on the reflected record if converting to `double` would lose precision.
+- A narrow wire format can impose an additional range. For example, a `uint16` value
+  uses a signed 32-bit pin. Check `bHasFormatRange`, `FormatMin` and `FormatMax` as
+  well as the declared bounds. Neither range overrides the other. `uint64` defaults
+  use a JSON pin to preserve the entire unsigned range. Unsafe numeric conversions
+  produce a generation diagnostic rather than a rounded integral default.
 - String rules cover lengths and pattern. Collection rules carry item counts, uniqueness
   and property counts. Required and nullable are independent. Named guards are shared
   by generated initializers, request validation, response decoding and Blueprint queries.
@@ -78,6 +83,12 @@ Use `DefaultValue` when the schema has a native constant representation.
   `ClampMin`, `ClampMax`, UI bounds, step and text length where applicable.
   Open bounds use the next admissible native value and editor numbers avoid exponent
   notation. Cooked validation uses the C++ rules and needs no editor metadata.
+
+The generator disambiguates rule stems that collide with schema names and prefixes
+identifiers starting with a digit. Use the generated header or the Blueprint palette
+to select the exported name. Validation of a response follows the exact status code,
+then a documented status range, then a declared default. An unexpected success code
+such as an undocumented 204 cannot bypass a required response body.
 
 Build the [editor-only fixture](../../tests/Fixtures/UnrealWire/README.md) with the matching
 ValIO plugin to exercise UHT, native validation and Blueprint reflection together.

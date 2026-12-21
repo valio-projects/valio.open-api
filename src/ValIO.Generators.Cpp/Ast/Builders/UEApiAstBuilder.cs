@@ -1189,7 +1189,6 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     {
         var parseName = _naming.ParseFunctionName(operation.MethodName);
         var resultTypeName = _naming.ResultStructName(operation.MethodName);
-        var hasSuccessBody = _resultBuilder.HasSuccessBody(operation);
         const string ResponseParamName = "Response";
         var parameters = new List<CppParameterNode>
         {
@@ -1229,27 +1228,20 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             statements.Add(new IfStatementNode(completed, headers));
         }
         var head = string.Equals(operation.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase);
-        if (hasSuccessBody && !head)
+        if (operation.Responses.Count != 0)
         {
-            foreach (var response in operation.Responses.Where(r => r.Type is null && r.StatusCode.StartsWith('2')))
-            {
-                if (!int.TryParse(response.StatusCode, out var statusCode))
-                    continue;
-                statements.Add(new IfStatementNode(
-                    new BinaryExpressionNode(
-                        new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)), new IdentifierNode("StatusCode")),
-                        BinaryOperator.Equal,
-                        new LiteralExpressionNode(statusCode, LiteralKind.Number)),
-                    new BlockNode([new ReturnStatementNode(new IdentifierExpressionNode(new IdentifierNode("Out")))])));
-            }
-
-            var payloads = operation.Responses.Where(r => r.StatusCode.StartsWith('2') && r.Type is not null).ToArray();
-            var success = new CallExpressionNode(new MemberAccessExpressionNode(
-                new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)), new IdentifierNode("IsSuccess")));
-            var decode = ResponseCases(payloads, response =>
-                validation.ReadBody(response, _resultBuilder.ResponseField(operation, response)));
+            // A successful transport cannot supply a typed result for an undocumented status.
+            // An exact bodyless response must also take precedence over a 2XX or default payload.
+            var range = operation.Responses.Any(r => r.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
+            var accepted = operation.Responses.Where(r => r.StatusCode.StartsWith('2') ||
+                !range && r.StatusCode == "default").ToArray();
+            var fallback = range ? null : UEValidationAstBuilder.ReadFailure("response.unexpected_status");
+            var decode = ResponseCases(accepted, response => head || response.Type is null
+                ? new BlockNode([new ReturnStatementNode(Id("Out"))])
+                : validation.ReadBody(response, _resultBuilder.ResponseField(operation, response)), fallback);
             if (decode is not null)
-                statements.Add(new IfStatementNode(success, decode));
+                statements.Add(new IfStatementNode(new CallExpressionNode(new MemberAccessExpressionNode(
+                    Id("Response"), new("IsSuccess"))), decode));
         }
         if (!head && ResponseCases(UEResultAstBuilder.GetNonSuccessResponses(operation),
             response => validation.ReadBody(response, _naming.ResultBodyFieldName(response.StatusCode))) is { } nonSuccessChain)
@@ -1377,10 +1369,12 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     /// <summary>Dispatches header or body checks to exact codes before a range or default schema.</summary>
     /// <param name="responses">The response declarations applicable to this phase.</param>
     /// <param name="read">Builds the checks for one matching status.</param>
+    /// <param name="fallback">The action for a status outside all declared cases, unless a default schema applies.</param>
     /// <returns>The ordered branches, or null when no declarations require checking.</returns>
-    private static BlockNode? ResponseCases(IReadOnlyList<IrResponse> responses, Func<IrResponse, BlockNode> read)
+    private static BlockNode? ResponseCases(IReadOnlyList<IrResponse> responses, Func<IrResponse, BlockNode> read,
+        BlockNode? fallback = null)
     {
-        BlockNode? chain = null;
+        var chain = fallback;
         var status = new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Response")),
             new IdentifierNode("StatusCode"));
         foreach (var response in responses.OrderByDescending(r => r.StatusCode == "default" ? 2 :

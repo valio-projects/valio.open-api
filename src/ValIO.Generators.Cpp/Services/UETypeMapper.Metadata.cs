@@ -39,8 +39,11 @@ public sealed partial class UETypeMapper
                 metadata["ValIOUniqueItems"] = unique ? "true" : "false";
             if (rules.Pattern is not null)
                 metadata["ValIOPattern"] = rules.Pattern;
-            if (value is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String or IrPrimitiveKind.Date
-                or IrPrimitiveKind.Time or IrPrimitiveKind.DateTime })
+            // UE's text editor counts UTF-16 code units on Windows. The schema counts code points.
+            // Only ASCII temporal formats admit a native MaxLength without rejecting valid text.
+            if (value is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Date or IrPrimitiveKind.Time
+                or IrPrimitiveKind.DateTime } or IrPrimitiveType
+                { PrimitiveKind: IrPrimitiveKind.String, Format: "duration" or "time-span" or "timespan" })
                 AddBound(metadata, "MaxLength", rules.MaxLength);
         }
         if (value is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Integer or IrPrimitiveKind.Long
@@ -65,16 +68,28 @@ public sealed partial class UETypeMapper
             metadata[key] = number.Value.ToString(CultureInfo.InvariantCulture);
     }
 
+    /// <summary>Names the native integer whose limits constrain a wider reflected field.</summary>
+    /// <param name="format">The normalized schema format.</param>
+    /// <returns>The suffix of Unreal's MIN and MAX constants, or null for a full-width scalar.</returns>
+    internal static string? NarrowInteger(string? format) => format switch
+    {
+        "uint8" or "uint16" or "uint32" or "int8" or "int16" => format,
+        "ushort" => "uint16",
+        "short" => "int16",
+        "sbyte" => "int8",
+        _ => null
+    };
+
     /// <summary>Provides the format bounds shared by native validators and editor metadata.</summary>
     /// <param name="format">The normalized format retained by the IR reader.</param>
     /// <returns>Inclusive endpoints when reflection uses a wider integer type, or null for a full-width scalar.</returns>
-    internal static (decimal Min, decimal Max)? IntegerRange(string? format) => format switch
+    internal static (decimal Min, decimal Max)? IntegerRange(string? format) => NarrowInteger(format) switch
     {
         "uint8" => (byte.MinValue, byte.MaxValue),
-        "uint16" or "ushort" => (ushort.MinValue, ushort.MaxValue),
+        "uint16" => (ushort.MinValue, ushort.MaxValue),
         "uint32" => (uint.MinValue, uint.MaxValue),
-        "int8" or "sbyte" => (sbyte.MinValue, sbyte.MaxValue),
-        "int16" or "short" => (short.MinValue, short.MaxValue),
+        "int8" => (sbyte.MinValue, sbyte.MaxValue),
+        "int16" => (short.MinValue, short.MaxValue),
         _ => null
     };
 

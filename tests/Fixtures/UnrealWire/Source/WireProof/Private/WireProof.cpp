@@ -159,6 +159,14 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FWireProofValidation, "ValIO.Http.Generated.Val
 
 bool FWireProofValidation::RunTest(const FString&)
 {
+	const FValIOResponse Empty = WireProof::Reply(204);
+	TestTrue(TEXT("Declared empty response is accepted"), UProbeWireProofReadLibrary::Parse(Empty).IsSuccess());
+	const auto Undeclared = UProbeWireProofReadLibrary::Parse(WireProof::Reply(202));
+	TestTrue(TEXT("Undocumented success cannot return an empty model"),
+		!Undeclared.IsSuccess() && Undeclared.StatusCode == 202 &&
+		Undeclared.ValidationError == TEXT("response.unexpected_status"));
+	TestFalse(TEXT("A 204-only endpoint also checks the status"),
+		UProbeWireProofDeleteLibrary::Parse(WireProof::Reply(200)).IsSuccess());
 	auto Parse = [](const FString& Text) { return UProbeWireProofReadLibrary::Parse(WireProof::Reply(200, Text)); };
 	const auto Alternate = Parse(WireProof::Entry()
 		.Replace(TEXT("\"choice\":7"), TEXT("\"choice\":\"7\""))
@@ -235,6 +243,12 @@ bool FWireProofMultipart::RunTest(const FString&)
 	const auto Request = UProbeWireProofUploadLibrary::Build(Params).Build();
 	if (!TestTrue(TEXT("Valid multipart"), Request.Validate() == EValIOErrorType::None)) return false;
 	TestEqual(TEXT("Upload route"), Request.GetFullUrl(), FString(TEXT("/v1/records/a%2Fb/file")));
+	const auto Caption = UWIREPROOFRulesLibrary::GetWireProofUploadFormModel_CaptionRules();
+	TestTrue(TEXT("Multipart caption length exposed in Blueprint"), Caption.bHasMaxLength &&
+		Caption.MaxLength == FWIREPROOFRules::WireProofUploadFormModel_Caption_MaxLength && Caption.MaxLength == 12);
+	Params.Form.Caption = FString::ChrN(Caption.MaxLength + 1, 'a');
+	TestTrue(TEXT("Multipart caption uses the same limit"),
+		UProbeWireProofUploadLibrary::Build(Params).Build().Validate() == EValIOErrorType::InvalidRequest);
 	FString Boundary = Request.GetContentTypeString();
 	if (!TestTrue(TEXT("Boundary parameter"), Boundary.RemoveFromStart(TEXT("multipart/form-data; boundary=")) &&
 		!Boundary.IsEmpty())) return false;
@@ -276,6 +290,32 @@ bool FWireProofGeneratedRulesTest::RunTest(const FString&)
 	TestNotNull(TEXT("The default getter is reflected"),
 		FNodes::StaticClass()->FindFunctionByName(TEXT("GetWireProofRead_Query_LimitDefaultValue")));
 	TestEqual(TEXT("Header constant"), FString(FNative::WireProofRead_Header_Proof_Pattern), FString(TEXT("^[A-Z]+$")));
+
+	const auto Priority = FNodes::GetWireProofEntry_PriorityRules();
+	TestTrue(TEXT("Wire bounds and schema restrictions remain independent"), Priority.bHasFormatRange &&
+		Priority.FormatMin == MIN_uint16 && Priority.FormatMax == MAX_uint16 &&
+		Priority.bHasMin && Priority.Min == 1 && !Priority.bHasMax);
+	const auto Note = FNodes::GetWireProofEntry_NoteRules();
+	TestTrue(TEXT("Explicit JSON null differs from no declared default"), Note.bNullable &&
+		Note.bHasDefault && Note.DefaultValue.IsNull() && FNodes::GetWireProofEntry_NoteDefaultValue().IsNull());
+	const auto Visible = FNodes::GetWireProofEntry_VisibleRules();
+	bool bVisible = true;
+	TestTrue(TEXT("False is a typed default"), Visible.bHasDefault &&
+		UValIOFieldRulesLibrary::TryGetDefaultBool(Visible, bVisible) && !bVisible &&
+		!FNodes::GetWireProofEntry_VisibleDefaultValue());
+	const auto Caption = FNodes::GetWireProofEntry_CaptionRules();
+	TestTrue(TEXT("Empty text is an explicit default"), Caption.bHasDefault &&
+		FNodes::GetWireProofEntry_CaptionDefaultValue().IsEmpty());
+	TestTrue(TEXT("Typed UUID default"), FNodes::GetWireProofEntry_ExternalIdDefaultValue() ==
+		FGuid(0x12345678u, 0x9abc4defu, 0x81234567u, 0x89abcdefu));
+	TestTrue(TEXT("Exact signed limit and default"), FNodes::GetWireProofEntry_SequenceDefaultValue() == MIN_int64 &&
+		FNodes::GetWireProofEntry_SequenceRules().MinExact == TEXT("-9223372036854775808"));
+	uint64 Revision = 0;
+	TestTrue(TEXT("Unsigned max stays exact through JSON"), FNodes::GetWireProofEntry_RevisionRules().MaxExact ==
+		TEXT("18446744073709551615") && FNodes::GetWireProofEntry_RevisionDefaultValue().TryGetUInt64(Revision) &&
+		Revision == MAX_uint64);
+	TestEqual(TEXT("Array default preserves order"), FNodes::GetWireProofEntry_SamplesPresetDefaultValue().ToJsonString(),
+		FString(TEXT("[0,7]")));
 
 	const auto Label = FNodes::GetWireProofEntry_LabelRules();
 	FString Text;

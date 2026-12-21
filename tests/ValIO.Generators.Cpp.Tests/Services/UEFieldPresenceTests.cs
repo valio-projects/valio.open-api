@@ -163,9 +163,13 @@ public sealed class UEFieldPresenceTests
                 { Constraints = new() { MinItems = 0, MaxItems = 4, UniqueItems = true } },
             new IrProperty(Field("Map", "map", new IrDictionaryType { KeyType = text, ValueType = Integer }))
                 { Constraints = new() { MinProperties = 1, MaxProperties = 3 } });
+        var date = Model(new IrProperty(Field("Day", "day", new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Date }))
+            { Constraints = new() { MaxLength = 10 } });
+        date.Should().Contain(", MaxLength = \"10\"");
         header.Should().Contain("ClampMin = \"0.25\"").And.Contain("UIMin = \"0.25\"")
             .And.Contain("ClampMax = \"4.5\"").And.Contain("UIMax = \"4.5\"").And.Contain("Delta = \"0.25\"")
-            .And.Contain("ValIOMinLength = \"2\"").And.Contain(", MaxLength = \"8\"")
+            .And.Contain("ValIOMinLength = \"2\"").And.Contain("ValIOMaxLength = \"8\"")
+            .And.NotContain(", MaxLength = \"8\"")
             .And.Contain("ValIOPattern = \"^\\\\d+$\"")
             .And.Contain("ValIOMinItems = \"0\"").And.Contain("ValIOMaxItems = \"4\"").And.Contain("ValIOUniqueItems = \"true\"")
             .And.Contain("ValIOMinProperties = \"1\"").And.Contain("ValIOMaxProperties = \"3\"");

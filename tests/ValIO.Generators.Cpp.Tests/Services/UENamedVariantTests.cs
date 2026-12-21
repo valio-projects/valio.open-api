@@ -283,6 +283,57 @@ public sealed class UENamedVariantTests
             .And.NotContain("ModeDto.h").And.NotContain(".generated.h");
     }
 
+    /// <summary>Checks both rule getters and reflected consumers against macro expansion in scoped enum names.</summary>
+    /// <param name="token">The exact wire text, also used as the enum default.</param>
+    /// <param name="macro">Whether the platform preprocessor can replace the emitted identifier.</param>
+    [TestCase("PI", true)]
+    [TestCase("NULL", true)]
+    [TestCase("EOF", true)]
+    [TestCase("TRUE", true)]
+    [TestCase("FALSE", true)]
+    [TestCase("Pi", false)]
+    [TestCase("True", false)]
+    [TestCase("False", false)]
+    public void EnumDefaultsNeverReferencePreprocessorMacros(string token, bool macro)
+    {
+        var constant = new IrEnum
+        {
+            Name = "Constant", BaseType = IrEnumBaseType.String, Constraints = new() { DefaultValue = token },
+            Values = [new() { Name = token, Value = token }, new() { Name = "Other", Value = "Other" }]
+        };
+        var reference = Reference(constant.Name);
+        var model = new IrModel
+        {
+            Name = "Payload",
+            Properties = [new IrProperty(Field("Choice", reference)) { Constraints = new() { DefaultValue = token } }]
+        };
+        var operation = new IrOperation
+        {
+            MethodName = "Check", HttpMethod = "GET", Path = "/check", PathParameters = [], HeaderParameters = [],
+            QueryParameters = [new() { Name = "Mode", Type = reference, IsRequired = false, DefaultValue = token }],
+            Responses = [new() { StatusCode = "200", Type = reference, ContentTypes = ["application/json"] }]
+        };
+        var context = CppDocumentContextFactory.Create([model], [constant]);
+        var document = new IrDocument(context.Document)
+        {
+            Clients = [new IrClient { Name = "Values", Operations = [operation] }]
+        };
+        var builder = new CppAstBuilder(new CppGenerationOptions(), new(document));
+        var renderer = new CppAstRenderer();
+        var files = builder.Build(document).Files.ToDictionary(pair => pair.Key, pair => renderer.Render(pair.Value));
+        var all = string.Join("\n", files.Values);
+        var native = macro ? "FValIOJsonValue" : "EConstant";
+        files["Public/Rules/MODULERules.h"].Should()
+            .Contain($"Constant_Value_DefaultJson = TEXT(\"\\\"{token}\\\"\")");
+        files["Public/Rules/MODULERulesLibrary.h"].Should().Contain($"static {native} GetConstant_ValueDefaultValue();");
+        all.Should().Contain($"{native} Choice").And.Contain($"{native} Mode").And.Contain($"{native} SuccessBody");
+        if (macro)
+            all.Should().Contain("using EConstant = FValIOJsonValue;").And.NotContain("EConstant::")
+                .And.NotContain("enum class EConstant").And.Contain($"TEXT(\"{token}\")");
+        else
+            all.Should().Contain("enum class EConstant").And.Contain($"Constant_Value_DefaultValue = EConstant::{token};");
+    }
+
     /// <summary>Stores an inner collection as JSON at the UHT boundary, including through a nullable named alias.</summary>
     [Test]
     public void NestedNamedCollectionsResolveBeforeChoosingTheRuntimeHeader()

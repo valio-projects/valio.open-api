@@ -72,8 +72,9 @@ public sealed class UEValidationTests
     public void ModelFieldsHaveDistinctChecksAndNoPartialOutput()
     {
         var (_, source) = Render(Record);
-        CheckOrder(source, "FSaveResult Out = {};", "Out.Response = Response;", "Response.StatusCode == 204", "return Out;",
-            "if (Response.IsSuccess())", "response.SuccessBody.empty", "response.SuccessBody.invalid_json_object",
+        CheckOrder(source, "FSaveResult Out = {};", "Out.Response = Response;", "if (Response.IsSuccess())",
+            "Response.StatusCode == 204", "return Out;", "Response.StatusCode == 200",
+            "response.SuccessBody.empty", "response.SuccessBody.invalid_json_object",
             "FValIOJsonSerializer::TryGetExactField(JsonObject, TEXT(\"title\"))", "response.SuccessBody.title.missing", "return Out;",
             "response.SuccessBody.title.null", "return Out;", "response.SuccessBody.title.expected_string", "return Out;",
             "response.SuccessBody.title.min_length", "response.SuccessBody.title.max_length",

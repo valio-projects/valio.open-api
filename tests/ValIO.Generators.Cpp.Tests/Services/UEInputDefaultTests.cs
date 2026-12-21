@@ -73,6 +73,31 @@ public sealed class UEInputDefaultTests
         invalid.Should().Throw<NotSupportedException>();
     }
 
+    /// <summary>Rejects defaults that would silently change at the native double boundary.</summary>
+    /// <param name="token">The original decimal spelling from the contract.</param>
+    [TestCase("9007199254740993")]
+    [TestCase("-9007199254740993.0")]
+    [TestCase("9007199254740993e0")]
+    [TestCase("1e-400")]
+    public void DoubleDefaultsCannotRoundAnIntegerOrUnderflow(string token)
+    {
+        Action render = () => IsolatedHeader(Field("Reading", IrPrimitiveKind.Number, JsonNode.Parse(token)!));
+        render.Should().Throw<NotSupportedException>();
+    }
+
+    /// <summary>Retains exactly representable large doubles and alternate spellings of integer defaults.</summary>
+    [Test, SetCulture("ru-RU")]
+    public void EquivalentNumericTokensInitializeTheSameNativeValues()
+    {
+        var header = IsolatedHeader(
+            Field("Boundary", IrPrimitiveKind.Number, JsonNode.Parse("9007199254740992.0")!),
+            Field("Zero", IrPrimitiveKind.Number, JsonNode.Parse("0e-400")!),
+            Field("Count", IrPrimitiveKind.Integer, JsonNode.Parse("4.0")!),
+            Field("Index", IrPrimitiveKind.Long, JsonNode.Parse("19e2")!, "uint64"));
+        header.Should().Contain("9007199254740992.0").And.Contain("Zero = 0.0;")
+            .And.Contain("Count = 4;").And.Contain("FromUInt64(1900ULL)");
+    }
+
     /// <summary>Separates required null from optional null and an ordinary zero with no annotation.</summary>
     [Test]
     public void ExplicitNullInitializesPresenceWithoutInventingAValue()
