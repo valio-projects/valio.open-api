@@ -251,6 +251,17 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
     private BlockNode BuildMethodBody(IrOperation op, bool isAsync, string? responseModelName, IrType? responseType, string methodName)
     {
         var statements = new List<StatementNode>();
+        foreach (var (parameters, location) in new[] { (op.PathParameters, "path"), (op.QueryParameters, "query"), (op.HeaderParameters, "header") })
+        {
+            foreach (var parameter in parameters)
+            {
+                if (parameter.IsRequired && !AllowsNull(parameter.Type))
+                    statements.Add(RequireValue(ParameterName(parameter), methodName, $"{location} parameter '{parameter.OriginalName}'"));
+            }
+        }
+        if (op.RequestBody is { IsRequired: true } requiredBody && !AllowsNull(requiredBody.Type))
+            statements.Add(RequireValue("body", methodName, "request body"));
+
         var path = OpenApiPathExpressionBuilder.Build(op, PathParameter);
         var arguments = new List<ExpressionNode> { path };
         if (op.QueryParameters.Count > 0)
@@ -299,38 +310,65 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
 
         var status = Member(response, "status_code");
         var request = Member(response, "request");
-        var bodylessStatus = new BinaryExpressionNode(Equal(status, Number(204)), BinaryOperator.LogicalOr, Equal(status, Number(205)));
-        var bodyless = new BinaryExpressionNode(bodylessStatus, BinaryOperator.LogicalOr, Equal(Member(request, "method"), Text("HEAD")));
-        statements.Add(new IfStatementNode(bodyless, new BlockNode([new ReturnStatementNode(None())])));
+        if (responseType is null or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Void or IrPrimitiveKind.Null })
+        {
+            statements.Add(new ReturnStatementNode(None()));
+            return new BlockNode(statements);
+        }
+        statements.Add(ReturnNoneIf(Equal(status, Number(204))));
+        statements.Add(ReturnNoneIf(Equal(status, Number(205))));
+        statements.Add(ReturnNoneIf(Equal(Member(request, "method"), Text("HEAD"))));
+        if (responseType is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File })
+        {
+            statements.Add(new ReturnStatementNode(Member(response, "content")));
+            return new BlockNode(statements);
+        }
 
-        var json = Call(Member(response, "json"));
-        ExpressionNode value;
-        if (responseModelName is not null)
-        {
-            var validate = Member(Ref(responseModelName), "model_validate");
-            if (responseType is IrNullableType or IrOptionalType)
-            {
-                statements.Add(Local("payload", json));
-                var payload = Ref("payload");
-                var absent = new BinaryExpressionNode(payload, BinaryOperator.Is, None());
-                value = new ConditionalExpressionNode(absent, None(), Call(validate, payload));
-            }
-            else
-                value = Call(validate, json);
-        }
-        else
-        {
-            value = responseType switch
-            {
-                null or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Void or IrPrimitiveKind.Null } => None(),
-                IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File } =>
-                    Member(response, "content"),
-                _ => Call(Member(TypeAdapter(methodName, "return"), "validate_python"), json),
-            };
-        }
-        statements.Add(new ReturnStatementNode(value));
+        // Python 3.10 lacks exception notes. Keep the original decoder exception type in both modes.
+        var note = Call(Member(Ref("error"), "add_note"), Text($"{methodName}: expected a valid JSON response body."));
+        var annotate = new IfStatementNode(Call(Ref("hasattr"), Ref("error"), Text("add_note")),
+            new BlockNode([new ExpressionStatementNode(note)]));
+        statements.Add(new TryCatchStatementNode(
+            new BlockNode([Local("payload", Call(Member(response, "json")))]),
+            [new CatchClauseNode(new BlockNode([annotate, new ThrowStatementNode()]),
+                new SimpleTypeNode(new("ValueError")), new("error"))]));
+        var payload = Ref("payload");
+        if (responseModelName is not null && responseType is IrNullableType or IrOptionalType)
+            statements.Add(ReturnNoneIf(new BinaryExpressionNode(payload, BinaryOperator.Is, None())));
+        var validate = responseModelName is not null
+            ? Member(Ref(responseModelName), "model_validate")
+            : Member(TypeAdapter(methodName, "return", hideInput: true), "validate_python");
+        statements.Add(new ReturnStatementNode(Call(validate, payload)));
         return new BlockNode(statements);
     }
+
+    /// <summary>Recognizes explicit nullability independently from required argument presence.</summary>
+    /// <param name="type">The declared parameter or body schema.</param>
+    /// <returns>Whether Python None is an allowed value.</returns>
+    private static bool AllowsNull(IrType type) => type switch
+    {
+        IrNullableType => true,
+        IrOptionalType optional => AllowsNull(optional.InnerType),
+        IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Null or IrPrimitiveKind.Any } => true,
+        IrUnionType union => union.Types.Any(AllowsNull),
+        IrIntersectionType intersection => intersection.Types.All(AllowsNull),
+        _ => false
+    };
+
+    /// <summary>Rejects None before string conversion or HTTPX omission can hide a missing value.</summary>
+    /// <param name="argument">The generated Python argument identifier.</param>
+    /// <param name="method">The operation identifier used in the diagnostic.</param>
+    /// <param name="source">The location and wire name, independent of the supplied value.</param>
+    /// <returns>A standalone guard with a value-free exception message.</returns>
+    private static IfStatementNode RequireValue(string argument, string method, string source) =>
+        new(new BinaryExpressionNode(Ref(argument), BinaryOperator.Is, None()),
+            new BlockNode([new ThrowStatementNode(Call(Ref("ValueError"), Text($"{method}: {source} is required.")))]));
+
+    /// <summary>Terminates one bodyless case before JSON parsing.</summary>
+    /// <param name="condition">The status, method or null-payload test.</param>
+    /// <returns>A guard with its own return statement.</returns>
+    private static IfStatementNode ReturnNoneIf(ExpressionNode condition) =>
+        new(condition, new BlockNode([new ReturnStatementNode(None())]));
 
     /// <summary>Places present arguments in a wire dictionary, retaining their original names.</summary>
     /// <param name="dictionary">The local dictionary identifier.</param>
@@ -363,12 +401,16 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
     /// <summary>Uses the operation annotation as the Pydantic adapter's exact expected type.</summary>
     /// <param name="method">The generated operation identifier.</param>
     /// <param name="annotation">The annotation key to use.</param>
+    /// <param name="hideInput">Whether to suppress rejected values in response adapter messages.</param>
     /// <returns>The adapter constructor call.</returns>
-    private static CallExpressionNode TypeAdapter(string method, string annotation)
+    private static CallExpressionNode TypeAdapter(string method, string annotation, bool hideInput = false)
     {
         var hints = Call(Ref("get_type_hints"), Member(Ref("self"), method));
         var expected = new IndexAccessExpressionNode(hints, Text(annotation));
-        return Call(Ref("TypeAdapter"), expected);
+        if (!hideInput)
+            return Call(Ref("TypeAdapter"), expected);
+        var config = new PythonDictionaryExpressionNode([(Text("hide_input_in_errors"), Boolean(true))]);
+        return Call(Ref("TypeAdapter"), expected, Keyword("config", config));
     }
 
     /// <summary>Gets the generated identifier shared by a formal parameter and its references.</summary>

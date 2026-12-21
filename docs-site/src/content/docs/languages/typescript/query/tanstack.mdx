@@ -126,6 +126,23 @@ Cancellation preserves the observed signal reason. Successful SDK response
 unions are unchanged. These policies require `tanstack-react`; invalid operation
 IDs, response paths and unsupported body contracts fail generation.
 
+## Turning HTTP failures into query errors
+
+The clients resolve every response — 4xx/5xx included — to the
+`{Operation}Results` union, so by default a failed request reaches the hook as
+data. With `tanstack-react`, the optional `tanstack.resultUnwrapPath` /
+`tanstack.resultUnwrapName` pair names a function that returns the success body
+or throws; every `queryFn` and `mutationFn` is finished with
+`.then(<resultUnwrapName>)` and the hook data becomes the success body
+(`Extract<{Op}Results, { isSuccessful: true }>["body"]`). `isError`, `retry` and
+`onError` then see real request errors. See the
+[options reference](/configuration/options-reference/#unwrapping-results-in-tanstack-query-hooks)
+for the full contract.
+
+When both options are enabled, cursor validation and `queryErrorMessages`
+inspect the original response before the hook unwraps a successful body.
+The infinite query reads the next cursor from that body.
+
 ## Generated file layout
 
 For the [petstore-minimal](https://github.com/valio-projects/valio.open-api/blob/main/docs-site/src/content/docs/_snippets/openapi/petstore-minimal.yaml) OpenAPI input

@@ -44,7 +44,8 @@ public sealed class CSharpModelsStep : ICodeGenerationStep
         var document = CSharpObjectIntersections.GetDocument(context, _namingConverter);
         var builder = new CSharpAstBuilder(_namingConverter, document, opts)
         {
-            UsePascalCaseProperties = context.Configuration.NamingConvention.Properties == NamingConvention.PascalCase
+            UsePascalCaseProperties = context.Configuration.NamingConvention.Properties == NamingConvention.PascalCase,
+            EmitClientValidationRules = context.Configuration.GenerateClients && context.IrDocument.Clients.Count > 0
         };
 
         foreach (var model in document.ModelsInDependencyOrder)

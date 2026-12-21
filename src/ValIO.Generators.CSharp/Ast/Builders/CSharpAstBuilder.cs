@@ -239,7 +239,8 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         // «свойство не в required») вправе прислать null. OpenAPI 3.0 не умеет ставить nullable рядом с
         // $ref, поэтому для примитивов признак приходит из схемы, а для enum-$ref теряется — компенсируем
         // здесь. Reference-типы ($ref на модель) не трогаем: им null присваивается штатно.
-        if (!property.IsRequired && type is not NullableTypeNode && IsEnumReference(property.Type))
+        var optionalEnum = !property.IsRequired && type is not NullableTypeNode && IsEnumReference(property.Type);
+        if (optionalEnum)
         {
             type = new NullableTypeNode(type);
         }
@@ -251,6 +252,13 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         
         // Собираем атрибуты
         var attributes = new List<AttributeNode>();
+        if (_options.DetailedValidation && EmitClientValidationRules)
+        {
+            // Match the nullable enum projection used for optional OpenAPI 3.0 references.
+            var validationType = optionalEnum ? new IrNullableType { InnerType = property.Type } : property.Type;
+            foreach (var arguments in ValidationRuleArguments(validationType, property.IsRequired, property.Constraints))
+                attributes.Add(new AttributeNode(new IdentifierNode("ApiValidationRule"), arguments));
+        }
         
         if (RequiresJsonPropertyName(property))
         {
@@ -1563,26 +1571,43 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         return compilationUnits;
     }
     
-    /// <summary>
-    /// Строит CompilationUnit из IrClient
-    /// </summary>
-    /// <summary>
-    /// Разводит имена операции и клиента: в C# член не может называться так же, как содержащий его
-    /// тип (CS0542), а такое совпадение возникает всякий раз, когда operationId повторяет имя
-    /// группы. Совпавшая операция получает префикс HTTP-метода — он есть у каждой операции, поэтому
-    /// имя остаётся однозначным и предсказуемым.
-    /// </summary>
-    /// <param name="client">Клиент из промежуточного представления.</param>
-    /// <returns>Тот же клиент либо его копия с переименованной операцией.</returns>
-    private static IrClient ResolveMemberNameCollisions(IrClient client)
+    /// <summary>Reserves schema names for DTOs and assigns a distinct CLR name to a conflicting client.</summary>
+    /// <param name="client">The original client, also used to name its output file.</param>
+    /// <returns>The name shared by the client, interface, decorator and DI registration.</returns>
+    internal string ResolveClientName(IrClient client)
     {
-        if (!client.Operations.Any(operation => string.Equals(operation.MethodName, client.Name, StringComparison.Ordinal)))
+        var candidate = client.Name;
+        var suffix = 1;
+        while (DocumentContext.KnownTypeNames.Contains(candidate) ||
+            _options.GenerateInterfaces && DocumentContext.KnownTypeNames.Contains("I" + candidate) ||
+            (_options.GenerateTraces || _options.GenerateMetrics) &&
+                DocumentContext.KnownTypeNames.Contains(candidate + "TelemetryDecorator") ||
+            candidate != client.Name && DocumentContext.Document.Clients.Any(other => other.Name == candidate))
+        {
+            candidate = client.Name + "Client" + (suffix == 1 ? "" : suffix.ToString(CultureInfo.InvariantCulture));
+            suffix++;
+        }
+        return candidate;
+    }
+
+    /// <summary>Resolves the client type before prefixing operations that would hide it or its validation options.</summary>
+    /// <param name="client">The normalized HTTP client.</param>
+    /// <returns>The original client or a copy with distinct CLR names and unchanged operation identifiers.</returns>
+    private IrClient ResolveMemberNameCollisions(IrClient client)
+    {
+        var className = ResolveClientName(client);
+        if (className != client.Name)
+            client = new IrClient(client) { Name = className };
+
+        if (!client.Operations.Any(operation => operation.MethodName == client.Name ||
+            _options.DetailedValidation && operation.MethodName == "ValidationOptions"))
         {
             return client;
         }
 
         var operations = client.Operations
-            .Select(operation => string.Equals(operation.MethodName, client.Name, StringComparison.Ordinal)
+            .Select(operation => operation.MethodName == client.Name ||
+                _options.DetailedValidation && operation.MethodName == "ValidationOptions"
                 ? new IrOperation(operation) { MethodName = ToPascalCase(operation.HttpMethod) + operation.MethodName,
                     OriginalMethodName = operation.OriginalMethodName }
                 : operation)
@@ -2023,6 +2048,9 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                     member: new IdentifierNode("ThrowIfCancellationRequested"))))
         };
 
+        statements.AddRange(_options.DetailedValidation
+            ? BuildDetailedInputChecks(operation, Local)
+            : BuildInputChecks(operation));
         var successResponses = GetSuccessResponses(operation);
         var successResponse = SelectSuccessResponse(successResponses);
         var streamResponse = !withResponse && IsStreamingResponse(successResponse);
@@ -2303,9 +2331,18 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
 
                 value = BuildJoinedParameterExpression(headerParameter, ",", escape: false);
             }
-            var add = new ExpressionStatementNode(new CallExpressionNode(
+            var addHeaderCall = new CallExpressionNode(
                 target: addHeader,
-                arguments: new ExpressionNode[] { new LiteralExpressionNode(parameter.OriginalName, LiteralKind.String), value }.ToImmutableList()));
+                arguments: [new LiteralExpressionNode(parameter.OriginalName, LiteralKind.String), value]);
+            var failure = _options.DetailedValidation
+                ? new ThrowStatementNode(ValidationCall(Local, "InvalidHeader", [ValidationString(parameter.OriginalName)]))
+                : new ThrowStatementNode(new CallExpressionNode(
+                    new IdentifierExpressionNode(new IdentifierNode("ArgumentException")),
+                    [new LiteralExpressionNode("HTTP request header could not be added.", LiteralKind.String),
+                        new LiteralExpressionNode(parameter.Name, LiteralKind.String)], isNewExpression: true));
+            var add = new IfStatementNode(
+                new BinaryExpressionNode(addHeaderCall, BinaryOperator.Equal, new LiteralExpressionNode("false", LiteralKind.Boolean)),
+                new BlockNode([failure]));
             requestMessageUsingBodyStatements.Add(parameter.IsRequired ? add : BuildNotNullGuard(parameter.Name, add));
         }
 
@@ -2377,7 +2414,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
 
         if (withResponse)
         {
-            requestMessageUsingBodyStatements.Add(BuildMetadataSend(operation, successResponse, Local("requestMessage")));
+            requestMessageUsingBodyStatements.AddRange(BuildMetadataSend(operation, successResponse, Local));
             return BuildRequestBlock(statements, requestMessageVar, requestMessageUsingBodyStatements);
         }
 
@@ -2390,7 +2427,9 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                     new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("HttpCompletionOption")), new IdentifierNode("ResponseHeadersRead")),
                     new IdentifierExpressionNode(new IdentifierNode("cancellationToken")),
                 ]);
-            requestMessageUsingBodyStatements.Add(new ReturnStatementNode(new AwaitExpressionNode(send)));
+            var streamed = new AwaitExpressionNode(send);
+            requestMessageUsingBodyStatements.Add(new ReturnStatementNode(ValidateResponseHeaders(operation)
+                ? ValidationCall(Local, "CheckedResponse", [streamed]) : streamed));
             return BuildRequestBlock(statements, requestMessageVar, requestMessageUsingBodyStatements);
         }
 
@@ -2432,7 +2471,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var responseMessageVar = new VariableDeclarationStatementNode(
             name: new IdentifierNode(Local("responseMessage")),
             type: new SimpleTypeNode(new IdentifierNode("HttpResponseMessage"), isPrimitive: false),
-            initializer: awaitSend);
+            initializer: ValidateResponseHeaders(operation) ? ValidationCall(Local, "CheckedResponse", [awaitSend]) : awaitSend);
         
         var responseMessageUsingBodyStatements = new List<StatementNode>();
         
@@ -2512,7 +2551,21 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var elseStatements = new List<StatementNode>();
         
         // Success branch: десериализуем в success type и помещаем в промежуточную переменную response
-        if (successType != null)
+        if (_options.DetailedValidation && successResponse?.Type is { } detailedType)
+        {
+            var status = new IdentifierExpressionNode(new IdentifierNode(Local("statusCodeInt")));
+            var required = BuildRequiredSuccessBodyCondition(successResponses, status);
+            ifStatements.Add(new ReturnStatementNode(ValidationCall(Local, "Read", [
+                new IdentifierExpressionNode(new IdentifierNode(Local("responseContent"))),
+                status,
+                required ?? new LiteralExpressionNode(false, LiteralKind.Boolean),
+                new IdentifierExpressionNode(new IdentifierNode("cancellationToken")),
+                .. ValidationRules(detailedType, true)
+            ], detailedType is IrOptionalType && successType is not NullableTypeNode
+                ? new NullableTypeNode(successType!)
+                : successType)));
+        }
+        else if (successType != null)
         {
             var emptySuccessStatements = new List<StatementNode>();
             var statusCodeInt = new IdentifierExpressionNode(new IdentifierNode(Local("statusCodeInt")));
@@ -2562,11 +2615,12 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                         new LiteralExpressionNode("null", LiteralKind.Null)),
                     thenBlock: new BlockNode([BuildInvalidSuccessBodyThrow(Local, "Response deserialization returned null")])));
             }
+            var properties = GetInspectableProperties(schemaType);
+            readBodyStatements.AddRange(BuildResponseChecks(properties, schemaType, Local));
             readBodyStatements.Add(new ReturnStatementNode(new CastExpressionNode(successType, responseExpr)));
             ifStatements.Add(new TryCatchStatementNode(
                 new BlockNode(readBodyStatements.ToImmutableList()),
-                [new CatchClauseNode(new BlockNode([BuildInvalidSuccessBodyThrow(Local, "Successful response body is invalid JSON")]),
-                    BuildSimpleType("JsonException"))]));
+                [BuildInvalidJsonCatch(properties, Local)]));
         }
         else
         {
@@ -2607,7 +2661,11 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             innerException: null)));
 
         var thenBlock = new BlockNode(ifStatements.ToImmutableList());
-        var elseBlock = new BlockNode(elseStatements.ToImmutableList());
+        var elseBlock = _options.DetailedValidation
+            ? new BlockNode([new ThrowStatementNode(new CallExpressionNode(
+                new IdentifierExpressionNode(new IdentifierNode("ApiException")),
+                [statusCodeExpr, ValidationString("Unexpected status code")], isNewExpression: true))])
+            : new BlockNode(elseStatements.ToImmutableList());
         var ifStatement = new IfStatementNode(
             condition: isSuccessAnd,
             thenBlock: thenBlock,
@@ -3012,6 +3070,14 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             isReadOnly: true,
             defaultValue: null);
         members.Add(httpClientField);
+
+        if (_options.DetailedValidation)
+        {
+            members.Add(new PropertyDeclarationNode(new IdentifierNode("ValidationOptions"),
+                new NullableTypeNode(BuildSimpleType("ApiValidationOptions")),
+                accessor: PropertyAccessorKind.GetInit,
+                documentation: new CommentNode("Optional allowlist of numeric and boolean diagnostic values.", CommentKind.Xml)));
+        }
         
         // Добавляем конструктор
         var constructorParams = new List<ParameterDeclarationNode>

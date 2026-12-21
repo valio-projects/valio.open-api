@@ -58,7 +58,7 @@ public sealed class TanStackQueryStep : ICodeGenerationStep
                 var hookBuilder = new TanStackQueryHookAstBuilder(
                     context.DocumentContext, _namingConverter, astBuilder.BuildType, clientSuffix,
                     opts?.ResultTypeSuffix, opts?.ResultTypePrefix, TypeScriptQueryPolicy.PaginationFor(operation, opts),
-                    TypeScriptQueryPolicy.ErrorMessageFor(operation, opts));
+                    TypeScriptQueryPolicy.ErrorMessageFor(operation, opts), opts?.TanStack, opts?.DetailedValidation == true, fileOrg);
                 var fileName = _namingConverter.ToCamelCase(operation.OriginalMethodName);
                 var sourceFile = hookBuilder.BuildHookSourceFile(operation, fileName, isMutation);
                 var relativePath = $"{clientsPath}/{fileName}/{fileName}.query.ts";

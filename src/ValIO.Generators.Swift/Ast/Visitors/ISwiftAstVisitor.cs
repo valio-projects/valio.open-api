@@ -52,5 +52,11 @@ public interface ISwiftAstVisitor<TResult> : IAstVisitor<TResult>
     /// <param name="node">The Swift syntax to visit.</param>
     /// <returns>The visitor-specific result.</returns>
     TResult VisitSwiftArrayExpression(SwiftArrayExpressionNode node) => DefaultVisit(node);
+
+    /// <summary>Visits a Swift dictionary literal.</summary>
+    /// <param name="node">The literal to visit.</param>
+    /// <returns>The visitor-specific result.</returns>
+    TResult VisitSwiftDictionaryExpression(SwiftDictionaryExpressionNode node) => DefaultVisit(node);
+
     TResult VisitSwiftParameter(SwiftParameterNode node);
 }

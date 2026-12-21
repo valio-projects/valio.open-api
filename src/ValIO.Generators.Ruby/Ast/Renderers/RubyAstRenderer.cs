@@ -295,19 +295,28 @@ public sealed class RubyAstRenderer : RubyAstVisitorBase<string>, IRubyAstRender
     public override string VisitReturnStatement(ReturnStatementNode node) =>
         node.Value == null ? "return" : $"return {Visit(node.Value)}";
 
+    /// <summary>Renders each condition and its nested statements on separately indented lines.</summary>
+    /// <param name="node">The Ruby conditional and its branches.</param>
+    /// <returns>The complete conditional statement.</returns>
     public override string VisitIfStatement(IfStatementNode node)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"if {Visit(node.Condition)}");
-        sb.AppendLine(Visit(node.ThenBlock));
+        sb.AppendLine(RenderBranch(node.ThenBlock));
         if (node.ElseBlock != null)
         {
             sb.AppendLine("else");
-            sb.AppendLine(Visit(node.ElseBlock));
+            sb.AppendLine(RenderBranch(node.ElseBlock));
         }
         sb.Append("end");
         return sb.ToString();
     }
+
+    /// <summary>Indents the lines of a conditional branch one level relative to its condition.</summary>
+    /// <param name="block">The statements belonging to the branch.</param>
+    /// <returns>The rendered branch without a trailing newline.</returns>
+    private string RenderBranch(BlockNode block) =>
+        string.Join("\n", VisitBlock(block).Split('\n').Select(line => Indent(1) + line.TrimEnd('\r')));
 
     public override string VisitForEachStatement(ForEachStatementNode node) =>
         $"{Visit(node.Collection)}.each do |{node.Variable.Name}|\n{Visit(node.Body)}\nend";

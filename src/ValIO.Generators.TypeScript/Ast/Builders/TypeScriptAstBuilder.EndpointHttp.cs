@@ -52,80 +52,22 @@ public partial class TypeScriptAstBuilder
         ctx.IsFlat = model.IsFlat;
 
         var rb = operation.RequestBody;
-        var hasRoute = model.HasRoute;
-        var hasQuery = model.HasQuery;
-        var hasBody = model.HasBody || model.HasForm;
-
-        // Initial per-group sources; rebound to the validated locals below when validation is enabled.
-        var routeSource = model.RouteObject();
-        var querySource = model.QueryObject();
-        var headersSource = model.HeadersObject();
-        var bodySource = model.BodyObject();
-        var queryMayBeUndefined = model.QueryMayBeUndefined;
-
+        var sources = TypeScriptParameterSources.Create(operation);
         if (_validation.IsEnabled)
-        {
-            var opName = _namingConverter.ToPascalCase(operation.MethodName);
-            var before = ctx.LeadingStatements.Count;
-
-            // Route/query параметры валидируются по импортируемой именованной схеме
-            // ({op}.params.schema.ts) — единообразно для всех библиотек.
-            if (hasRoute)
-            {
-                var parseCall = _validation.ValidateNamed($"{opName}RouteParamsSchema", model.RouteObject()!);
-                ctx.LeadingStatements.Add(new VariableDeclarationStatementNode(
-                    new IdentifierNode("parsedRoute"),
-                    type: null,
-                    initializer: parseCall));
-                routeSource = new IdentifierExpressionNode(new IdentifierNode("parsedRoute"));
-            }
-            if (hasQuery)
-            {
-                var queryInput = model.QueryMayBeUndefined
-                    ? new BinaryExpressionNode(model.QueryObject()!, BinaryOperator.NullishCoalescing,
-                        new ObjectLiteralExpressionNode(ImmutableList<PropertyAssignmentNode>.Empty))
-                    : model.QueryObject()!;
-                var parseCall = _validation.ValidateNamed($"{opName}QueryParamsSchema", queryInput);
-                ctx.LeadingStatements.Add(new VariableDeclarationStatementNode(
-                    new IdentifierNode("parsedQuery"),
-                    type: null,
-                    initializer: parseCall));
-                querySource = new IdentifierExpressionNode(new IdentifierNode("parsedQuery"));
-                // The validated local is always defined; no optional chaining on its field access.
-                queryMayBeUndefined = false;
-            }
-            // Тело запроса валидируется схемой, построенной из типа тела (модель/union/...) выбранной библиотекой.
-            if (hasBody && ValidationTypes.IsValidatable(rb!.Type))
-            {
-                var validatedBody = _validation.Validate(rb.Type, model.BodyObject()!);
-                var parseCall = model.BodyMayBeUndefined
-                    ? (ExpressionNode)new ConditionalExpressionNode(
-                        new BinaryExpressionNode(model.BodyObject()!, BinaryOperator.NotEqual, Id("undefined")),
-                        validatedBody,
-                        Id("undefined"))
-                    : validatedBody;
-                ctx.LeadingStatements.Add(new VariableDeclarationStatementNode(
-                    new IdentifierNode("parsedBody"),
-                    type: null,
-                    initializer: parseCall));
-                bodySource = new IdentifierExpressionNode(new IdentifierNode("parsedBody"));
-            }
-
-            if (ctx.LeadingStatements.Count > before)
-                ctx.LeadingStatements.Add(CreateBlankLineStatement());
-        }
-
+            TypeScriptClientValidation.AddRequest(_validation, operation, _namingConverter.ToPascalCase(operation.MethodName),
+                sources, ctx.LeadingStatements);
+        var bodySource = sources.BodySource;
         if (rb is { IsForm: true } && bodySource != null)
         {
             bodySource = TypeScriptFormBody.Build(rb, bodySource, ModelsByName, EnumNames, ctx.LeadingStatements);
             ctx.LeadingStatements.Add(CreateBlankLineStatement());
         }
 
-        ctx.RouteSource = routeSource;
-        ctx.QuerySource = querySource;
+        ctx.RouteSource = sources.RouteSource;
+        ctx.QuerySource = sources.QuerySource;
         ctx.BodySource = bodySource;
-        ctx.HeadersSource = headersSource;
-        ctx.QueryMayBeUndefined = queryMayBeUndefined;
+        ctx.HeadersSource = sources.HeadersSource;
+        ctx.QueryMayBeUndefined = sources.QuerySourceMayBeUndefined;
         return ctx;
     }
 
@@ -379,7 +321,7 @@ public partial class TypeScriptAstBuilder
                         new LiteralExpressionNode(true, LiteralKind.Boolean))
                 }.ToImmutableList()), includeResponseHeaders)));
             if (parsingPolicy)
-                TypeScriptResponseParsing.WrapResult(statements, bodyStart, includeResponseHeaders);
+                TypeScriptResponseParsing.WrapResult(statements, bodyStart, includeResponseHeaders, _validation.DetailedValidation);
         }
         else if (operationReturnType is not SimpleTypeNode { Name.Name: "void" })
         {

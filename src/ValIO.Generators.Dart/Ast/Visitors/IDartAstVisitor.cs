@@ -26,4 +26,9 @@ public interface IDartAstVisitor<TResult> : IAstVisitor<TResult>
     /// <param name="node">The expression to visit.</param>
     /// <returns>The visitor-specific result.</returns>
     TResult VisitDartNamedArgument(DartNamedArgumentNode node) => DefaultVisit(node);
+
+    /// <summary>Visits a Dart type used as an expression.</summary>
+    /// <param name="node">The type reference.</param>
+    /// <returns>The visitor-specific result.</returns>
+    TResult VisitDartTypeExpression(DartTypeExpressionNode node) => DefaultVisit(node);
 }

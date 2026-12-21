@@ -30,6 +30,9 @@ internal sealed class ZodValidationStrategy : IClientValidationStrategy
         _exactJsonNumbers = exactJsonNumbers;
     }
 
+    /// <inheritdoc />
+    public bool DetailedValidation { get; init; }
+
     public bool IsEnabled => true;
 
     /// <summary>Zod references the exported <c>…Constraints</c> constants for rule values.</summary>

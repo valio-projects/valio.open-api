@@ -96,7 +96,15 @@ public sealed class UEResultAstBuilder : AstBuilderBase
                     CommentKind.MultiLine)));
         }
 
-        // IsSuccess() inline метод
+        fields.Add(new UPropertyFieldNode(
+            name: new IdentifierNode("ValidationError"),
+            type: new SimpleTypeNode(new IdentifierNode("FString")),
+            specifiers: UPropertySpecifiers.ResultField(category),
+            documentation: new CommentNode(
+                "@brief Schema path and failed check, without the offending value. Empty when validation passed.",
+                CommentKind.MultiLine)));
+
+        // The runtime response owns the success predicate.
         var isSuccessMethod = new CppFreeFunctionNode(
             name: new IdentifierNode("IsSuccess"),
             returnType: new SimpleTypeNode(new IdentifierNode("bool"), isPrimitive: true),
@@ -114,26 +122,19 @@ public sealed class UEResultAstBuilder : AstBuilderBase
             includes.Add(new("CoreMinimal.h"));
         includes.Add(new(_options.ValIOResponseIncludePath)); // Result использует FValIOResponse — всегда нужен
 
-        // Result в Public/Endpoints/{OpId}/, Models/Enums в Public/Models, Public/Enums
-        if (successResponse?.Type is IrModelReference successModelRef)
+        // Container element types and nullable wrappers need their declarations before UHT sees the field.
+        var referenced = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (successResponse?.Type is { } successType)
+            CppTypeReferenceCollector.CollectOriginalNames(successType, referenced);
+        foreach (var response in nonSuccessResponses)
+            if (response.Type is { } errorType)
+                CppTypeReferenceCollector.CollectOriginalNames(errorType, referenced);
+        foreach (var (name, original) in referenced)
         {
-            // enum/model classification uses the affixed name; the include PATH uses the ORIGINAL name.
-            var path = enumNames.Contains(successModelRef.ModelName)
-                ? _naming.EnumIncludePathFromEndpoint(successModelRef.OriginalModelName)
-                : _naming.ModelIncludePathFromEndpoint(successModelRef.OriginalModelName);
+            var path = enumNames.Contains(name)
+                ? _naming.EnumIncludePathFromEndpoint(original)
+                : _naming.ModelIncludePathFromEndpoint(original);
             includes.Add(new CppIncludeDirectiveNode(path));
-        }
-
-        foreach (var r in nonSuccessResponses)
-        {
-            if (r.Type is IrModelReference modelRef)
-            {
-                // enum/model classification uses the affixed name; the include PATH uses the ORIGINAL name.
-                var path = enumNames.Contains(modelRef.ModelName)
-                    ? _naming.EnumIncludePathFromEndpoint(modelRef.OriginalModelName)
-                    : _naming.ModelIncludePathFromEndpoint(modelRef.OriginalModelName);
-                includes.Add(new CppIncludeDirectiveNode(path));
-            }
         }
 
         // .generated.h должен быть всегда последним (требование UHT)

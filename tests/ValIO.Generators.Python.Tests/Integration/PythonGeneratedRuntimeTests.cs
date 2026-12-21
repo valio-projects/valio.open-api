@@ -97,6 +97,8 @@ public sealed class PythonGeneratedRuntimeTests
 
             var scriptPath = Path.Combine(directory, "runtime_assertions.py");
             var script = FixtureFile.Read("Runtime/Python/runtime_assertions.py");
+            if (mode != "imports")
+                script += "\n" + await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Runtime", "client_validation.py"));
             await File.WriteAllTextAsync(scriptPath, script, new UTF8Encoding(false));
 
             using var process = new Process

@@ -1,7 +1,7 @@
 {
   "name": "@val.io/valio",
   "version": "0.1.0",
-  "description": "OpenAPI to type-safe HTTP clients for 12 languages — CLI wrapper.",
+  "description": "OpenAPI to type-safe HTTP clients for 13 languages — CLI wrapper.",
   "bin": {
     "valio": "./dist/valio.js"
   },

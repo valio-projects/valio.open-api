@@ -104,6 +104,7 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
                 errorList.Add("Option 'exactJsonNumbers' must be a boolean");
         }
 
+        opts.DetailedValidation = ReadBoolean(rawOptions, "detailedValidation", errorList);
         opts.ThrowOnResponseParseError = ReadBoolean(rawOptions, "throwOnResponseParseError", errorList);
         opts.EmitResponseParseErrorHook = ReadBoolean(rawOptions, "emitResponseParseErrorHook", errorList);
 
@@ -197,6 +198,10 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
             opts.NextJs = nextOpts;
         }
 
+        // TanStack Query wrapper: { "tanstack": { "resultUnwrapPath": "...", "resultUnwrapName": "..." } }.
+        if (rawOptions.TryGetValue("tanstack", out var tanstack) && tanstack.ValueKind == JsonValueKind.Object)
+            opts.TanStack = ParseTanStackOptions(tanstack, opts.QueryWrapper, errorList);
+
         errorList.AddRange(ValidateExactJsonNumbers(opts));
         errors = errorList.AsReadOnly();
         return opts;
@@ -257,6 +262,8 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         new(Name: "exactJsonNumbers", Description: "Preserve decimal and int64 JSON numbers with lossless-json. Requires Zod 4.",
             DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
         new(Name: "includeResponseHeaders", Description: "Expose received headers on typed Axios, Fetch, and Next.js results using lowercase names.",
+            DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
+        new(Name: "detailedValidation", Description: "Report safe request and response validation issues. Defaults to Zod 4 when validation is unspecified.",
             DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
         new(Name: "throwOnResponseParseError", Description: "Throw a diagnostic error when Axios, Fetch, or Next.js cannot decode a typed HTTP failure.",
             DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
@@ -464,6 +471,42 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
             "responses" => TypeScriptOptionIds.ResultSuffix.Responses,
             _ => char.ToUpperInvariant(trimmed[0]) + trimmed[1..],
         };
+    }
+
+    /// <summary>
+    /// Parses the nested <c>tanstack</c> config object onto <see cref="TypeScriptTanStackOptions"/>.
+    /// </summary>
+    /// <remarks>
+    /// The result-unwrap function is honoured only by the React wrapper (<c>tanstack-react</c>); the Vue, Solid,
+    /// Svelte and Angular wrappers do not implement it. Configuring it for another (or no) wrapper is reported as an
+    /// error instead of being silently ignored, because the hooks would then keep resolving HTTP failures as data.
+    /// </remarks>
+    /// <param name="tanstack">The raw <c>tanstack</c> object.</param>
+    /// <param name="queryWrapper">The already-normalised <see cref="TypeScriptGenerationOptions.QueryWrapper"/>.</param>
+    /// <param name="errors">The accumulating error list.</param>
+    /// <returns>
+    /// The parsed options, or <see langword="null"/> when neither <c>resultUnwrapPath</c> nor
+    /// <c>resultUnwrapName</c> is set.
+    /// </returns>
+    private static TypeScriptTanStackOptions? ParseTanStackOptions(JsonElement tanstack, string? queryWrapper, List<string> errors)
+    {
+        var tanStackOpts = new TypeScriptTanStackOptions
+        {
+            ResultUnwrapPath = GetStringProperty(tanstack, "resultUnwrapPath"),
+            ResultUnwrapName = GetStringProperty(tanstack, "resultUnwrapName"),
+        };
+
+        var hasPath = !string.IsNullOrWhiteSpace(tanStackOpts.ResultUnwrapPath);
+        var hasName = !string.IsNullOrWhiteSpace(tanStackOpts.ResultUnwrapName);
+        if (!hasPath && !hasName)
+            return null;
+
+        if (hasPath ^ hasName)
+            errors.Add("Option 'tanstack' requires both 'resultUnwrapPath' and 'resultUnwrapName' to unwrap hook results");
+        if (queryWrapper != TypeScriptOptionIds.QueryWrapper.TanStackReact)
+            errors.Add($"Option 'tanstack.resultUnwrapPath' is supported only with queryWrapper '{TypeScriptOptionIds.QueryWrapper.TanStackReact}'");
+
+        return tanStackOpts;
     }
 
     private static string? AddError(List<string> errors, string message)

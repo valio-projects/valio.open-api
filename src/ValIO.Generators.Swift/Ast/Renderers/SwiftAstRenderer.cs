@@ -464,6 +464,11 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
     public override string VisitSwiftArrayExpression(SwiftArrayExpressionNode node) => $"[{string.Join(", ", node.Elements.Select(Visit))}]";
 
     /// <inheritdoc/>
+    public override string VisitSwiftDictionaryExpression(SwiftDictionaryExpressionNode node) =>
+        node.Entries.Count == 0 ? "[:]" :
+            $"[{string.Join(", ", node.Entries.Select(entry => $"{Visit(entry.Key)}: {Visit(entry.Value)}"))}]";
+
+    /// <inheritdoc/>
     public override string VisitInterpolatedStringExpression(InterpolatedStringExpressionNode node)
     {
         var parts = node.Parts.Select(part => part is LiteralExpressionNode { Value: string value }

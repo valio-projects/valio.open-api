@@ -48,7 +48,7 @@ public class PythonModelsStepTests
             f.RelativePath.Replace('\\', '/').EndsWith("models/user.py", StringComparison.Ordinal));
         userFile.Content.Should().Contain("from pydantic import BaseModel, ConfigDict");
         userFile.Content.Should().Contain("class User(BaseModel):");
-        userFile.Content.Should().Contain("model_config = ConfigDict(populate_by_name=True)");
+        userFile.Content.Should().Contain("model_config = ConfigDict(populate_by_name=True, hide_input_in_errors=True)");
     }
 
     /// <summary>Distinguishes required fields from fields whose absence is represented by an unset default.</summary>

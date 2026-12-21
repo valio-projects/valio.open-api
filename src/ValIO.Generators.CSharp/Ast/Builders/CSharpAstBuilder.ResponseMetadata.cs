@@ -66,15 +66,15 @@ public partial class CSharpAstBuilder
     /// <summary>Builds one request dispatch with the complete set of declared response representations.</summary>
     /// <param name="operation">The operation being emitted.</param>
     /// <param name="success">The preferred successful response and body type.</param>
-    /// <param name="requestName">The allocated local receiving the HTTP request.</param>
-    /// <returns>The statement awaiting the single HTTP call and status-specific body decode.</returns>
-    private StatementNode BuildMetadataSend(IrOperation operation, IrResponse? success, string requestName)
+    /// <param name="local">The collision-safe operation local name resolver.</param>
+    /// <returns>The statements awaiting the single HTTP call and validating the selected response.</returns>
+    private IEnumerable<StatementNode> BuildMetadataSend(IrOperation operation, IrResponse? success, Func<string, string> local)
     {
         var bodyLimit = _options.ResponseMetadataOperations?.GetValueOrDefault(operation.OriginalMethodName) ?? _options.ResponseMetadataMaxBodyBytes;
         var arguments = new List<ExpressionNode>
         {
             new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("this")), new IdentifierNode("_httpClient")),
-            new IdentifierExpressionNode(new IdentifierNode(requestName)),
+            new IdentifierExpressionNode(new IdentifierNode(local("requestMessage"))),
             new LiteralExpressionNode(bodyLimit.ToString(CultureInfo.InvariantCulture), LiteralKind.Number),
             new IdentifierExpressionNode(new IdentifierNode("cancellationToken")),
         };
@@ -84,21 +84,36 @@ public partial class CSharpAstBuilder
             var decodedType = bodyType is not null && (status == -2 || status is >= 200 and < 300)
                 ? success?.Type ?? bodyType
                 : bodyType;
-            arguments.Add(new CallExpressionNode(
-                new IdentifierExpressionNode(new IdentifierNode("ApiResponseContract")),
-                [
-                    new LiteralExpressionNode(status.ToString(CultureInfo.InvariantCulture), LiteralKind.Number),
-                    mediaType is null ? new LiteralExpressionNode(null, LiteralKind.Null) : new LiteralExpressionNode(mediaType, LiteralKind.String),
-                    decodedType is null ? new LiteralExpressionNode(null, LiteralKind.Null) : new TypeOfExpressionNode(BuildType(UnwrapNullableOrOptional(decodedType))),
-                ],
-                isNewExpression: true));
+            var contract = new List<ExpressionNode>
+            {
+                new LiteralExpressionNode(status.ToString(CultureInfo.InvariantCulture), LiteralKind.Number),
+                mediaType is null ? new LiteralExpressionNode(null, LiteralKind.Null) : new LiteralExpressionNode(mediaType, LiteralKind.String),
+                decodedType is null ? new LiteralExpressionNode(null, LiteralKind.Null) : ValidationType(decodedType),
+            };
+            if (_options.DetailedValidation && decodedType is not null)
+                contract.Add(ValidationCall(local, "Decoder", ValidationRules(decodedType, decodedType is not IrOptionalType).ToArray(),
+                    BuildType(decodedType)));
+            arguments.Add(new CallExpressionNode(new IdentifierExpressionNode(new IdentifierNode("ApiResponseContract")),
+                contract, isNewExpression: true));
         }
 
         var call = new CallExpressionNode(
             new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("ApiResponseReader")), new IdentifierNode("SendAsync")),
             arguments,
             genericTypeArgument: MetadataPrimaryType(success));
-        return new ReturnStatementNode(new AwaitExpressionNode(call));
+        if (!ValidateResponseHeaders(operation))
+        {
+            yield return new ReturnStatementNode(new AwaitExpressionNode(call));
+            yield break;
+        }
+
+        var metadata = new IdentifierExpressionNode(new IdentifierNode(local("metadata")));
+        yield return new VariableDeclarationStatementNode(metadata.Identifier, initializer: new AwaitExpressionNode(call));
+        yield return new ExpressionStatementNode(ValidationCall(local, "CheckHeaders", [
+            new MemberAccessExpressionNode(metadata, new IdentifierNode("StatusCode")),
+            new MemberAccessExpressionNode(new MemberAccessExpressionNode(metadata, new IdentifierNode("Headers")), new IdentifierNode("Keys"))
+        ]));
+        yield return new ReturnStatementNode(metadata);
     }
 
     /// <summary>Projects explicit status and media contracts from the original IR response declarations.</summary>

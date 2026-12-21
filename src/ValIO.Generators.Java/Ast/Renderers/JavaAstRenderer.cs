@@ -184,12 +184,13 @@ public sealed class JavaAstRenderer : JavaAstVisitorBase<string>, IJavaAstRender
     public override string VisitExpressionStatement(ExpressionStatementNode node) =>
         $"{Visit(node.Expression)};";
 
+    /// <inheritdoc/>
     public override string VisitIfStatement(IfStatementNode node)
     {
         var sb = new StringBuilder();
         sb.Append($"if ({Visit(node.Condition)}) {{\n");
         foreach (var stmt in node.ThenBlock.Statements)
-            sb.Append(Indent).Append(Visit(stmt)).Append('\n');
+            sb.Append(IndentStatement(Visit(stmt), 1)).Append('\n');
         sb.Append("}");
         return sb.ToString();
     }
@@ -228,6 +229,7 @@ public sealed class JavaAstRenderer : JavaAstVisitorBase<string>, IJavaAstRender
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitTryCatchStatement(TryCatchStatementNode node)
     {
         var sb = new StringBuilder();
@@ -241,7 +243,7 @@ public sealed class JavaAstRenderer : JavaAstVisitorBase<string>, IJavaAstRender
             sb.Append("try {\n");
         }
         foreach (var stmt in node.TryBlock.Statements)
-            sb.Append(Indent).Append(Visit(stmt)).Append('\n');
+            sb.Append(IndentStatement(Visit(stmt), 1)).Append('\n');
         sb.Append("}");
         foreach (var c in node.CatchClauses)
             sb.Append(' ').Append(VisitCatchClause(c));

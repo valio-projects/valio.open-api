@@ -382,6 +382,9 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
     /// <returns>The interface or composed model type alias.</returns>
     private DeclarationNode BuildModelDeclaration(IrModel model)
     {
+        if (ZodJsonValue.Enabled(_options) && ZodJsonValue.IsUnconstrained(model))
+            return new TypeAliasDeclarationNode(new IdentifierNode(model.Name), new SimpleTypeNode(new("ValioJsonValue")),
+                string.IsNullOrWhiteSpace(model.Description) ? null : new CommentNode(model.Description, CommentKind.JSDoc));
         if (model.ScalarType is { } scalar)
             return new TypeAliasDeclarationNode(new IdentifierNode(model.Name), BuildType(scalar),
                 string.IsNullOrWhiteSpace(model.Description) ? null : new CommentNode(model.Description, CommentKind.JSDoc));
@@ -419,11 +422,9 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                 ("constant", "")));
     }
 
-    /// <summary>
-    /// Создаёт объявление интерфейса из модели.
-    /// </summary>
-    /// <param name="model">Модель для генерации.</param>
-    /// <returns>Объявление интерфейса.</returns>
+    /// <summary>Builds a model interface including inherited properties and any permitted dynamic keys.</summary>
+    /// <param name="model">The declared object model.</param>
+    /// <returns>The generated interface.</returns>
     public InterfaceDeclarationNode BuildInterface(IrModel model)
     {
         var name = new IdentifierNode(model.Name);
@@ -442,13 +443,15 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                 : BuildProperty(property)).ToList<DeclarationNode>();
 
         var baseTypes = ImmutableList<TypeNode>.Empty;
+        if (ZodJsonValue.Enabled(_options) && model.OriginalSchema?.AdditionalPropertiesAllowed == true)
+            baseTypes = baseTypes.Add(new GenericTypeNode(new("Record"),
+                [new SimpleTypeNode(new("string")), new SimpleTypeNode(new("unknown"))]));
         if (model.Composition?.Kind == IrCompositionKind.AllOf && model.Composition.Types.Count > 0)
         {
             // AllOf в TypeScript - это intersection типов
-            baseTypes = model.Composition.Types
+            baseTypes = baseTypes.AddRange(model.Composition.Types
                 .Where(t => t is IrModelReference)
-                .Select(t => BuildType(t))
-                .ToImmutableList();
+                .Select(t => BuildType(t)));
         }
         
         return new InterfaceDeclarationNode(
@@ -1121,10 +1124,16 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
     }
 
     /// <summary>
-    /// Превращает сконфигурированный путь в TS import specifier: нормализует разделители и
-    /// убирает завершающее расширение <c>.ts</c>/<c>.tsx</c> (specifier'ы в TS пишутся без него).
+    /// Turns a configured path into a TypeScript import specifier: normalises separators and strips a trailing
+    /// <c>.ts</c>/<c>.tsx</c> extension (TypeScript specifiers are written without it).
     /// </summary>
-    private static string NormalizeModuleSpecifier(string path)
+    /// <remarks>
+    /// Shared by every option that imports a user-provided module (the custom axios instance, the TanStack Query
+    /// result-unwrap function) so they all emit the same specifier for the same configured path.
+    /// </remarks>
+    /// <param name="path">The configured module path, e.g. <c>@shared/api/api-mutator.ts</c>.</param>
+    /// <returns>The import specifier, e.g. <c>@shared/api/api-mutator</c>.</returns>
+    internal static string NormalizeModuleSpecifier(string path)
     {
         var specifier = path.Trim().Replace('\\', '/');
         if (specifier.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase))
@@ -1187,10 +1196,10 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         return result;
     }
 
-    /// <summary>
-    /// Общие импорты endpoint-файла (axios/fetch): типы params/results и схемы валидации
-    /// выбранной библиотеки. Транспорт-специфичные импорты добавляются вызывающим.
-    /// </summary>
+    /// <summary>Collects operation types, validation schemas and optional diagnostics shared by Axios and Fetch.</summary>
+    /// <param name="result">The imports collected for this operation.</param>
+    /// <param name="operation">The operation whose schemas and types are used.</param>
+    /// <param name="fileOrganization">The generated directory layout.</param>
     private void AddCommonEndpointImports(
         List<ImportNode> result,
         IrOperation operation,
@@ -1219,12 +1228,14 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         }
 
         AddValidationSchemaImports(result, operation, fileOrganization);
+        result.AddRange(TypeScriptClientValidation.Imports(_validation, fileOrganization, operation,
+            TypeScriptResponseParsing.Enabled(operation, _options)));
     }
 
-    /// <summary>Добавляет импорты валидации, необходимые генерируемому клиенту операции.</summary>
-    /// <param name="result">Список импортов для дополнения.</param>
-    /// <param name="operation">Операция, входные данные и ответы которой проверяются.</param>
-    /// <param name="fileOrganization">Настроенные пути выходных файлов.</param>
+    /// <summary>Imports the request and response validators used by the generated HTTP client.</summary>
+    /// <param name="result">The client module's imports.</param>
+    /// <param name="operation">The endpoint whose inputs and outputs need validation.</param>
+    /// <param name="fileOrganization">The generated directory layout.</param>
     private void AddValidationSchemaImports(
         List<ImportNode> result,
         IrOperation operation,
@@ -1239,12 +1250,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         var modelsPath = fileOrganization?.ModelsPath ?? "models";
         var hasParams = operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0;
 
-        // Params: единообразно для всех библиотек импортируем именованные схемы из {op}.params.schema.ts.
-        var paramsSchemaImports = new List<IdentifierNode>();
-        if (operation.PathParameters.Count > 0)
-            paramsSchemaImports.Add(new IdentifierNode($"{opName}RouteParamsSchema"));
-        if (operation.QueryParameters.Count > 0)
-            paramsSchemaImports.Add(new IdentifierNode($"{opName}QueryParamsSchema"));
+        var paramsSchemaImports = TypeScriptParamsSchemasAstBuilder.SchemaNames(operation, opName);
 
         if (paramsSchemaImports.Count > 0)
         {
@@ -1617,7 +1623,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                         new LiteralExpressionNode(true, LiteralKind.Boolean))
                 }.ToImmutableList()), includeResponseHeaders)));
             if (parsingPolicy)
-                TypeScriptResponseParsing.WrapResult(statements, bodyStart, includeResponseHeaders);
+                TypeScriptResponseParsing.WrapResult(statements, bodyStart, includeResponseHeaders, _validation.DetailedValidation);
         }
         else if (operationReturnType is not SimpleTypeNode { Name.Name: "void" })
         {
@@ -1687,10 +1693,10 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         if (!_validation.IsEnabled || !ValidationTypes.IsValidatable(type))
             return dataRef;
 
-        if (ValidationTypes.NeedsConstructedSchema(type))
-            return _validation.ValidateNamed(ResultSchemaName(operation.MethodName, response.StatusCode), dataRef);
-
-        return _validation.Validate(type, dataRef);
+        var schema = type is IrModelReference model
+            ? $"{model.ModelName}Schema"
+            : ResultSchemaName(operation.MethodName, response.StatusCode);
+        return TypeScriptClientValidation.Response(_validation, operation, schema, dataRef, Id("responseStatus"));
     }
 
     private string ResultSchemaName(string operationName, string statusCode)

@@ -60,7 +60,8 @@ public sealed class PythonBuilderContextTests
         var modelClient = renderer.Render(modelClientBuilder.BuildModule(client, new PythonGenerationOptions()));
         var enumClient = renderer.Render(enumClientBuilder.BuildModule(client, new PythonGenerationOptions()));
         modelClient.Should().Contain("from ..models.first_payload import State");
-        modelClient.Should().Contain("State.model_validate(response.json())");
+        modelClient.Should().Contain("payload = response.json()");
+        modelClient.Should().Contain("State.model_validate(payload)");
         enumClient.Should().Contain("from ..models.status_wire import State");
         enumClient.Should().NotContain("State.model_validate");
         enumClient.Should().Contain("TypeAdapter(get_type_hints(self.get_state)");

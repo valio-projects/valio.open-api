@@ -1,0 +1,82 @@
+/**
+ * @file createNote.query.ts
+ * @module endpoints/createNote
+ * @description TanStack Query (React) hooks for the createNote operation.
+ * @generated
+ * Do not edit by hand — regenerate via ValIO.
+ */
+
+import { useMutation, useIsMutating } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
+import type { UseMutationOptions } from "@tanstack/react-query";
+import type { UseMutationResult } from "@tanstack/react-query";
+import type { MutationFunctionContext } from "@tanstack/react-query";
+import { createNote } from "./createNote.axios";
+import { unwrapValioResult } from "#api/valio";
+import type { CreateNoteParams } from "./createNote.params";
+import type { CreateNoteResults } from "./createNote.results";
+import type { AxiosRequestConfig } from "axios";
+
+export interface GetCreateNoteMutationOptionsParams {
+    /**
+     * @optional
+     */
+    mutation?: UseMutationOptions<CreateNoteMutationResult, Error, CreateNoteParams>;
+    /**
+     * @optional
+     */
+    request?: AxiosRequestConfig;
+}
+
+export type GetCreateNoteMutationOptionsResult = UseMutationOptions<CreateNoteMutationResult, Error, CreateNoteParams>;
+
+/**
+ * @description Options for useMutation.
+ * @function
+ * @param {GetCreateNoteMutationOptionsParams} [options]
+ * @returns {GetCreateNoteMutationOptionsResult}
+ */
+export const getCreateNoteMutationOptions = (options?: GetCreateNoteMutationOptionsParams): GetCreateNoteMutationOptionsResult => {
+    const requestOptions: AxiosRequestConfig | undefined = (options ?? {}).request;
+    const result: GetCreateNoteMutationOptionsResult = {
+        ...options?.mutation,
+        mutationKey: ["createNote"],
+        mutationFn: (variables: CreateNoteParams, _context: MutationFunctionContext) => createNote(
+            variables,
+            requestOptions
+        ).then(unwrapValioResult)
+    };
+    return result;
+};
+
+/**
+ * Body of a successful (2xx) createNote response: the client result after unwrapValioResult, which throws on failures.
+ */
+export type CreateNoteMutationResult = Extract<CreateNoteResults, { isSuccessful: true }>["body"];
+
+export type CreateNoteMutationError = Error;
+
+/**
+ * @description Mutation hook.
+ * @function
+ * @param {GetCreateNoteMutationOptionsParams} [options]
+ * @param {QueryClient} [queryClient]
+ * @returns {UseMutationResult<CreateNoteMutationResult, Error, CreateNoteParams>}
+ */
+export const useCreateNote = (
+    options?: GetCreateNoteMutationOptionsParams,
+    queryClient?: QueryClient
+): UseMutationResult<CreateNoteMutationResult, Error, CreateNoteParams> => {
+    const mutationOptions: GetCreateNoteMutationOptionsResult = getCreateNoteMutationOptions(options);
+    return useMutation(
+        mutationOptions,
+        queryClient
+    );
+};
+
+/**
+ * @description Returns true if this mutation is in progress.
+ * @function
+ * @returns {number}
+ */
+export const useIsMutatingCreateNote = (): number => useIsMutating({ mutationKey: ["createNote"] });

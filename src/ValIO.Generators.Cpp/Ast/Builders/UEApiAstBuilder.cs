@@ -8,6 +8,7 @@ using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
+using ValIO.Core.IR.Utilities;
 using ValIO.Generators.Cpp.Ast.Nodes;
 using ValIO.Generators.Cpp.Ast.Nodes.UE;
 using ValIO.Generators.Cpp.Ast.Nodes.UE.Specifiers;
@@ -27,6 +28,8 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     private readonly CppGenerationOptions _options;
     /// <summary>Classifies typed operation response contracts.</summary>
     private readonly UEResultAstBuilder _resultBuilder;
+    /// <summary>Builds independent parameter and response checks for each operation.</summary>
+    private readonly UEValidationAstBuilder _validation;
 
     /// <summary>Requires one document context shared with the type mapper.</summary>
     /// <param name="typeMapper">The document-aware Unreal type mapper.</param>
@@ -49,6 +52,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         _naming = naming ?? throw new ArgumentNullException(nameof(naming));
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _resultBuilder = resultBuilder ?? throw new ArgumentNullException(nameof(resultBuilder));
+        _validation = new UEValidationAstBuilder(typeMapper, naming);
     }
 
     /// <summary>Builds an endpoint header and source using the shared model lookup.</summary>
@@ -114,6 +118,12 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             new(_options.ValIOMultipartFormDataIncludePath),
             new(_options.ValIOTypesIncludePath),
             new(_options.ValIOResponseIncludePath),
+            new("Containers/StringConv.h"),
+            new("JsonObjectConverter.h"),
+            new("Serialization/JsonReader.h"),
+            new("Serialization/JsonSerializer.h"),
+            new("Serialization/ValIOJsonSerializer.h"),
+            new("UObject/UnrealType.h"),
             new("Async/Async.h"),
             new("Misc/Guid.h")
         };
@@ -437,7 +447,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         implementations.Add(BuildBuildRequestBuilderMethodImplementation(libraryClassName, paramsTypeName));
 
         // Send implementation
-        implementations.Add(BuildSendMethodImplementation(libraryClassName, resultTypeName, paramsTypeName));
+        implementations.Add(BuildSendMethodImplementation(libraryClassName, resultTypeName, paramsTypeName, operation));
 
         return implementations;
     }
@@ -551,9 +561,12 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             body: parseBody);
     }
 
-    /// <summary>
-    /// Строит реализацию метода Build для OperationLibrary
-    /// </summary>
+    /// <summary>Builds the HTTP request with original wire parameter names and the selected body codec.</summary>
+    /// <param name="libraryClassName">The operation library declaring Build.</param>
+    /// <param name="pathMethodName">The route formatter for the operation.</param>
+    /// <param name="operation">The normalized HTTP contract.</param>
+    /// <param name="modelLookup">The document's named models for form field lookup.</param>
+    /// <returns>The fluent builder implementation exposed to native callers.</returns>
     private CppAsyncFactoryImplementationNode BuildBuildMethodImplementation(
         string libraryClassName,
         string pathMethodName,
@@ -616,10 +629,30 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                     new IdentifierNode(methodName)),
                 new ExpressionNode[]
                 {
-                    UeText(qp.Name),
+                    UeText(qp.OriginalName),
                     valueExpr
                 }.ToImmutableList());
             statements.Add(new ExpressionStatementNode(addQueryCall));
+        }
+
+        foreach (var header in operation.HeaderParameters)
+        {
+            if (IrTypeQueries.UnwrapNullableOptional(header.Type) is not IrPrimitiveType primitive)
+                continue;
+            var prefix = hasMultipleParamGroups ? "Params.Headers." : "Params.";
+            var field = BuildExpressionFromPath(prefix + _naming.PropertyName(header.Name));
+            ExpressionNode? value = primitive.PrimitiveKind switch
+            {
+                IrPrimitiveKind.String or IrPrimitiveKind.DateTime or IrPrimitiveKind.Date or IrPrimitiveKind.Time => field,
+                IrPrimitiveKind.Integer or IrPrimitiveKind.Long or IrPrimitiveKind.Number or IrPrimitiveKind.Boolean =>
+                    new CallExpressionNode(new IdentifierExpressionNode(new("LexToString")), [field]),
+                IrPrimitiveKind.Uuid => new CallExpressionNode(new MemberAccessExpressionNode(field, new("ToString"))),
+                _ => null
+            };
+            if (value is not null)
+                statements.Add(new ExpressionStatementNode(new CallExpressionNode(
+                    new MemberAccessExpressionNode(new IdentifierExpressionNode(new("RequestBuilder")), new("SetHeader")),
+                    [UeText(header.OriginalName), value])));
         }
 
         // Body: JSON, multipart/form-data, application/x-www-form-urlencoded
@@ -873,11 +906,14 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             body: new BlockNode(statements.ToImmutableList()));
     }
 
-    /// <summary>
-    /// Строит реализацию метода Send для OperationLibrary
-    /// </summary>
+    /// <summary>Validates supplied arguments and serialized JSON before dispatching an HTTP call.</summary>
+    /// <param name="libraryClassName">The operation library declaring Send.</param>
+    /// <param name="resultTypeName">The result carried by the returned future.</param>
+    /// <param name="paramsTypeName">The public request parameters.</param>
+    /// <param name="operation">The normalized contract with input constraints.</param>
+    /// <returns>The asynchronous method implementation shared by native and Blueprint callers.</returns>
     private CppAsyncFactoryImplementationNode BuildSendMethodImplementation(
-        string libraryClassName, string resultTypeName, string paramsTypeName)
+        string libraryClassName, string resultTypeName, string paramsTypeName, IrOperation operation)
     {
         var buildCall = new CallExpressionNode(
             new IdentifierExpressionNode(new IdentifierNode("Build")),
@@ -906,16 +942,14 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                 new IdentifierNode("Next")),
             new ExpressionNode[] { parseRef }.ToImmutableList());
 
-        var statements = new List<StatementNode>
-        {
-            new VariableDeclarationStatementNode(
-                new IdentifierNode("RequestBuilder"),
-                new SimpleTypeNode(new IdentifierNode("FValIORequestBuilder")),
-                buildCall),
-            new VariableDeclarationStatementNode(
-                new IdentifierNode("Request"),
-                new SimpleTypeNode(new IdentifierNode("FValIORequest")),
-                requestBuilderBuildCall),
+        var statements = _validation.RequestChecks(operation, HasMultipleParamGroups(operation)).ToList();
+        statements.Add(new VariableDeclarationStatementNode(
+            new IdentifierNode("RequestBuilder"), new SimpleTypeNode(new IdentifierNode("FValIORequestBuilder")), buildCall));
+        statements.Add(new VariableDeclarationStatementNode(
+            new IdentifierNode("Request"), new SimpleTypeNode(new IdentifierNode("FValIORequest")), requestBuilderBuildCall));
+        if (operation.RequestBody is { IsJson: true })
+            statements.Add(UEValidationAstBuilder.SerializationCheck(resultTypeName));
+        statements.AddRange([
             new VariableDeclarationStatementNode(
                 new IdentifierNode("ResponseFuture"),
                 new GenericTypeNode(new IdentifierNode("TFuture"), new TypeNode[] { new SimpleTypeNode(new IdentifierNode("FValIOResponse")) }),
@@ -925,7 +959,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                 new GenericTypeNode(new IdentifierNode("TFuture"), new TypeNode[] { new SimpleTypeNode(new IdentifierNode(resultTypeName)) }),
                 nextCall),
             new ReturnStatementNode(new IdentifierExpressionNode(new IdentifierNode("ResultFuture")))
-        };
+        ]);
 
         return new CppAsyncFactoryImplementationNode(
             className: new IdentifierNode(libraryClassName),
@@ -956,8 +990,6 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         var parseName = _naming.ParseFunctionName(operation.MethodName);
         var resultTypeName = _naming.ResultStructName(operation.MethodName);
         var hasSuccessBody = _resultBuilder.HasSuccessBody(operation);
-        var successBodyType = GetSuccessBodyType(operation);
-
         const string ResponseParamName = "Response";
         var parameters = new List<CppParameterNode>
         {
@@ -970,7 +1002,8 @@ public sealed class UEApiAstBuilder : AstBuilderBase
 
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("Out"),
-            new SimpleTypeNode(new IdentifierNode(resultTypeName))));
+            new SimpleTypeNode(new IdentifierNode(resultTypeName)),
+            new CppListInitializationNode([])));
 
         statements.Add(new ExpressionStatementNode(
             new BinaryExpressionNode(
@@ -986,12 +1019,9 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                 new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)),
                 isAssignment: true)));
 
-        var nonSuccessResponses = UEResultAstBuilder.GetNonSuccessResponses(operation);
-        BlockNode? nonSuccessChain = BuildNonSuccessResponseChain(operation, nonSuccessResponses, ResponseParamName);
-
-        if (hasSuccessBody)
+        var nonSuccessChain = BuildNonSuccessResponseChain(UEResultAstBuilder.GetNonSuccessResponses(operation));
+        if (hasSuccessBody && !string.Equals(operation.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
         {
-            // Some operations explicitly return a DTO on one status and no content on another.
             foreach (var response in operation.Responses.Where(r => r.Type is null && r.StatusCode.StartsWith('2')))
             {
                 if (!int.TryParse(response.StatusCode, out var statusCode))
@@ -1005,87 +1035,16 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             }
 
             var payload = operation.Responses.First(r => r.StatusCode.StartsWith('2') && r.Type is not null);
-            var requiredFields = payload.Type is IrModelReference model && ModelsByName.TryGetValue(model.ModelName, out var dto)
-                ? dto.Properties.Where(p => p.IsRequired && p.Type is not (IrNullableType or IrOptionalType))
-                    .Select(p => UeText(p.OriginalName)).ToImmutableList()
-                : ImmutableList<ExpressionNode>.Empty;
-            var successThenStatements = IsSuccessBodyBinaryOrBytes(operation)
-                ? new List<StatementNode>
-                {
-                    new ExpressionStatementNode(
-                        new BinaryExpressionNode(
-                            new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Out")), new IdentifierNode("SuccessBody")),
-                            BinaryOperator.Assign,
-                            new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)), new IdentifierNode("BodyBytes")),
-                            isAssignment: true))
-                }
-                : new List<StatementNode>
-                {
-                    new VariableDeclarationStatementNode(
-                        new IdentifierNode("Dto"),
-                        new CppQualifiedTypeNode(new GenericTypeNode(new IdentifierNode("TOptional"), [successBodyType]), isConst: true),
-                        new CallExpressionNode(
-                            new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)), new IdentifierNode("GetBodyAs")),
-                            requiredFields,
-                            genericTypeArgument: successBodyType)),
-                    new VariableDeclarationStatementNode(
-                        new IdentifierNode("bDtoIsSet"),
-                        new CppQualifiedTypeNode(new SimpleTypeNode(new IdentifierNode("bool"), isPrimitive: true), isConst: true),
-                        new CallExpressionNode(
-                            new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Dto")), new IdentifierNode("IsSet")),
-                            Array.Empty<ExpressionNode>().ToImmutableList())),
-                    new IfStatementNode(
-                        new IdentifierExpressionNode(new IdentifierNode("bDtoIsSet")),
-                        new BlockNode(new StatementNode[]
-                        {
-                            new ExpressionStatementNode(
-                                new BinaryExpressionNode(
-                                    new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Out")), new IdentifierNode("SuccessBody")),
-                                    BinaryOperator.Assign,
-                                    new CallExpressionNode(
-                                        new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Dto")), new IdentifierNode("GetValue")),
-                                        Array.Empty<ExpressionNode>().ToImmutableList()),
-                                    isAssignment: true))
-                        }.ToImmutableList()),
-                        new BlockNode([
-                            new ExpressionStatementNode(new CallExpressionNode(
-                                new MemberAccessExpressionNode(
-                                    new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Out")), new IdentifierNode("Response")),
-                                    new IdentifierNode("MarkDeserializationError")),
-                                ImmutableList<ExpressionNode>.Empty))
-                        ]))
-                };
-            var bIsSuccessDecl = new VariableDeclarationStatementNode(
-                new IdentifierNode("bIsSuccess"),
-                new CppQualifiedTypeNode(new SimpleTypeNode(new IdentifierNode("bool"), isPrimitive: true), isConst: true),
-                new CallExpressionNode(
-                    new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)), new IdentifierNode("IsSuccess")),
-                    Array.Empty<ExpressionNode>().ToImmutableList()));
-            statements.Add(bIsSuccessDecl);
-
-            if (string.Equals(operation.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
-                successThenStatements.Clear();
-
-            var successCond = new IdentifierExpressionNode(new IdentifierNode("bIsSuccess"));
-
-            if (nonSuccessChain != null)
-            {
-                statements.Add(new IfStatementNode(
-                    successCond,
-                    new BlockNode(successThenStatements.ToImmutableList()),
-                    nonSuccessChain));
-            }
-            else
-            {
-                statements.Add(new IfStatementNode(
-                    successCond,
-                    new BlockNode(successThenStatements.ToImmutableList())));
-            }
+            var success = new CallExpressionNode(new MemberAccessExpressionNode(
+                new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)), new IdentifierNode("IsSuccess")));
+            statements.Add(new IfStatementNode(success, _validation.ReadBody(payload, "SuccessBody")));
         }
-        else if (nonSuccessChain != null)
+        if (nonSuccessChain != null && !string.Equals(operation.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
         {
-            foreach (var s in nonSuccessChain.Statements)
-                statements.Add(s);
+            var status = new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)),
+                new IdentifierNode("StatusCode"));
+            statements.Add(new IfStatementNode(new BinaryExpressionNode(status, BinaryOperator.GreaterThanOrEqual,
+                new LiteralExpressionNode(300, LiteralKind.Number)), nonSuccessChain));
         }
 
         statements.Add(new ReturnStatementNode(new IdentifierExpressionNode(new IdentifierNode("Out"))));
@@ -1198,97 +1157,37 @@ public sealed class UEApiAstBuilder : AstBuilderBase
 
     // ===== Helper methods =====
 
-    /// <summary>
-    /// Строит цепочку if (Response.StatusCode == X) / else if / else для не-успешных ответов.
-    /// Возвращает BlockNode с одним StatementNode (IfStatement цепочка).
-    /// </summary>
-    private BlockNode? BuildNonSuccessResponseChain(IrOperation operation, IReadOnlyList<IrResponse> nonSuccessResponses, string responseParamName = "Response")
+    /// <summary>Dispatches HTTP errors to exact codes before a range or default schema.</summary>
+    /// <param name="responses">The non-success declarations from the operation.</param>
+    /// <returns>The ordered error branches, or null when no error schema matches.</returns>
+    private BlockNode? BuildNonSuccessResponseChain(IReadOnlyList<IrResponse> responses)
     {
-        if (nonSuccessResponses.Count == 0) return null;
-
-        var responsesOrdered = nonSuccessResponses
-            .OrderBy(r => r.StatusCode == "default" ? 1 : 0)
-            .ThenBy(r => r.StatusCode)
-            .ToList();
-
-        AstNode? chain = null;
-        for (var i = responsesOrdered.Count - 1; i >= 0; i--)
+        BlockNode? chain = null;
+        var status = new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Response")),
+            new IdentifierNode("StatusCode"));
+        foreach (var response in responses.OrderByDescending(r => r.StatusCode == "default" ? 2 :
+                     r.StatusCode.EndsWith("XX", StringComparison.OrdinalIgnoreCase) ? 1 : 0))
         {
-            var r = responsesOrdered[i];
-            var bodyBlock = BuildBodyBlockForResponse(r, responseParamName);
-            if (r.StatusCode == "default")
+            var body = _validation.ReadBody(response, _naming.ResultBodyFieldName(response.StatusCode));
+            if (response.StatusCode == "default")
             {
-                chain = bodyBlock;
+                chain = body;
+                continue;
             }
-            else
+
+            ExpressionNode code = status;
+            var text = response.StatusCode;
+            if (text.Length == 3 && text.EndsWith("XX", StringComparison.OrdinalIgnoreCase))
             {
-                if (!int.TryParse(r.StatusCode, out var statusCode))
-                    continue;
-                var cond = new BinaryExpressionNode(
-                    new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(responseParamName)), new IdentifierNode("StatusCode")),
-                    BinaryOperator.Equal,
-                    new LiteralExpressionNode(statusCode, LiteralKind.Number));
-                var elseBlock = chain != null
-                    ? (chain is BlockNode bn ? bn : new BlockNode(new StatementNode[] { (StatementNode)chain }.ToImmutableList()))
-                    : null;
-                chain = new IfStatementNode(cond, bodyBlock, elseBlock);
+                code = new BinaryExpressionNode(status, BinaryOperator.Divide, new LiteralExpressionNode(100, LiteralKind.Number));
+                text = text[..1];
             }
+            if (!int.TryParse(text, out var expected))
+                continue;
+            var condition = new BinaryExpressionNode(code, BinaryOperator.Equal, new LiteralExpressionNode(expected, LiteralKind.Number));
+            chain = new BlockNode([new IfStatementNode(condition, body, chain)]);
         }
-
-        if (chain == null) return null;
-        return chain is BlockNode blk ? blk : new BlockNode(new StatementNode[] { (StatementNode)chain }.ToImmutableList());
-    }
-
-    /// <summary>
-    /// Строит блок для одного не-успешного ответа: Response.GetBodyAs&lt;Type&gt;() и присваивание в Out.Body{StatusCode}.
-    /// </summary>
-    private BlockNode BuildBodyBlockForResponse(IrResponse response, string responseParamName = "Response")
-    {
-        var fieldName = _naming.ResultBodyFieldName(response.StatusCode);
-
-        if (response.Type is { } responseType)
-        {
-            var type = _typeMapper.MapType(responseType);
-            var varName = $"{_naming.ResultBodyFieldName(response.StatusCode)}Opt";
-            var statements = new List<StatementNode>
-            {
-                new VariableDeclarationStatementNode(
-                    new IdentifierNode(varName),
-                    new CppQualifiedTypeNode(new GenericTypeNode(new IdentifierNode("TOptional"), [type]), isConst: true),
-                    new CallExpressionNode(
-                        new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(responseParamName)), new IdentifierNode("GetBodyAs")),
-                        Array.Empty<ExpressionNode>().ToImmutableList(),
-                        genericTypeArgument: type)),
-                new IfStatementNode(
-                    new CallExpressionNode(
-                        new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(varName)), new IdentifierNode("IsSet")),
-                        Array.Empty<ExpressionNode>().ToImmutableList()),
-                    new BlockNode(new StatementNode[]
-                    {
-                        new ExpressionStatementNode(
-                            new BinaryExpressionNode(
-                                new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Out")), new IdentifierNode(fieldName)),
-                                BinaryOperator.Assign,
-                                new CallExpressionNode(
-                                    new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(varName)), new IdentifierNode("GetValue")),
-                                    Array.Empty<ExpressionNode>().ToImmutableList()),
-                                isAssignment: true))
-                    }.ToImmutableList()))
-            };
-            return new BlockNode(statements.ToImmutableList());
-        }
-        else
-        {
-            var assign = new ExpressionStatementNode(
-                new BinaryExpressionNode(
-                    new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Out")), new IdentifierNode(fieldName)),
-                    BinaryOperator.Assign,
-                    new CallExpressionNode(
-                        new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(responseParamName)), new IdentifierNode("GetBodyAsString")),
-                        Array.Empty<ExpressionNode>().ToImmutableList()),
-                    isAssignment: true));
-            return new BlockNode(new StatementNode[] { assign }.ToImmutableList());
-        }
+        return chain;
     }
 
     /// <summary>
@@ -1297,30 +1196,6 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     private bool IsQueryParamEnum(IrParameter param)
     {
         return param.Type is IrModelReference modelRef && _typeMapper.IsEnumReference(modelRef.ModelName);
-    }
-
-    /// <summary>
-    /// Проверяет, является ли SuccessBody бинарным/файловым (TArray&lt;uint8&gt;).
-    /// В этом случае используем Response.BodyBytes вместо GetBodyAs.
-    /// </summary>
-    private static bool IsSuccessBodyBinaryOrBytes(IrOperation operation)
-    {
-        var successResponse = operation.Responses.FirstOrDefault(r =>
-            r.StatusCode.StartsWith('2') && r.Type != null);
-        if (successResponse?.Type is not IrPrimitiveType prim)
-            return false;
-        return prim.PrimitiveKind is IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File;
-    }
-
-    /// <summary>Maps the first success payload as a C++ type for response deserialization.</summary>
-    /// <param name="operation">The operation with the declared response payloads.</param>
-    private TypeNode GetSuccessBodyType(IrOperation operation)
-    {
-        var successResponse = operation.Responses.FirstOrDefault(response =>
-            response.StatusCode.StartsWith('2') && response.Type is not null);
-        return successResponse?.Type is { } type
-            ? _typeMapper.MapType(type)
-            : new SimpleTypeNode(new IdentifierNode("void"), isPrimitive: true);
     }
 
     private bool HasMultipleParamGroups(IrOperation operation)

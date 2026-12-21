@@ -1,0 +1,208 @@
+/**
+ * @file listNotes.query.ts
+ * @module endpoints/listNotes
+ * @description TanStack Query (React) hooks for the listNotes operation.
+ * @generated
+ * Do not edit by hand — regenerate via ValIO.
+ */
+
+import { useInfiniteQuery, useQuery, useIsFetching } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
+import type { QueryFunctionContext } from "@tanstack/react-query";
+import type { UseQueryOptions } from "@tanstack/react-query";
+import type { UseInfiniteQueryOptions } from "@tanstack/react-query";
+import type { UseQueryResult } from "@tanstack/react-query";
+import type { UseInfiniteQueryResult } from "@tanstack/react-query";
+import type { InfiniteData } from "@tanstack/react-query";
+import { listNotes } from "./listNotes.axios";
+import { unwrapValioResult } from "#api/valio";
+import { getListNotesQueryKey, getListNotesInfiniteQueryKey } from "./listNotes.query-keys";
+import type { ListNotesParams } from "./listNotes.params";
+import type { ListNotesResults } from "./listNotes.results";
+import type { AxiosRequestConfig } from "axios";
+
+export interface GetListNotesQueryOptionsParams<TData = ListNotesQueryResult> {
+    /**
+     * @optional
+     */
+    query?: Partial<UseQueryOptions<ListNotesQueryResult, Error, TData, readonly unknown[]>>;
+    /**
+     * @optional
+     */
+    request?: AxiosRequestConfig;
+}
+
+export interface GetListNotesInfiniteQueryOptionsParams<TData = InfiniteData<ListNotesQueryResult>> {
+    /**
+     * @optional
+     */
+    query?: Partial<UseInfiniteQueryOptions<ListNotesQueryResult, Error, TData, readonly unknown[], number>>;
+    /**
+     * @optional
+     */
+    request?: AxiosRequestConfig;
+    /**
+     * Maps the page parameter to this operation's query fields. Other query fields and route parameters are preserved.
+     * @optional
+     */
+    getPageQuery?: (pageParam: number) => Partial<ListNotesParams>;
+}
+
+export type GetListNotesQueryOptionsResult<TData = ListNotesQueryResult> = UseQueryOptions<ListNotesQueryResult, Error, TData, readonly unknown[]>;
+
+export type GetListNotesInfiniteQueryOptionsResult<TData = InfiniteData<ListNotesQueryResult>> = UseInfiniteQueryOptions<ListNotesQueryResult, Error, TData, readonly unknown[], number>;
+
+/**
+ * @description Options for useInfiniteQuery.
+ * @function
+ * @param {ListNotesParams} params
+ * @param {GetListNotesInfiniteQueryOptionsParams<TData>} [options]
+ * @returns {GetListNotesInfiniteQueryOptionsResult<TData>}
+ */
+export const getListNotesInfiniteQueryOptions = <TData = InfiniteData<ListNotesQueryResult>>(
+    params: ListNotesParams,
+    options?: GetListNotesInfiniteQueryOptionsParams<TData>
+): GetListNotesInfiniteQueryOptionsResult<TData> => {
+    const queryKey: readonly unknown[] = (options?.query?.queryKey ?? getListNotesInfiniteQueryKey(params));
+    const result: GetListNotesInfiniteQueryOptionsResult<TData> = {
+        ...options?.query,
+        queryKey: queryKey,
+        queryFn: (context: QueryFunctionContext<readonly unknown[], number>) => listNotes(
+            (options?.getPageQuery ? { ...params, ...options.getPageQuery(context.pageParam) } : params),
+            options?.request,
+            context.signal
+        ).then(unwrapValioResult),
+        initialPageParam: (options?.query?.initialPageParam ?? 0),
+        getNextPageParam: (options?.query?.getNextPageParam ?? (() => null))
+    };
+    return result;
+};
+
+/**
+ * @description Options for useQuery.
+ * @function
+ * @param {ListNotesParams} params
+ * @param {GetListNotesQueryOptionsParams<TData>} [options]
+ * @returns {GetListNotesQueryOptionsResult<TData>}
+ */
+export const getListNotesQueryOptions = <TData = ListNotesQueryResult>(
+    params: ListNotesParams,
+    options?: GetListNotesQueryOptionsParams<TData>
+): GetListNotesQueryOptionsResult<TData> => {
+    const queryKey: readonly unknown[] = (options?.query?.queryKey ?? getListNotesQueryKey(params));
+    const result: GetListNotesQueryOptionsResult<TData> = {
+        ...options?.query,
+        queryKey: queryKey,
+        queryFn: (context: QueryFunctionContext<readonly unknown[]>) => listNotes(
+            params,
+            options?.request,
+            context.signal
+        ).then(unwrapValioResult)
+    };
+    return result;
+};
+
+/**
+ * Body of a successful (2xx) listNotes response: the client result after unwrapValioResult, which throws on failures.
+ */
+export type ListNotesQueryResult = Extract<ListNotesResults, { isSuccessful: true }>["body"];
+
+export type ListNotesQueryError = Error;
+
+/**
+ * @description Fetches and caches data.
+ * @function
+ * @param {ListNotesParams} params
+ * @param {GetListNotesQueryOptionsParams<TData>} [options]
+ * @param {QueryClient} [queryClient]
+ * @returns {UseQueryResult<TData, Error>}
+ */
+export const useListNotes = <TData = ListNotesQueryResult>(
+    params: ListNotesParams,
+    options?: GetListNotesQueryOptionsParams<TData>,
+    queryClient?: QueryClient
+): UseQueryResult<TData, Error> => {
+    const queryOptions: GetListNotesQueryOptionsResult<TData> = getListNotesQueryOptions(
+        params,
+        options
+    );
+    return useQuery(
+        queryOptions,
+        queryClient
+    );
+};
+
+/**
+ * @description Fetches paginated data.
+ * @function
+ * @param {ListNotesParams} params
+ * @param {GetListNotesInfiniteQueryOptionsParams<TData>} [options]
+ * @param {QueryClient} [queryClient]
+ * @returns {UseInfiniteQueryResult<TData, Error>}
+ */
+export const useListNotesInfinite = <TData = InfiniteData<ListNotesQueryResult>>(
+    params: ListNotesParams,
+    options?: GetListNotesInfiniteQueryOptionsParams<TData>,
+    queryClient?: QueryClient
+): UseInfiniteQueryResult<TData, Error> => {
+    const queryOptions: GetListNotesInfiniteQueryOptionsResult<TData> = getListNotesInfiniteQueryOptions(
+        params,
+        options
+    );
+    return useInfiniteQuery(
+        queryOptions,
+        queryClient
+    );
+};
+
+/**
+ * @description Prefetches data into cache.
+ * @function
+ * @async
+ * @param {QueryClient} queryClient
+ * @param {ListNotesParams} params
+ * @param {GetListNotesQueryOptionsParams<TData>} [options]
+ * @returns {Promise<QueryClient>}
+ */
+export const prefetchListNotesQuery = async <TData = ListNotesQueryResult>(
+    queryClient: QueryClient,
+    params: ListNotesParams,
+    options?: GetListNotesQueryOptionsParams<TData>
+): Promise<QueryClient> => {
+    const queryOptions: GetListNotesQueryOptionsResult<TData> = getListNotesQueryOptions(
+        params,
+        options
+    );
+    await queryClient.prefetchQuery(queryOptions);
+    return queryClient;
+};
+
+/**
+ * @description Prefetches infinite query data.
+ * @function
+ * @async
+ * @param {QueryClient} queryClient
+ * @param {ListNotesParams} params
+ * @param {GetListNotesInfiniteQueryOptionsParams<TData>} [options]
+ * @returns {Promise<QueryClient>}
+ */
+export const prefetchListNotesInfiniteQuery = async <TData = InfiniteData<ListNotesQueryResult>>(
+    queryClient: QueryClient,
+    params: ListNotesParams,
+    options?: GetListNotesInfiniteQueryOptionsParams<TData>
+): Promise<QueryClient> => {
+    const queryOptions: GetListNotesInfiniteQueryOptionsResult<TData> = getListNotesInfiniteQueryOptions(
+        params,
+        options
+    );
+    await queryClient.prefetchInfiniteQuery(queryOptions);
+    return queryClient;
+};
+
+/**
+ * @description Returns true if this query is currently fetching.
+ * @function
+ * @param {ListNotesParams} params
+ * @returns {number}
+ */
+export const useIsFetchingListNotes = (params: ListNotesParams): number => useIsFetching({ queryKey: getListNotesQueryKey(params) });

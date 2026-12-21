@@ -19,6 +19,9 @@ internal sealed class TypeBoxValidationStrategy : IClientValidationStrategy
         _builder = builder;
     }
 
+    /// <inheritdoc />
+    public bool DetailedValidation { get; init; }
+
     public bool IsEnabled => true;
 
     /// <summary>TypeBox inlines literal rule values (like its model schemas), so no constants object is imported.</summary>

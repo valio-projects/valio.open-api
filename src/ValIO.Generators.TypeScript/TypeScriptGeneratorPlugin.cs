@@ -47,6 +47,7 @@ public sealed class TypeScriptGeneratorPlugin : IGeneratorPlugin
             // Shared cache keys/tags — emitted before the transports and framework adapters that import them.
             new TypeScriptQueryKeysStep(namingConverter, nodeRenderers),
             new TypeScriptResponseParseRuntimeStep(),
+            new TypeScriptValidationRuntimeStep(),
             new FetchClientStep(namingConverter, nodeRenderers),
             new AxiosClientStep(namingConverter, nodeRenderers),
             new KyClientStep(namingConverter, nodeRenderers),

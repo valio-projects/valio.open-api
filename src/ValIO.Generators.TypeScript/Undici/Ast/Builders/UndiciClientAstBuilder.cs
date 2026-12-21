@@ -93,6 +93,7 @@ public sealed class UndiciClientAstBuilder : AstBuilderBase
             kind: ImportKind.Named));
 
         // Runtime-импорты библиотеки (z / v / Type / Value) — зависят от генерируемых выражений.
+        imports.AddRange(TypeScriptClientValidation.Imports(_validation, fileOrganization, operation));
         imports.AddRange(_validation.RuntimeImports(
             ClientInlineConstructedTypes(operation),
             hasParams: operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0,
@@ -118,8 +119,9 @@ public sealed class UndiciClientAstBuilder : AstBuilderBase
 
         if (_validation.IsEnabled)
         {
-            // Схемы параметров (route/query) импортируются из {op}.params.schema.ts.
-            AddParamsSchemaImports(imports, operation, operationFileName);
+            var schemas = TypeScriptParamsSchemasAstBuilder.SchemaNames(operation, _namingConverter.ToPascalCase(operation.MethodName));
+            if (schemas.Count > 0)
+                imports.Add(new ImportNode(schemas, $"./{operationFileName}.params.schema"));
 
             // Model-схемы тела/голых-ответов (рекурсивно). Члены union/array constructed-ответов
             // импортируются файлом {op}.results.schemas.ts.
@@ -147,21 +149,6 @@ public sealed class UndiciClientAstBuilder : AstBuilderBase
             imports.Add(uuidImport);
 
         return imports.ToImmutable();
-    }
-
-    private void AddParamsSchemaImports(ImmutableList<ImportNode>.Builder imports, IrOperation operation, string operationFileName)
-    {
-        var opName = _namingConverter.ToPascalCase(operation.MethodName);
-        var names = new List<IdentifierNode>();
-        if (operation.PathParameters.Count > 0)
-            names.Add(new IdentifierNode($"{opName}RouteParamsSchema"));
-        if (operation.QueryParameters.Count > 0)
-            names.Add(new IdentifierNode($"{opName}QueryParamsSchema"));
-        if (names.Count > 0)
-            imports.Add(new ImportNode(
-                items: names.ToImmutableList(),
-                from: $"./{operationFileName}.params.schema",
-                kind: ImportKind.Named));
     }
 
     private static IReadOnlyCollection<IrType> ClientInlineConstructedTypes(IrOperation operation) =>
@@ -220,7 +207,7 @@ public sealed class UndiciClientAstBuilder : AstBuilderBase
         var sources = TypeScriptParameterSources.Create(operation);
 
         if (_validation.IsEnabled)
-            AddValidationParsingStatements(operation, sources, statements);
+            TypeScriptClientValidation.AddRequest(_validation, operation, _namingConverter.ToPascalCase(operation.MethodName), sources, statements);
 
         if (operation.RequestBody is { IsForm: true } requestBody && sources.BodySource != null)
         {
@@ -274,61 +261,6 @@ public sealed class UndiciClientAstBuilder : AstBuilderBase
         statements.Add(BuildFallbackResult(operation));
 
         return new BlockNode(statements.ToImmutableList());
-    }
-
-    /// <summary>Validates present parameter groups while preserving optional request-body absence.</summary>
-    /// <param name="operation">The operation whose request is generated.</param>
-    /// <param name="sources">The current raw or validated parameter group expressions.</param>
-    /// <param name="statements">The endpoint statements receiving validation or request construction.</param>
-    private void AddValidationParsingStatements(
-        IrOperation operation,
-        TypeScriptParameterSources sources,
-        List<StatementNode> statements)
-    {
-        var opName = _namingConverter.ToPascalCase(operation.MethodName);
-
-        if (operation.PathParameters.Count > 0 && sources.RouteSource != null)
-        {
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedRoute"),
-                type: null,
-                initializer: _validation.ValidateNamed($"{opName}RouteParamsSchema", sources.RouteSource)));
-            sources.RouteSource = Id("parsedRoute");
-        }
-
-        if (operation.QueryParameters.Count > 0 && sources.QuerySource != null)
-        {
-            var queryInput = sources.QuerySourceMayBeUndefined
-                ? new BinaryExpressionNode(sources.QuerySource, BinaryOperator.NullishCoalescing, EmptyObject())
-                : sources.QuerySource;
-
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedQuery"),
-                type: null,
-                initializer: _validation.ValidateNamed($"{opName}QueryParamsSchema", queryInput)));
-            sources.QuerySource = Id("parsedQuery");
-            sources.QuerySourceMayBeUndefined = false;
-        }
-
-        // Тело запроса валидируется схемой выбранной библиотеки (модель/union/array/...) — inline.
-        if (operation.RequestBody != null
-            && Validation.ValidationTypes.IsValidatable(operation.RequestBody.Type)
-            && sources.BodySource != null)
-        {
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedBody"),
-                type: null,
-                initializer: sources.BodySourceMayBeUndefined
-                    ? new ConditionalExpressionNode(
-                        new BinaryExpressionNode(sources.BodySource, BinaryOperator.NotEqual, Id("undefined")),
-                        _validation.Validate(operation.RequestBody.Type, sources.BodySource),
-                        Id("undefined"))
-                    : _validation.Validate(operation.RequestBody.Type, sources.BodySource)));
-            sources.BodySource = Id("parsedBody");
-        }
-
-        if (statements.Count > 0)
-            statements.Add(new BlankLineStatementNode());
     }
 
     /// <summary>Builds transport options from validated values and original wire names.</summary>
@@ -475,11 +407,10 @@ public sealed class UndiciClientAstBuilder : AstBuilderBase
             return Id("undefined");
         if (!_validation.IsEnabled || !Validation.ValidationTypes.IsValidatable(response.Type!))
             return responseData;
-        if (response.Type is IrModelReference modelRef)
-            return _validation.ValidateNamed($"{modelRef.ModelName}Schema", responseData);
-        return _validation.ValidateNamed(
-            Validation.ClientResponseSchemas.ResultSchemaName(_namingConverter, operation.MethodName, response.StatusCode),
-            responseData);
+        var schema = response.Type is IrModelReference modelRef
+            ? $"{modelRef.ModelName}Schema"
+            : Validation.ClientResponseSchemas.ResultSchemaName(_namingConverter, operation.MethodName, response.StatusCode);
+        return TypeScriptClientValidation.Response(_validation, operation, schema, responseData, Member(Id("response"), "statusCode"));
     }
 
     private string BuildSchemaImportPath(string modelName, FileOrganization fileOrganization)

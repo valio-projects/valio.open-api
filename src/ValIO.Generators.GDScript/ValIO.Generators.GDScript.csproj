@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>true</IsPackable>
+    <PackageId>ValIO.Generators.GDScript</PackageId>
+    <Description>Godot 4 GDScript models and HTTPRequest clients generated from ValIO IR.</Description>
+    <PackageTags>valio;openapi;gdscript;godot;codegen</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\ValIO.Core\ValIO.Core.csproj" />
+  </ItemGroup>
+</Project>

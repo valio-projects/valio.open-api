@@ -2,6 +2,8 @@ using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Plugins;
 using ValIO.Generators.TypeScript.Ast.Nodes;
 using ValIO.Generators.TypeScript.Angular.Ast.Nodes;
+using ValIO.Generators.TypeScript.Options;
+using ValIO.Generators.TypeScript.Validation;
 
 namespace ValIO.Generators.TypeScript.Steps;
 
@@ -23,6 +25,8 @@ internal static class TypeScriptModuleFiles
     /// <param name="renderer">The printer configured for the module's syntax.</param>
     internal static void Emit(GenerationContext context, string path, SourceFileNode module, Func<SourceFileNode, string> renderer)
     {
+        if (ZodJsonValue.Enabled(context.PluginOptions as TypeScriptGenerationOptions))
+            module = ZodJsonValue.Bind(module, path);
         var exports = module.Declarations.Select(declaration => declaration switch
         {
             FunctionDeclarationNode { IsExported: true } or VariableDeclarationNode { IsExported: true } or EnumDeclarationNode

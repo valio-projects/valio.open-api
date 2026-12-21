@@ -60,18 +60,18 @@ public sealed class TanStackCursorPaginationAstBuilder
     }
 
     /// <summary>Reads the next opaque cursor from a successful response and safely terminates observer pagination for repeated tokens.</summary>
-    /// <param name="dataType">The generated discriminated response type of each page.</param>
+    /// <param name="dataType">The envelope or projected body type of each page.</param>
     /// <param name="validate">Whether the callback runs inside the request boundary and rejects malformed or repeated cursors.</param>
+    /// <param name="unwrapped">Whether the observer receives a successful body directly.</param>
     /// <returns>The framework's getNextPageParam callback with string-or-undefined page parameters.</returns>
-    public ExpressionNode BuildNextPageParam(TypeNode dataType, bool validate = false)
+    public ExpressionNode BuildNextPageParam(TypeNode dataType, bool validate = false, bool unwrapped = false)
     {
         var pageType = TanStackQueryTypeBuilder.Optional(TanStackQueryTypeBuilder.SimpleType("string", isPrimitive: true));
-        var body = Member(Id("lastPage"), "body");
-        var statements = new List<StatementNode>
-        {
-            StopIf(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(Id("lastPage"), "isSuccessful"))),
-            StopIf(new UnaryExpressionNode(UnaryOperator.LogicalNot, body))
-        };
+        ExpressionNode body = unwrapped ? Id("lastPage") : Member(Id("lastPage"), "body");
+        var statements = new List<StatementNode>();
+        if (!unwrapped)
+            statements.Add(StopIf(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(Id("lastPage"), "isSuccessful"))));
+        statements.Add(StopIf(new UnaryExpressionNode(UnaryOperator.LogicalNot, body)));
         if (_policy.HasMorePath is { Length: > 0 })
             statements.Add(StopIf(new BinaryExpressionNode(Path(body, _policy.HasMorePath), BinaryOperator.NotEqual, Bool(true))));
         statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("cursor"), type: null, initializer: Path(body, _policy.NextCursorPath)));

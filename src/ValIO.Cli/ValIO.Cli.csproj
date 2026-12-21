@@ -13,7 +13,7 @@
         <PackAsTool>true</PackAsTool>
         <ToolCommandName>valio</ToolCommandName>
         <PackageId>ValIO.Cli</PackageId>
-        <Description>OpenAPI 3.x to type-safe HTTP clients, models and validation schemas for TypeScript, C#, Java, Kotlin, Python, PHP, C++, Swift, Rust, Ruby, F#, Dart. CLI for the ValIO code generator.</Description>
+        <Description>OpenAPI 3.x to type-safe HTTP clients, models and validation schemas for TypeScript, C#, Java, Kotlin, Python, PHP, C++, Swift, Rust, Ruby, F#, Dart and Godot GDScript. CLI for the ValIO code generator.</Description>
         <PackageTags>openapi;swagger;codegen;cli;dotnet-tool;typescript;csharp</PackageTags>
         <!-- Tool packages don't support separate symbol packages -->
         <IncludeSymbols>false</IncludeSymbols>

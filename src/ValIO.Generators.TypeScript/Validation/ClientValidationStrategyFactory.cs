@@ -11,18 +11,22 @@ namespace ValIO.Generators.TypeScript.Validation;
 /// </summary>
 internal static class ClientValidationStrategyFactory
 {
+    /// <summary>Configures a schema library and its optional client diagnostics.</summary>
+    /// <param name="options">The current TypeScript configuration.</param>
+    /// <returns>The configured strategy or a no-op strategy.</returns>
     public static IClientValidationStrategy Create(TypeScriptGenerationOptions? options) =>
         options?.ValidationLibrary switch
         {
             TypeScriptOptionIds.Validation.Zod3 =>
-                new ZodValidationStrategy(new ZodSchemaExpressionBuilder(options.UuidFormat), "zod"),
+                new ZodValidationStrategy(new ZodSchemaExpressionBuilder(options.UuidFormat, detailedValidation: options.DetailedValidation), "zod")
+                    { DetailedValidation = options.DetailedValidation },
             TypeScriptOptionIds.Validation.Zod4 =>
-                new ZodValidationStrategy(new ZodSchemaExpressionBuilder(options.UuidFormat, options.ExactJsonNumbers),
-                    "zod/v4", options.ExactJsonNumbers),
+                new ZodValidationStrategy(new ZodSchemaExpressionBuilder(options.UuidFormat, options.ExactJsonNumbers, options.DetailedValidation),
+                    "zod/v4", options.ExactJsonNumbers) { DetailedValidation = options.DetailedValidation },
             TypeScriptOptionIds.Validation.Valibot =>
-                new ValibotValidationStrategy(new ValibotAstBuilder(options.UuidFormat)),
+                new ValibotValidationStrategy(new ValibotAstBuilder(options.UuidFormat)) { DetailedValidation = options.DetailedValidation },
             TypeScriptOptionIds.Validation.TypeBox =>
-                new TypeBoxValidationStrategy(new TypeBoxAstBuilder(options.UuidFormat)),
+                new TypeBoxValidationStrategy(new TypeBoxAstBuilder(options.UuidFormat)) { DetailedValidation = options.DetailedValidation },
             _ => NoneValidationStrategy.Instance
         };
 }

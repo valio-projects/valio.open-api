@@ -1,0 +1,77 @@
+/**
+ * @file archiveNote.query.ts
+ * @module endpoints/archiveNote
+ * @description TanStack Query (React) hooks for the archiveNote operation.
+ * @generated
+ * Do not edit by hand — regenerate via ValIO.
+ */
+
+import { useMutation, useIsMutating } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
+import type { UseMutationOptions } from "@tanstack/react-query";
+import type { UseMutationResult } from "@tanstack/react-query";
+import type { MutationFunctionContext } from "@tanstack/react-query";
+import { archiveNote } from "./archiveNote.axios";
+import type { ArchiveNoteParams } from "./archiveNote.params";
+import type { AxiosRequestConfig } from "axios";
+
+export interface GetArchiveNoteMutationOptionsParams {
+    /**
+     * @optional
+     */
+    mutation?: UseMutationOptions<void, Error, ArchiveNoteParams>;
+    /**
+     * @optional
+     */
+    request?: AxiosRequestConfig;
+}
+
+export type GetArchiveNoteMutationOptionsResult = UseMutationOptions<void, Error, ArchiveNoteParams>;
+
+/**
+ * @description Options for useMutation.
+ * @function
+ * @param {GetArchiveNoteMutationOptionsParams} [options]
+ * @returns {GetArchiveNoteMutationOptionsResult}
+ */
+export const getArchiveNoteMutationOptions = (options?: GetArchiveNoteMutationOptionsParams): GetArchiveNoteMutationOptionsResult => {
+    const requestOptions: AxiosRequestConfig | undefined = (options ?? {}).request;
+    const result: GetArchiveNoteMutationOptionsResult = {
+        ...options?.mutation,
+        mutationKey: ["archiveNote"],
+        mutationFn: (variables: ArchiveNoteParams, _context: MutationFunctionContext) => archiveNote(
+            variables,
+            requestOptions
+        )
+    };
+    return result;
+};
+
+export type ArchiveNoteMutationResult = void;
+
+export type ArchiveNoteMutationError = Error;
+
+/**
+ * @description Mutation hook.
+ * @function
+ * @param {GetArchiveNoteMutationOptionsParams} [options]
+ * @param {QueryClient} [queryClient]
+ * @returns {UseMutationResult<void, Error, ArchiveNoteParams>}
+ */
+export const useArchiveNote = (
+    options?: GetArchiveNoteMutationOptionsParams,
+    queryClient?: QueryClient
+): UseMutationResult<void, Error, ArchiveNoteParams> => {
+    const mutationOptions: GetArchiveNoteMutationOptionsResult = getArchiveNoteMutationOptions(options);
+    return useMutation(
+        mutationOptions,
+        queryClient
+    );
+};
+
+/**
+ * @description Returns true if this mutation is in progress.
+ * @function
+ * @returns {number}
+ */
+export const useIsMutatingArchiveNote = (): number => useIsMutating({ mutationKey: ["archiveNote"] });

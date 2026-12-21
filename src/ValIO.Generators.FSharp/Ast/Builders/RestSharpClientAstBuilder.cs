@@ -6,6 +6,7 @@ using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
+using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Generators.FSharp.Ast.Nodes;
 
@@ -91,7 +92,7 @@ public sealed class RestSharpClientAstBuilder(INamingConverter namingConverter, 
         TypeNode returnType = new GenericTypeNode(new IdentifierNode("Task"), [payload]);
 
         var resultType = successResponse?.Type is null ? null : payload;
-        var body = BuildFunctionBody(op, resultType);
+        var body = BuildFunctionBody(op, methodName, resultType);
 
         return new FSharpFunctionNode(
             new IdentifierNode(methodName),
@@ -103,9 +104,10 @@ public sealed class RestSharpClientAstBuilder(INamingConverter namingConverter, 
 
     /// <summary>Builds request construction and typed asynchronous response handling.</summary>
     /// <param name="op">The operation whose parameters retain their original wire names.</param>
+    /// <param name="methodName">The emitted operation name used in diagnostics.</param>
     /// <param name="responseType">The selected success type, or null for bodyless operations.</param>
     /// <returns>The AST for the RestSharp computation.</returns>
-    private BlockNode BuildFunctionBody(IrOperation op, TypeNode? responseType)
+    private BlockNode BuildFunctionBody(IrOperation op, string methodName, TypeNode? responseType)
     {
         var cancellation = Ref("cancellationToken");
         var verifyCancellation = new ExpressionStatementNode(Call(Member(cancellation, "ThrowIfCancellationRequested")));
@@ -114,8 +116,18 @@ public sealed class RestSharpClientAstBuilder(INamingConverter namingConverter, 
         var statements = new List<StatementNode>
         {
             verifyCancellation,
-            new VariableDeclarationStatementNode(new("req"), initializer: route),
+            RequireArgument("client", "client", $"{methodName} requires a RestClient."),
         };
+        foreach (var parameter in op.PathParameters.Concat(op.QueryParameters).Concat(op.HeaderParameters))
+        {
+            if (parameter.IsRequired && NeedsNullGuard(parameter.Type))
+                statements.Add(RequireArgument(ParameterName(parameter), parameter.OriginalName,
+                    $"{methodName} requires a non-null request parameter."));
+        }
+        if (op.RequestBody is { IsRequired: true } body && NeedsNullGuard(body.Type))
+            statements.Add(RequireArgument("body", "body", $"{methodName} requires a non-null request body."));
+
+        statements.Add(new VariableDeclarationStatementNode(new("req"), initializer: route));
         foreach (var parameter in op.PathParameters)
             statements.Add(WriteParameter("AddUrlSegment", parameter, Ref(ParameterName(parameter))));
 
@@ -134,13 +146,23 @@ public sealed class RestSharpClientAstBuilder(INamingConverter namingConverter, 
 
         var response = Ref("response");
         var status = Member(response, "StatusCode");
-        var message = new InterpolatedStringExpressionNode([
-            Text("HTTP "), Apply("int", status), Text(": "), Member(response, "Content"),
-        ]);
-        var failure = Call(Ref("System.Net.Http.HttpRequestException"), message,
-            Member(response, "ErrorException"), Call(Ref("Nullable"), status));
-        var unsuccessful = new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "IsSuccessful"));
-        statements.Add(new IfStatementNode(unsuccessful, new BlockNode([new ThrowStatementNode(failure)])));
+        var httpError = Ref("System.Net.Http.HttpRequestException");
+        var statusCode = Apply("int", status);
+        statements.Add(RejectIf(new BinaryExpressionNode(Member(response, "ResponseStatus"), BinaryOperator.Equal,
+            Member(Ref("ResponseStatus"), "TimedOut")), Call(httpError, Text($"{methodName} timed out."))));
+        statements.Add(RejectIf(new BinaryExpressionNode(statusCode, BinaryOperator.Equal, new LiteralExpressionNode(0, LiteralKind.Number)),
+            Call(httpError, Text($"{methodName} failed before receiving an HTTP status."))));
+        // RestSharp also marks a failed deserialization as unsuccessful. Preserve HTTP status without copying content or parser errors.
+        var noInnerError = new LiteralExpressionNode(null, LiteralKind.Null);
+        var knownStatus = Call(Ref("Nullable"), status);
+        var message = new InterpolatedStringExpressionNode([Text($"{methodName} failed with HTTP "), statusCode, Text(".")]);
+        statements.Add(RejectIf(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "IsSuccessStatusCode")),
+            Call(httpError, message, noInnerError, knownStatus)));
+        var processingError = Call(httpError, Text($"{methodName} could not process the HTTP response."), noInnerError, knownStatus);
+        if (responseType is not null)
+            statements.Add(RejectIf(new BinaryExpressionNode(Member(response, "ErrorException"), BinaryOperator.NotEqual, noInnerError),
+                Call(httpError, Text($"{methodName} could not deserialize the response body."), noInnerError, knownStatus)));
+        statements.Add(RejectIf(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "IsSuccessful")), processingError));
 
         if (responseType is null)
         {
@@ -149,16 +171,40 @@ public sealed class RestSharpClientAstBuilder(INamingConverter namingConverter, 
         else
         {
             var data = Member(response, "Data");
-            var isNull = Apply("isNull", Apply("box", data));
-            var invalidData = Call(Ref("System.IO.InvalidDataException"),
-                Text("The successful HTTP response did not contain a valid payload."));
-            statements.Add(new IfStatementNode(isNull, new BlockNode([new ThrowStatementNode(invalidData)])));
+            // RestSharp can return the default value of a scalar when it skips an empty response.
+            statements.Add(RejectIf(Call(Ref("System.String.IsNullOrWhiteSpace"), Member(response, "Content")),
+                Call(Ref("System.IO.InvalidDataException"), Text($"{methodName} expected a non-empty response body."))));
+            if (responseType is not NullableTypeNode)
+                statements.Add(RejectIf(Apply("isNull", Apply("box", data)),
+                    Call(Ref("System.IO.InvalidDataException"), Text($"{methodName} received null for a non-nullable response."))));
             statements.Add(new ReturnStatementNode(data));
         }
 
         var task = new FSharpTaskExpressionNode(new BlockNode(statements));
         return new BlockNode([new ExpressionStatementNode(task)]);
     }
+
+    /// <summary>Checks only reference values that cannot represent a valid JSON null or an F# option.</summary>
+    /// <param name="type">The declared request type before F# mapping.</param>
+    /// <returns>True if the argument needs a runtime null check.</returns>
+    private static bool NeedsNullGuard(IrType type) => type is IrModelReference or IrArrayType or IrDictionaryType
+        or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String or IrPrimitiveKind.Uuid or IrPrimitiveKind.Binary
+            or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File };
+
+    /// <summary>Rejects a missing reference before its string conversion can turn null into an empty value.</summary>
+    /// <param name="argument">The local parameter identifier.</param>
+    /// <param name="name">The original public wire name.</param>
+    /// <param name="reason">A description that never includes the argument value.</param>
+    /// <returns>An argument-specific exception guard.</returns>
+    private static IfStatementNode RequireArgument(string argument, string name, string reason) =>
+        RejectIf(Apply("isNull", Apply("box", Ref(argument))), Call(Ref("System.ArgumentNullException"), Text(name), Text(reason)));
+
+    /// <summary>Keeps each failure condition on a separately inspectable line in the generated computation.</summary>
+    /// <param name="condition">The condition that prevents further processing.</param>
+    /// <param name="exception">The exception constructed only for that failure.</param>
+    /// <returns>A conditional raise statement.</returns>
+    private static IfStatementNode RejectIf(ExpressionNode condition, ExpressionNode exception) =>
+        new(condition, new BlockNode([new ThrowStatementNode(exception)]));
 
     /// <summary>Writes a required parameter or matches an optional parameter before writing.</summary>
     /// <param name="method">The request method that receives the wire value.</param>
