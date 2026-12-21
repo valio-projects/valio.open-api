@@ -28,6 +28,14 @@ public sealed class TypeScriptResultsAstBuilder : AstBuilderBase
     /// <value>True when at least one generated transport exposes headers.</value>
     internal bool IncludeResponseHeaders { get; init; }
 
+    /// <summary>Controls exports of documented defaults without mutating server responses.</summary>
+    /// <value>True when default constants were explicitly requested.</value>
+    internal bool GenerateDefaultValues { get; init; }
+
+    /// <summary>Controls the numeric representation of exported response defaults.</summary>
+    /// <value>True when decimal and 64-bit integers use exact JSON tokens.</value>
+    internal bool ExactJsonNumbers { get; init; }
+
     /// <summary>Whether the generated transport hands raw binary success bodies to its caller.</summary>
     /// <value>True for a Next.js stream result contract.</value>
     internal bool StreamBinaryResponses { get; init; }
@@ -187,6 +195,11 @@ public sealed class TypeScriptResultsAstBuilder : AstBuilderBase
                     documentation: new CommentNode($"Response variant for status {response.StatusCode}"));
 
                 declarations.Add(variantInterface);
+                TypeScriptConstraints.AddMetadata(declarations, variantInterfaceName,
+                    [new("body", response.Type)], GenerateDefaultValues, ExactJsonNumbers ? DocumentContext : null);
+                TypeScriptConstraints.AddMetadata(declarations, variantInterfaceName + "Headers",
+                    response.Headers.Select(header => new TypeScriptConstraints.Field(header.Name, header.Type)),
+                    GenerateDefaultValues, ExactJsonNumbers ? DocumentContext : null);
                 variantTypes.Add(new SimpleTypeNode(new IdentifierNode(variantInterfaceName), isPrimitive: false));
             }
 

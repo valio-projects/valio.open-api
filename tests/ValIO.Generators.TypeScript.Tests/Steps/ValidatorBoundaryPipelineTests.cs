@@ -63,9 +63,10 @@ public sealed class ValidatorBoundaryPipelineTests
     /// <summary>Verifies nullable parameter constraints are applied before the nullable wrapper.</summary>
     /// <param name="validation">The selected validator.</param>
     /// <param name="expectedConstraint">The constraint syntax expected from that validator.</param>
-    [TestCase("zod3", ".min(FindValuesQueryParamsConstraints.value.minLength).nullable()")]
-    [TestCase("zod4", ".min(FindValuesQueryParamsConstraints.value.minLength).nullable()")]
-    [TestCase("valibot", "v.minLength(3)")]
+    /// <returns>The generated nullable schema assertions.</returns>
+    [TestCase("zod3", "valioConstraints.minLength(FindValuesQueryParamsConstraints.value.minLength)")]
+    [TestCase("zod4", "valioConstraints.minLength(FindValuesQueryParamsConstraints.value.minLength)")]
+    [TestCase("valibot", "valioConstraints.minLength(3)")]
     [TestCase("typebox", "minLength: 3")]
     public async Task NullableParameter_RetainsConstraints(string validation, string expectedConstraint)
     {
@@ -76,6 +77,8 @@ public sealed class ValidatorBoundaryPipelineTests
         var schema = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("findValues.params.schema.ts", StringComparison.Ordinal)).Content;
 
         schema.Should().Contain(expectedConstraint);
+        if (validation.StartsWith("zod", StringComparison.Ordinal))
+            schema.IndexOf(expectedConstraint, StringComparison.Ordinal).Should().BeLessThan(schema.IndexOf(").nullable()", StringComparison.Ordinal));
         schema.Should().NotContain(".optional()").And.NotContain("v.optional(").And.NotContain("Type.Optional(");
     }
 }

@@ -17,8 +17,10 @@ namespace ValIO.Generators.TypeScript.TypeBox.Ast.Builders;
 /// <summary>
 /// Builds TypeBox schema expression AST from IR types.
 /// </summary>
+/// <param name="uuidFormat">The configured UUID representation or null for the standard format.</param>
 public sealed class TypeBoxAstBuilder(string? uuidFormat = null)
 {
+    /// <summary>The effective UUID mode used by schemas and their import discovery.</summary>
     private readonly string _uuidFormat = TypeScriptOptionIds.UuidFormat.Resolve(uuidFormat);
 
     /// <summary>Builds a named scalar or model schema with its complete composition.</summary>
@@ -29,11 +31,10 @@ public sealed class TypeBoxAstBuilder(string? uuidFormat = null)
     {
         ArgumentNullException.ThrowIfNull(model);
 
-        if (model.ScalarType is { } scalar)
-            return BuildSchemaFromIrType(scalar, model.Name);
-
         ExpressionNode body;
-        if (model.Composition != null && model.Composition.Types.Count > 0)
+        if (model.ScalarType is { } scalar)
+            body = BuildSchemaFromIrType(scalar, model.Name, model.Constraints);
+        else if (model.Composition != null && model.Composition.Types.Count > 0)
         {
             var expressions = model.Composition.Types
                 .Select(type => BuildSchemaFromIrType(type, model.Name))
@@ -49,6 +50,8 @@ public sealed class TypeBoxAstBuilder(string? uuidFormat = null)
 
             if (model.Properties.Count > 0)
                 body = BuildIntersection([body, BuildObjectSchema(model)]);
+            else
+                body = ConstrainReference(body, model.Constraints);
         }
         else
         {
@@ -67,9 +70,14 @@ public sealed class TypeBoxAstBuilder(string? uuidFormat = null)
         return body;
     }
 
+    /// <summary>Checks dependencies for direct references requiring Type.Recursive.</summary>
+    /// <param name="model">The model being rendered.</param>
+    /// <returns>True when a member or composition references the model itself.</returns>
     private static bool IsSelfRecursive(IrModel model)
     {
         var seen = new HashSet<IrType>();
+        if (model.ScalarType is { } scalar && ReferencesSelf(scalar, model.Name, seen))
+            return true;
         foreach (var property in model.Properties)
         {
             if (ReferencesSelf(property.Type, model.Name, seen))
@@ -86,10 +94,19 @@ public sealed class TypeBoxAstBuilder(string? uuidFormat = null)
         return false;
     }
 
+    /// <summary>Identifies references bound to the current recursive callback.</summary>
+    /// <param name="reference">The reference under inspection.</param>
+    /// <param name="currentModelName">The model declaring the callback.</param>
+    /// <returns>True when the reference must use the callback parameter.</returns>
     private static bool IsRecursiveSelfReference(IrModelReference reference, string? currentModelName) =>
         !string.IsNullOrEmpty(currentModelName)
         && string.Equals(reference.ModelName, currentModelName, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>Walks nested type shapes while avoiding repeated visits.</summary>
+    /// <param name="type">The current type.</param>
+    /// <param name="ownName">The enclosing model identifier.</param>
+    /// <param name="seen">Previously visited types.</param>
+    /// <returns>Whether a descendant references the enclosing model.</returns>
     private static bool ReferencesSelf(IrType type, string ownName, HashSet<IrType> seen)
     {
         if (!seen.Add(type)) return false;
@@ -114,12 +131,14 @@ public sealed class TypeBoxAstBuilder(string? uuidFormat = null)
         }
     }
 
+    /// <summary>Reuses the generated enum values as TypeBox literals.</summary>
+    /// <param name="enumModel">The enum declaration.</param>
+    /// <returns>A union of the enum's wire values.</returns>
+    /// <exception cref="ArgumentNullException">The declaration is null.</exception>
     public ExpressionNode BuildEnumSchema(IrEnum enumModel)
     {
         ArgumentNullException.ThrowIfNull(enumModel);
 
-        // Переиспользуем {Name}Values из модели enum, не дублируя литералы:
-        // Type.Union({Name}Values.map((value) => Type.Literal(value))).
         var arrow = new ArrowFunctionExpressionNode(
             ImmutableList.Create(new ParameterDeclarationNode(new IdentifierNode("value"), type: null, isRequired: true)),
             Call("Literal", Id("value")));
@@ -142,23 +161,20 @@ public sealed class TypeBoxAstBuilder(string? uuidFormat = null)
         IrPropertyConstraints? constraints = null)
     {
         constraints ??= irType.Constraints;
-        if (irType is IrPrimitiveType constrainedPrimitive && constrainedPrimitive.Constraints is { } local
-            && constraints is not null && !ValidationConstraints.Equivalent(local, constraints))
+        if (irType.Constraints is { } local && constraints != null && !ValidationConstraints.Equivalent(local, constraints))
             return BuildIntersection([
-                BuildPrimitive(constrainedPrimitive.PrimitiveKind, local),
-                BuildPrimitive(constrainedPrimitive.PrimitiveKind, constraints)
+                BuildSchemaFromIrType(irType, currentModelName),
+                BuildSchemaFromIrType(irType.WithConstraints(null), currentModelName, constraints)
             ]);
         return irType switch
         {
-            IrPrimitiveType primitive => BuildPrimitive(primitive.PrimitiveKind, constraints),
-            IrModelReference reference => IsRecursiveSelfReference(reference, currentModelName)
+            IrPrimitiveType primitive => BuildPrimitive(primitive, constraints),
+            IrModelReference reference => ConstrainReference(IsRecursiveSelfReference(reference, currentModelName)
                 ? Id("This")
-                : Id($"{reference.ModelName}Schema"),
-            IrArrayType array => Call("Array", BuildSchemaFromIrType(array.ElementType, currentModelName)),
-            IrDictionaryType dictionary => Call(
-                "Record",
-                BuildSchemaFromIrType(dictionary.KeyType, currentModelName),
-                BuildSchemaFromIrType(dictionary.ValueType, currentModelName)),
+                : Id($"{reference.ModelName}Schema"), constraints),
+            IrArrayType array => BuildArray(BuildSchemaFromIrType(array.ElementType, currentModelName), constraints),
+            IrDictionaryType dictionary => WithOptions("Record", ObjectOptions(constraints),
+                BuildSchemaFromIrType(dictionary.KeyType, currentModelName), BuildSchemaFromIrType(dictionary.ValueType, currentModelName)),
             IrNullableType nullable => BuildUnion([
                 BuildSchemaFromIrType(nullable.InnerType, currentModelName, constraints),
                 Call("Null")
@@ -172,6 +188,9 @@ public sealed class TypeBoxAstBuilder(string? uuidFormat = null)
         };
     }
 
+    /// <summary>Creates a model schema with object cardinality and field-level checks.</summary>
+    /// <param name="model">The object or composed model.</param>
+    /// <returns>The structural object schema.</returns>
     private ExpressionNode BuildObjectSchema(IrModel model)
     {
         var properties = model.Properties
@@ -180,13 +199,13 @@ public sealed class TypeBoxAstBuilder(string? uuidFormat = null)
                 value: BuildPropertySchema(property, model.Name)))
             .ToImmutableList();
 
-        return Call("Object", new ObjectLiteralExpressionNode(properties, preferMultilineFormat: true));
+        return WithOptions("Object", ObjectOptions(model.Constraints),
+            new ObjectLiteralExpressionNode(properties, preferMultilineFormat: true));
     }
 
-    /// <summary>
-    /// Строит <c>Type.Object({...})</c> из набора параметров операции (route/query):
-    /// необязательные параметры оборачиваются в <c>Type.Optional(...)</c>.
-    /// </summary>
+    /// <summary>Builds a schema for an operation's route, query or header parameters.</summary>
+    /// <param name="parameters">The parameters in client declaration order.</param>
+    /// <returns>The group schema with presence and value constraints.</returns>
     public ExpressionNode BuildObjectFromParameters(IReadOnlyList<IrParameter> parameters)
     {
         var properties = parameters
@@ -204,6 +223,10 @@ public sealed class TypeBoxAstBuilder(string? uuidFormat = null)
         return Call("Object", new ObjectLiteralExpressionNode(properties, preferMultilineFormat: true));
     }
 
+    /// <summary>Keeps optional presence separate from nullable values.</summary>
+    /// <param name="property">The model field.</param>
+    /// <param name="currentModelName">The owner used to bind self references.</param>
+    /// <returns>The field's complete schema.</returns>
     private ExpressionNode BuildPropertySchema(IrProperty property, string currentModelName)
     {
         var expression = BuildSchemaFromIrType(property.Type, currentModelName, property.Constraints);
@@ -211,30 +234,140 @@ public sealed class TypeBoxAstBuilder(string? uuidFormat = null)
     }
 
     /// <summary>Builds a primitive schema matching the generated runtime representation.</summary>
-    /// <param name="kind">The primitive IR kind.</param>
+    /// <param name="primitive">The primitive IR kind and normalized wire format.</param>
     /// <param name="constraints">The primitive's value constraints.</param>
     /// <returns>The constrained primitive schema.</returns>
-    private ExpressionNode BuildPrimitive(IrPrimitiveKind kind, IrPropertyConstraints? constraints)
+    private ExpressionNode BuildPrimitive(IrPrimitiveType primitive, IrPropertyConstraints? constraints)
     {
-        return kind switch
+        return primitive.PrimitiveKind switch
         {
-            IrPrimitiveKind.String => CallOptional("String", BuildStringOptions(null, constraints)),
-            IrPrimitiveKind.Uuid => BuildUuidSchema(constraints),
-            IrPrimitiveKind.Date => BuildFormattedString("date", constraints),
-            IrPrimitiveKind.DateTime => BuildFormattedString("date-time", constraints),
-            IrPrimitiveKind.Time => BuildFormattedString("time", constraints),
+            IrPrimitiveKind.String or IrPrimitiveKind.Date or IrPrimitiveKind.DateTime or
+                IrPrimitiveKind.Time or IrPrimitiveKind.Uuid => BuildString(primitive, constraints),
             IrPrimitiveKind.Binary => TypeBoxInstanceAst.Build("Blob"),
             IrPrimitiveKind.File => TypeBoxInstanceAst.Build("File"),
             IrPrimitiveKind.ByteArray => Call("Uint8Array"),
-            IrPrimitiveKind.Integer or IrPrimitiveKind.Long => CallOptional("Integer", BuildNumberOptions(constraints)),
-            IrPrimitiveKind.Number => CallOptional("Number", BuildNumberOptions(constraints)),
+            IrPrimitiveKind.Integer or IrPrimitiveKind.Long => BuildNumeric("Integer", constraints, primitive.Format),
+            IrPrimitiveKind.Number => BuildNumeric("Number", constraints),
             IrPrimitiveKind.Boolean => Call("Boolean"),
             IrPrimitiveKind.Void => Call("Void"),
             IrPrimitiveKind.Null => Call("Null"),
-            IrPrimitiveKind.Any => Call("Unknown"),
-            _ => Call("Unknown")
+            _ => ConstrainReference(Call("Unknown"), constraints)
         };
     }
+
+    /// <summary>Constrains references and unknown values without excluding unrelated JSON kinds.</summary>
+    /// <param name="value">An imported schema, recursive reference, composition or untyped value.</param>
+    /// <param name="constraints">Sibling validation keywords.</param>
+    /// <returns>The schema intersected with each applicable keyword family.</returns>
+    private ExpressionNode ConstrainReference(ExpressionNode value, IrPropertyConstraints? constraints)
+    {
+        if (constraints == null) return value;
+        var schemas = new List<ExpressionNode> { value };
+        if (constraints.MinLength.HasValue || constraints.MaxLength.HasValue || constraints.Pattern != null)
+            schemas.Add(BuildUnion([Call("Not", Call("String")),
+                BuildString(new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String }, constraints)]));
+        if (constraints.Min.HasValue || constraints.Max.HasValue || constraints.ExclusiveMin.HasValue ||
+            constraints.ExclusiveMax.HasValue || constraints.MultipleOf.HasValue)
+            schemas.Add(BuildUnion([Call("Not", Call("Number")), BuildNumeric("Number", constraints)]));
+        if (constraints.MinItems.HasValue || constraints.MaxItems.HasValue || constraints.UniqueItems.HasValue)
+            schemas.Add(BuildUnion([Call("Not", Call("Array", Call("Unknown"))),
+                BuildArray(Call("Unknown"), constraints)]));
+        if (constraints.MinProperties.HasValue || constraints.MaxProperties.HasValue)
+            schemas.Add(BuildUnion([Call("Not", Call("Object", Object())),
+                WithOptions("Object", ObjectOptions(constraints), Object())]));
+        return BuildIntersection(schemas);
+    }
+
+    /// <summary>Applies cardinality to the array and structural equality to its unmodified elements.</summary>
+    /// <param name="element">The complete schema of one array member.</param>
+    /// <param name="constraints">The enclosing array's constraints.</param>
+    /// <returns>The array schema with any required uniqueness check.</returns>
+    private static ExpressionNode BuildArray(ExpressionNode element, IrPropertyConstraints? constraints)
+    {
+        var options = new List<PropertyAssignmentNode>();
+        if (constraints?.MinItems is { } min) options.Add(Property("minItems", Number(min)));
+        if (constraints?.MaxItems is { } max) options.Add(Property("maxItems", Number(max)));
+        var rules = new TypeBoxRuleAst();
+        if (constraints?.UniqueItems is { } unique)
+        {
+            var flag = new LiteralExpressionNode(unique, LiteralKind.Boolean);
+            if (unique) rules.Add("uniqueItems", flag, null);
+            else options.Add(Property("uniqueItems", flag));
+        }
+        return rules.Apply(WithOptions("Array", Options(options), element));
+    }
+
+    /// <summary>Preserves object limits on both records and declared object shapes.</summary>
+    /// <param name="constraints">The enclosing object's constraints.</param>
+    /// <returns>Native TypeBox options, or null if both cardinalities are absent.</returns>
+    private static ObjectLiteralExpressionNode? ObjectOptions(IrPropertyConstraints? constraints)
+    {
+        var options = new List<PropertyAssignmentNode>();
+        if (constraints?.MinProperties is { } min) options.Add(Property("minProperties", Number(min)));
+        if (constraints?.MaxProperties is { } max) options.Add(Property("maxProperties", Number(max)));
+        return Options(options);
+    }
+
+    /// <summary>Combines the declared string format with Unicode length and pattern predicates.</summary>
+    /// <param name="primitive">The string-like primitive.</param>
+    /// <param name="constraints">The additional rules, including a pattern independent of a UUID pattern.</param>
+    /// <returns>A string schema retaining both format and local restrictions.</returns>
+    private ExpressionNode BuildString(IrPrimitiveType primitive, IrPropertyConstraints? constraints)
+    {
+        var format = TypeBoxFormatAst.Format(primitive, _uuidFormat);
+        var schema = format != null
+            ? TypeBoxFormatAst.Register(format, Call("String", Object(("format", String(format)))))
+            : primitive.PrimitiveKind == IrPrimitiveKind.Uuid && _uuidFormat == TypeScriptOptionIds.UuidFormat.Regex
+                ? Call("String", Object(("pattern", Id(TypeScriptOptionIds.UuidFormat.PatternConstName))))
+                : Call("String");
+        var rules = new TypeBoxRuleAst();
+        if (constraints?.MinLength is { } min) rules.Add("minLength", Number(min), Number(min));
+        if (constraints?.MaxLength is { } max) rules.Add("maxLength", Number(max), Number(max));
+        if (constraints?.Pattern is { } pattern) rules.Add("pattern", String(pattern), String(pattern));
+        return rules.Apply(schema);
+    }
+
+    /// <summary>Combines representable bounds and integer widths with exact decimal checks.</summary>
+    /// <param name="method">The TypeBox numeric constructor.</param>
+    /// <param name="constraints">The declared bounds and divisibility step.</param>
+    /// <param name="format">The integer width, when present.</param>
+    /// <returns>A numeric schema that preserves inclusive and exclusive endpoints independently.</returns>
+    private static ExpressionNode BuildNumeric(string method, IrPropertyConstraints? constraints, string? format = null)
+    {
+        var options = new List<PropertyAssignmentNode>();
+        var rules = new TypeBoxRuleAst();
+        var range = ConstraintPredicates.IntegerRange(format);
+        AddBound(options, rules, "minimum", constraints?.Min, range?.Minimum);
+        AddBound(options, rules, "maximum", constraints?.Max, range?.Maximum);
+        AddBound(options, rules, "exclusiveMinimum", constraints?.ExclusiveMin);
+        AddBound(options, rules, "exclusiveMaximum", constraints?.ExclusiveMax);
+        if (constraints?.MultipleOf is { } step) rules.AddDecimal("multipleOf", step);
+        return rules.Apply(WithOptions(method, Options(options)));
+    }
+
+    /// <summary>Keeps the stricter inclusive width limit or separates a nonrepresentable schema bound.</summary>
+    /// <param name="options">The native numeric constraints.</param>
+    /// <param name="rules">The checks requiring decimal strings.</param>
+    /// <param name="name">The JSON Schema keyword.</param>
+    /// <param name="bound">The explicit endpoint.</param>
+    /// <param name="width">The endpoint implied by a fixed-width integer format.</param>
+    private static void AddBound(List<PropertyAssignmentNode> options, TypeBoxRuleAst rules, string name,
+        decimal? bound, long? width = null)
+    {
+        if (bound is { } exact && ConstraintPredicates.NeedsExactBound(exact))
+        {
+            rules.AddDecimal(name, exact);
+            bound = null;
+        }
+        if (width is { } limit)
+            bound = bound == null ? limit : name == "minimum"
+                ? Math.Max(bound.Value, limit) : Math.Min(bound.Value, limit);
+        if (bound is { } value) options.Add(Property(name, Number(value)));
+    }
+
+    /// <summary>Combines alternatives while avoiding invalid empty and redundant single-member unions.</summary>
+    /// <param name="expressions">The alternative schemas.</param>
+    /// <returns>The union or its reduced equivalent.</returns>
 
     private static ExpressionNode BuildUnion(IEnumerable<ExpressionNode> expressions)
     {
@@ -248,6 +381,9 @@ public sealed class TypeBoxAstBuilder(string? uuidFormat = null)
         };
     }
 
+    /// <summary>Combines independent constraints without redundant one-member intersections.</summary>
+    /// <param name="expressions">The required schemas.</param>
+    /// <returns>The reduced intersection.</returns>
     private static ExpressionNode BuildIntersection(IEnumerable<ExpressionNode> expressions)
     {
         var schemas = expressions.ToImmutableList();
@@ -260,114 +396,58 @@ public sealed class TypeBoxAstBuilder(string? uuidFormat = null)
         };
     }
 
-    /// <summary>
-    /// UUID schema per configured mode: guid → Type.String({format:"uuid"}); string →
-    /// Type.String(); regex → Type.String({pattern: UUID_PATTERN}).
-    /// </summary>
-    private ExpressionNode BuildUuidSchema(IrPropertyConstraints? constraints)
-    {
-        return _uuidFormat switch
-        {
-            TypeScriptOptionIds.UuidFormat.String => CallOptional("String", BuildStringOptions(null, constraints)),
-            TypeScriptOptionIds.UuidFormat.Regex => Call("String",
-                BuildStringOptionsWithPattern(Id(TypeScriptOptionIds.UuidFormat.PatternConstName), constraints)),
-            _ => BuildFormattedString("uuid", constraints),
-        };
-    }
-
-    /// <summary>Determines whether the selected representation emits standard registered string formats.</summary>
+    /// <summary>Determines whether the selected representation emits registered string formats.</summary>
     /// <param name="type">The recursively inspected inline type.</param>
     /// <returns>True when a FormatRegistry runtime import is required.</returns>
     internal bool RequiresFormatRegistry(IrType type) => TypeBoxFormatAst.RequiresRegistry(type, _uuidFormat);
 
-    /// <summary>Builds a formatted string after registering its standard runtime predicate.</summary>
-    /// <param name="format">The standard format name.</param>
-    /// <param name="constraints">Additional string value constraints.</param>
-    /// <returns>The registered and constrained string schema.</returns>
-    private static ExpressionNode BuildFormattedString(string format, IrPropertyConstraints? constraints) =>
-        TypeBoxFormatAst.Register(format, CallOptional("String", BuildStringOptions(format, constraints)));
+    /// <summary>Omits empty options so unconstrained constructors retain their standard call shape.</summary>
+    /// <param name="properties">The validation keywords to emit.</param>
+    /// <returns>The options literal or null if no keywords were supplied.</returns>
+    private static ObjectLiteralExpressionNode? Options(List<PropertyAssignmentNode> properties) =>
+        properties.Count == 0 ? null : new ObjectLiteralExpressionNode(properties);
 
-    /// <summary>
-    /// String options carrying an explicit <c>pattern</c> expression (e.g. the imported
-    /// <c>UUID_PATTERN</c> identifier) plus any length constraints.
-    /// </summary>
-    private static ObjectLiteralExpressionNode BuildStringOptionsWithPattern(ExpressionNode patternValue, IrPropertyConstraints? constraints)
-    {
-        var properties = ImmutableList.CreateBuilder<PropertyAssignmentNode>();
-        properties.Add(Property("pattern", patternValue));
-        if (constraints?.MinLength is { } minLength)
-            properties.Add(Property("minLength", Number(minLength)));
-        if (constraints?.MaxLength is { } maxLength)
-            properties.Add(Property("maxLength", Number(maxLength)));
-        return new ObjectLiteralExpressionNode(properties.ToImmutableList());
-    }
+    /// <summary>Appends schema options after all structural arguments.</summary>
+    /// <param name="methodName">The TypeBox constructor name.</param>
+    /// <param name="options">The optional validation keywords.</param>
+    /// <param name="arguments">Structural arguments, such as a record's key and value.</param>
+    /// <returns>The complete constructor call.</returns>
+    private static ExpressionNode WithOptions(string methodName, ExpressionNode? options, params ExpressionNode[] arguments) =>
+        options == null ? Call(methodName, arguments) : Call(methodName, [.. arguments, options]);
 
-    private static ObjectLiteralExpressionNode? BuildStringOptions(string? format, IrPropertyConstraints? constraints)
-    {
-        var properties = ImmutableList.CreateBuilder<PropertyAssignmentNode>();
+    /// <summary>Constructs a TypeBox namespace call.</summary>
+    /// <param name="methodName">The constructor name.</param>
+    /// <param name="arguments">The ordered call arguments.</param>
+    /// <returns>The method invocation.</returns>
+    private static CallExpressionNode Call(string methodName, params ExpressionNode[] arguments) =>
+        new(new MemberAccessExpressionNode(Id("Type"), new IdentifierNode(methodName)), arguments);
 
-        if (!string.IsNullOrWhiteSpace(format))
-            properties.Add(Property("format", String(format)));
-        if (constraints?.MinLength is { } minLength)
-            properties.Add(Property("minLength", Number(minLength)));
-        if (constraints?.MaxLength is { } maxLength)
-            properties.Add(Property("maxLength", Number(maxLength)));
-        if (!string.IsNullOrWhiteSpace(constraints?.Pattern))
-            properties.Add(Property("pattern", String(constraints.Pattern)));
+    /// <summary>Builds a small inline options object.</summary>
+    /// <param name="properties">The ordered name and value pairs.</param>
+    /// <returns>The object literal node.</returns>
+    private static ObjectLiteralExpressionNode Object(params (string Name, ExpressionNode Value)[] properties) =>
+        new(properties.Select(property => Property(property.Name, property.Value)).ToImmutableList());
 
-        return properties.Count == 0
-            ? null
-            : new ObjectLiteralExpressionNode(properties.ToImmutableList());
-    }
+    /// <summary>Creates one schema option.</summary>
+    /// <param name="name">The keyword name.</param>
+    /// <param name="value">The value expression.</param>
+    /// <returns>The property assignment.</returns>
+    private static PropertyAssignmentNode Property(string name, ExpressionNode value) =>
+        new(new IdentifierNode(name), value);
 
-    private static ObjectLiteralExpressionNode? BuildNumberOptions(IrPropertyConstraints? constraints)
-    {
-        var properties = ImmutableList.CreateBuilder<PropertyAssignmentNode>();
+    /// <summary>Creates an identifier for a local or imported binding.</summary>
+    /// <param name="name">The binding name.</param>
+    /// <returns>The identifier expression.</returns>
+    private static IdentifierExpressionNode Id(string name) => new(new IdentifierNode(name));
 
-        if (constraints?.Min is { } min)
-            properties.Add(Property("minimum", Number(min)));
-        if (constraints?.Max is { } max)
-            properties.Add(Property("maximum", Number(max)));
-        if (constraints?.ExclusiveMin is { } exclusiveMin)
-            properties.Add(Property("exclusiveMinimum", Number(exclusiveMin)));
-        if (constraints?.ExclusiveMax is { } exclusiveMax)
-            properties.Add(Property("exclusiveMaximum", Number(exclusiveMax)));
+    /// <summary>Preserves the original value until the renderer escapes its string literal.</summary>
+    /// <param name="value">The unescaped text.</param>
+    /// <returns>The string literal.</returns>
+    private static LiteralExpressionNode String(string value) => new(value, LiteralKind.String);
 
-        return properties.Count == 0
-            ? null
-            : new ObjectLiteralExpressionNode(properties.ToImmutableList());
-    }
-
-    private static ExpressionNode CallOptional(string methodName, ExpressionNode? options)
-    {
-        return options == null ? Call(methodName) : Call(methodName, options);
-    }
-
-    private static CallExpressionNode Call(string methodName, params ExpressionNode[] arguments)
-    {
-        return new CallExpressionNode(
-            new MemberAccessExpressionNode(Id("Type"), new IdentifierNode(methodName)),
-            arguments.ToImmutableList());
-    }
-
-    private static ObjectLiteralExpressionNode Object(params (string Name, ExpressionNode Value)[] properties)
-    {
-        return new ObjectLiteralExpressionNode(properties
-            .Select(property => Property(property.Name, property.Value))
-            .ToImmutableList());
-    }
-
-    private static PropertyAssignmentNode Property(string name, ExpressionNode value)
-    {
-        return new PropertyAssignmentNode(new IdentifierNode(name), value);
-    }
-
-    private static IdentifierExpressionNode Id(string name)
-        => new(new IdentifierNode(name));
-
-    private static LiteralExpressionNode String(string value)
-        => new(value, LiteralKind.String);
-
-    private static LiteralExpressionNode Number(object value)
-        => new(Convert.ToString(value, CultureInfo.InvariantCulture) ?? "0", LiteralKind.Number);
+    /// <summary>Uses the invariant numeric spelling accepted by JavaScript.</summary>
+    /// <param name="value">The source number.</param>
+    /// <returns>The number literal.</returns>
+    private static LiteralExpressionNode Number(object value) =>
+        new(Convert.ToString(value, CultureInfo.InvariantCulture) ?? "0", LiteralKind.Number);
 }

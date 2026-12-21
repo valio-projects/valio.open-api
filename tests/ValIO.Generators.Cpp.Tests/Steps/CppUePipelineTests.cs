@@ -135,7 +135,7 @@ public class CppUePipelineTests
             .And.Contain("FString ValidationError;");
         files["Private/Endpoints/GetOrderById.cpp"].Should()
             .Contain("Response.StatusCode == 204")
-            .And.Contain("JsonObject->TryGetField(TEXT(\"buildingId\"))")
+            .And.Contain("FValIOJsonSerializer::TryGetExactField(JsonObject, TEXT(\"buildingId\"))")
             .And.Contain("response.SuccessBody.buildingId.missing")
             .And.Contain("FValIOJsonSerializer::JsonObjectToStruct(JsonObject, FBuildingModel::StaticStruct(), &DecodedBody)")
             .And.Contain("Out.Response.MarkDeserializationError();");
@@ -143,6 +143,107 @@ public class CppUePipelineTests
             .And.NotContain("checkf(")
             .And.Contain("meta = (BlueprintInternalUseOnly = \"true\", DisplayName = ")
             .And.Contain(", WorldContext = \"WorldContextObject\"))");
+    }
+
+    /// <summary>Checks that enabling telemetry changes only one literal-only builder call per operation.</summary>
+    /// <returns>A task that compares the default, disabled and enabled Unreal output.</returns>
+    [Test]
+    public async Task HttpTelemetry_LabelsEveryBuilderWithoutCapturingRequestValues()
+    {
+        var fixture = BuildDocument();
+        var read = fixture.Clients.Single().Operations.Single();
+        var input = new IrParameter
+        {
+            Name = "Filter",
+            Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String },
+            IsRequired = true,
+        };
+        var write = new IrOperation(read)
+        {
+            OriginalMethodName = "UpdateOrder",
+            MethodName = "GameUpdateOrderAsync",
+            HttpMethod = "PUT",
+            Path = "/v2/.well-known/orders/{orderId}.json/",
+            QueryParameters = [input],
+            HeaderParameters = [new IrParameter(input) { Name = "Session", OriginalName = "X-Session" }],
+            RequestBody = new IrRequestBody { Type = new IrModelReference { ModelName = "BuildingModel" }, IsRequired = true },
+        };
+        var document = new IrDocument(fixture)
+        {
+            Clients = [new IrClient { Name = "Store", Operations = [read, write] }],
+        };
+
+        var defaults = await RenderViaPipeline(document, null);
+        var off = await RenderViaPipeline(document, new CppGenerationOptions { EmitHttpTelemetry = false });
+        var on = await RenderViaPipeline(document, new CppGenerationOptions { EmitHttpTelemetry = true });
+        off.Should().BeEquivalentTo(defaults);
+        off.Values.Should().OnlyContain(file => !file.Contains("SetTraceOperation", StringComparison.Ordinal));
+        on["Private/Endpoints/UpdateOrder.cpp"].Should().Contain("RequestBuilder.SetHeader(")
+            .And.Contain("RequestBuilder.AddQueryParam(").And.Contain("RequestBuilder.SetJsonBodyFromStruct<");
+        foreach (var operation in document.Clients.Single().Operations)
+        {
+            var file = $"Private/Endpoints/{operation.OriginalMethodName}.cpp";
+            var line = on[file].Split('\n').Single(text => text.Contains("SetTraceOperation", StringComparison.Ordinal));
+            line.Trim().Should().Be($"RequestBuilder.SetTraceOperation(TEXT(\"{operation.OriginalMethodName}\"), TEXT(\"{operation.Path}\"));");
+            on[file] = on[file].Replace(line + "\n", string.Empty, StringComparison.Ordinal);
+        }
+        on.Should().BeEquivalentTo(defaults);
+    }
+
+    /// <summary>Checks exact label size limits and keeps these restrictions local to the enabled feature.</summary>
+    [Test]
+    public void HttpTelemetry_AdmitsBoundaryLengthsOnlyWhenSafe()
+    {
+        var fixture = BuildDocument();
+        var client = fixture.Clients.Single();
+        var operation = new IrOperation(client.Operations.Single())
+        {
+            OriginalMethodName = new string('A', 128),
+            Path = "/" + new string('a', 255),
+            PathParameters = [],
+        };
+        var context = new IrDocumentContext(fixture);
+        var on = new CppAstBuilder(new CppGenerationOptions { EmitHttpTelemetry = true }, context);
+        var off = new CppAstBuilder(new CppGenerationOptions(), context);
+        on.BuildEndpointFiles(client, operation);
+        foreach (var oversized in new[]
+        {
+            new IrOperation(operation) { OriginalMethodName = operation.OriginalMethodName + "A" },
+            new IrOperation(operation) { Path = operation.Path + "a" },
+        })
+        {
+            off.BuildEndpointFiles(client, oversized);
+            Action build = () => on.BuildEndpointFiles(client, oversized);
+            build.Should().Throw<InvalidOperationException>().WithMessage("*emitHttpTelemetry*");
+        }
+    }
+
+    /// <summary>Rejects unsafe labels without copying the offending value into the diagnostic.</summary>
+    /// <param name="name">The pre-affix operation name.</param>
+    /// <param name="path">The contract route to validate before source generation.</param>
+    [TestCase("ReadOrder", "/orders/1234")]
+    [TestCase("ReadOrder", "/orders/22222222-aaaa-4444-bbbb-ffffffffffff")]
+    [TestCase("ReadOrder", "/orders/22222222aaaa4444bbbbffffffffffff")]
+    [TestCase("ReadOrder", "/orders/{orderId}?filter=private")]
+    [TestCase("ReadOrder", "/orders/#private")]
+    [TestCase("ReadOrder", "https://example.test/orders")]
+    [TestCase("ReadOrder", "//example.test/orders")]
+    [TestCase("ReadOrder", "/orders/../private")]
+    [TestCase("ReadOrder", "/orders/{bad{id}}")]
+    [TestCase("ReadOrder", "/orders/{}")]
+    [TestCase("ReadOrder", "/orders/%31%32")]
+    [TestCase("ReadOrder", "/orders/\n")]
+    [TestCase("Read\nOrder", "/orders/{orderId}")]
+    public void HttpTelemetry_RejectsUnsafeMetadata(string name, string path)
+    {
+        var fixture = BuildDocument();
+        var client = fixture.Clients.Single();
+        var operation = new IrOperation(client.Operations.Single()) { OriginalMethodName = name, Path = path };
+        var options = new CppGenerationOptions { EmitHttpTelemetry = true };
+        var builder = new CppAstBuilder(options, new IrDocumentContext(fixture));
+        Action build = () => builder.BuildEndpointFiles(client, operation);
+        build.Should().Throw<InvalidOperationException>().Which.Message.Should()
+            .Contain("emitHttpTelemetry").And.NotContain(name).And.NotContain(path);
     }
 
     [Test]

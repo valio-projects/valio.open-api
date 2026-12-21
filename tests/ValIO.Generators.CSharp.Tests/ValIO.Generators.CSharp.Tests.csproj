@@ -23,6 +23,7 @@
               Link="Fixtures\CSharpHttpPipeline\BearerReplayHandler.cs" CopyToOutputDirectory="PreserveNewest" />
         <None Update="Fixtures\HttpPipelineChecks.cs.txt" CopyToOutputDirectory="PreserveNewest" />
         <None Update="Fixtures\BinaryResponseChecks.cs.txt" CopyToOutputDirectory="PreserveNewest" />
+        <None Update="Fixtures\ScalarHttpChecks.cs.txt" CopyToOutputDirectory="PreserveNewest" />
         <None Update="Fixtures\DetailedValidationChecks.cs.txt" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 

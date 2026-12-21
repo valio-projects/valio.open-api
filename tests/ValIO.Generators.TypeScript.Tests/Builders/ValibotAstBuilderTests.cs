@@ -17,9 +17,12 @@ namespace ValIO.Generators.TypeScript.Tests.Builders;
 [TestFixture]
 public class ValibotAstBuilderTests
 {
+    /// <summary>Builds the validator expressions under test.</summary>
     private ValibotAstBuilder _sut = null!;
+    /// <summary>Renders schema expressions exactly as in a generated module.</summary>
     private TypeScriptAstRenderer _renderer = null!;
 
+    /// <summary>Creates fresh builder and renderer instances for each assertion.</summary>
     [SetUp]
     public void Setup()
     {
@@ -27,13 +30,21 @@ public class ValibotAstBuilderTests
         _renderer = new TypeScriptAstRenderer();
     }
 
+    /// <summary>Creates an unformatted primitive.</summary>
+    /// <param name="k">The requested kind.</param>
+    /// <returns>The initial primitive type.</returns>
     private static IrPrimitiveType Prim(IrPrimitiveKind k) => new() { PrimitiveKind = k };
 
+    /// <summary>Builds and prints a validator for an arbitrary type.</summary>
+    /// <param name="ir">The input type.</param>
+    /// <returns>The TypeScript expression.</returns>
     private string Render(IrType ir) =>
         _renderer.Visit(_sut.BuildSchemaFromIrType(ir));
 
+    /// <summary>Verifies primitives that require no additional checks.</summary>
+    /// <param name="kind">The primitive kind.</param>
+    /// <param name="expected">Its direct Valibot expression.</param>
     [TestCase(IrPrimitiveKind.String,  "v.string()")]
-    [TestCase(IrPrimitiveKind.Number,  "v.number()")]
     [TestCase(IrPrimitiveKind.Boolean, "v.boolean()")]
     [TestCase(IrPrimitiveKind.Any,     "v.unknown()")]
     [TestCase(IrPrimitiveKind.Void,    "v.undefined()")]
@@ -43,12 +54,16 @@ public class ValibotAstBuilderTests
         Render(Prim(kind)).Should().Be(expected);
     }
 
-    [TestCase(IrPrimitiveKind.Integer)]
-    [TestCase(IrPrimitiveKind.Long)]
-    public void IntegerAndLong_PipeNumberThroughIntegerAction(IrPrimitiveKind kind)
+    /// <summary>Verifies numeric values are valid JSON numbers and integers remain exactly representable.</summary>
+    /// <param name="kind">The numeric primitive.</param>
+    /// <param name="action">The check appropriate to its runtime representation.</param>
+    [TestCase(IrPrimitiveKind.Integer, "v.safeInteger()")]
+    [TestCase(IrPrimitiveKind.Long, "v.safeInteger()")]
+    [TestCase(IrPrimitiveKind.Number, "v.finite()")]
+    public void Numbers_RejectUnrepresentableValues(IrPrimitiveKind kind, string action)
     {
         var rendered = Render(Prim(kind));
-        rendered.Should().Contain("v.pipe(").And.Contain("v.number()").And.Contain("v.integer()");
+        rendered.Should().Contain("v.pipe(").And.Contain("v.number()").And.Contain(action);
     }
 
     /// <summary>Verifies each string format uses the validator action matching its wire representation.</summary>
@@ -76,6 +91,7 @@ public class ValibotAstBuilderTests
             .And.NotContain("v.isoTimestamp()");
     }
 
+    /// <summary>Verifies array elements retain their own schemas.</summary>
     [Test]
     public void Array_BecomesVArrayOfInner()
     {
@@ -83,6 +99,7 @@ public class ValibotAstBuilderTests
         Render(ir).Should().Be("v.array(v.string())");
     }
 
+    /// <summary>Rejects array-shaped dictionary inputs before applying record validation.</summary>
     [Test]
     public void Dictionary_BecomesVRecord()
     {
@@ -93,11 +110,12 @@ public class ValibotAstBuilderTests
         };
         var rendered = Render(ir);
         // Multi-arg calls get a multiline layout — just check structure.
-        rendered.Should().StartWith("v.record(");
+        rendered.Should().Contain("!Array.isArray(value)").And.Contain("v.record(");
         rendered.Should().Contain("v.string()");
-        rendered.Should().Contain("v.integer()");
+        rendered.Should().Contain("v.safeInteger()");
     }
 
+    /// <summary>Checks that JSON null uses the nullable wrapper.</summary>
     [Test]
     public void Nullable_BecomesVNullable()
     {
@@ -105,6 +123,7 @@ public class ValibotAstBuilderTests
         Render(ir).Should().Be("v.nullable(v.string())");
     }
 
+    /// <summary>Checks that missing fields use the optional wrapper.</summary>
     [Test]
     public void Optional_BecomesVOptional()
     {
@@ -112,6 +131,7 @@ public class ValibotAstBuilderTests
         Render(ir).Should().Be("v.optional(v.string())");
     }
 
+    /// <summary>Retains distinct alternatives in an inclusive union.</summary>
     [Test]
     public void Union_WithMultipleTypes_BecomesVUnionArray()
     {
@@ -121,6 +141,7 @@ public class ValibotAstBuilderTests
         rendered.Should().Contain("v.string()").And.Contain("v.number()");
     }
 
+    /// <summary>Elides the union wrapper around a single schema.</summary>
     [Test]
     public void Union_WithSingleType_CollapsesToInner()
     {
@@ -129,6 +150,7 @@ public class ValibotAstBuilderTests
         Render(ir).Should().Be("v.string()");
     }
 
+    /// <summary>Verifies an intersection keeps every branch.</summary>
     [Test]
     public void Intersection_WithMultipleTypes_BecomesVIntersect()
     {
@@ -139,6 +161,7 @@ public class ValibotAstBuilderTests
         Render(ir).Should().StartWith("v.intersect(");
     }
 
+    /// <summary>Elides a redundant single-branch intersection.</summary>
     [Test]
     public void Intersection_WithSingleType_CollapsesToInner()
     {
@@ -146,6 +169,30 @@ public class ValibotAstBuilderTests
         Render(ir).Should().Be("v.string()");
     }
 
+    /// <summary>Checks that outer constraints and local alternatives independently restrict the same input.</summary>
+    [Test]
+    public void NamedUnion_PreservesOuterAndLocalRules()
+    {
+        var model = new IrModel
+        {
+            Name = "Choice",
+            Properties = [],
+            Constraints = new IrPropertyConstraints { MinLength = 1, MinItems = 2 },
+            Composition = new IrComposition
+            {
+                Kind = IrCompositionKind.AnyOf,
+                Types = [
+                    Prim(IrPrimitiveKind.String).WithConstraints(new IrPropertyConstraints { MaxLength = 5 }),
+                    new IrArrayType { ElementType = Prim(IrPrimitiveKind.Number) }
+                ]
+            }
+        };
+        var result = _renderer.Visit(_sut.BuildSchemaFromIrModel(model));
+        result.Should().Contain("valioConstraints.minLength(1)").And.Contain("valioConstraints.maxLength(5)")
+            .And.Contain("v.minLength(2)").And.Contain("v.finite()");
+    }
+
+    /// <summary>References independent model schemas directly.</summary>
     [Test]
     public void ModelReference_RendersAsBareIdent_WhenNotSelfRef()
     {
@@ -153,6 +200,7 @@ public class ValibotAstBuilderTests
         _renderer.Visit(_sut.BuildSchemaFromIrType(ir)).Should().Be("PetSchema");
     }
 
+    /// <summary>Defers recursive bindings until the outer model has initialized.</summary>
     [Test]
     public void SelfReference_WrapsInVLazy()
     {
@@ -162,6 +210,7 @@ public class ValibotAstBuilderTests
         rendered.Should().Contain("TreeNodeSchema");
     }
 
+    /// <summary>Checks a model with no declared fields still expects an object.</summary>
     [Test]
     public void EmptyModel_BecomesVObjectOfEmptyLiteral()
     {
@@ -174,6 +223,7 @@ public class ValibotAstBuilderTests
         rendered.Should().Contain("v.object(");
     }
 
+    /// <summary>Ensures enum validation references the original values export.</summary>
     [Test]
     public void EnumModel_BecomesVPicklistOfValuesArray()
     {

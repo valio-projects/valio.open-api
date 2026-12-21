@@ -98,9 +98,12 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
                     renderer.Render(builder.BuildCompilationUnitForDecorator(client, ns))));
         }
 
-        if (context.IrDocument.Clients.SelectMany(client => client.Operations).Any(operation =>
+        if (opts?.DetailedValidation == true || opts?.GenerateResponseMetadata == true ||
+            context.IrDocument.Clients.SelectMany(client => client.Operations).Any(operation =>
             operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0 ||
-            operation.HeaderParameters.Count > 0 || operation.RequestBody != null))
+            operation.HeaderParameters.Count > 0 || operation.RequestBody != null ||
+            operation.Responses.Any(response => response.ContentTypes.Concat(response.MediaTypes.Select(media => media.Name))
+                .Any(media => media.Split(';', 2)[0].Trim().Equals("text/plain", StringComparison.OrdinalIgnoreCase)))))
         {
             context.GeneratedFiles.Add(new GeneratedFile("Api/HttpWireValueFormatter.cs", CSharpRuntimeSource.Render("HttpWireValueFormatter.cs", ns)));
         }

@@ -105,6 +105,9 @@ public class ZodSchemaRenderer : AstBuilderBase
         var constraintsName = model.Name + "Constraints";
         if (TypeScriptIdentifierUsage.References(schema, constraintsName))
             imports.Add(new ImportNode([new(constraintsName)], modelImport));
+        var rootConstraints = model.Name + "RootConstraints";
+        if (TypeScriptIdentifierUsage.References(schema, rootConstraints))
+            imports.Add(new ImportNode([new(rootConstraints)], modelImport));
         if (UsesUuidRegex && UuidFormatSupport.ModelUsesUuid(model))
         {
             var formats = TypeScriptOptionIds.UuidFormat.ConstFileName;
@@ -205,9 +208,14 @@ public class ZodSchemaRenderer : AstBuilderBase
         return new SourceFileNode(imports: imports, declarations: [declaration], fileDocumentation: header);
     }
 
+    /// <summary>Collects the Zod imports of aliases, object members and compositions.</summary>
+    /// <param name="model">The declared model, including named collection aliases.</param>
+    /// <returns>Distinct referenced schema names without self references.</returns>
     private IReadOnlyList<string> ExtractDependencies(IrModel model)
     {
         var dependencies = new HashSet<string>();
+        if (model.ScalarType is { } scalar)
+            ExtractDependenciesFromIrType(scalar, dependencies, model.Name);
         
         foreach (var property in model.Properties)
         {

@@ -156,14 +156,14 @@ public class AxiosAstBuilder : AstBuilderBase
         {
             properties.Add(new PropertyAssignmentNode(
                 new IdentifierNode("data"),
-                paramsSource.BodySource));
+                TypeScriptRawBody.EncodeAxios(operation.RequestBody, paramsSource.BodySource)));
         }
 
-        if (operation.Responses.Any(IsBinarySuccessResponse))
+        if (TypeScriptRawBody.HasBinary(operation))
         {
             properties.Add(new PropertyAssignmentNode(
                 new IdentifierNode("responseType"),
-                new LiteralExpressionNode("blob", LiteralKind.String)));
+                new LiteralExpressionNode("arraybuffer", LiteralKind.String)));
         }
 
         return new AxiosConfigNode(
@@ -177,9 +177,9 @@ public class AxiosAstBuilder : AstBuilderBase
 
     /// <summary>Identifies when the generated request needs to merge operation headers with caller options.</summary>
     /// <param name="operation">The operation whose request headers are generated.</param>
-    /// <returns>Whether there are declared headers or a form URL-encoded content type.</returns>
+    /// <returns>Whether there are declared headers or an explicit non-JSON content type.</returns>
     internal static bool HasOperationHeaders(IrOperation operation) =>
-        operation.HeaderParameters.Count > 0 || operation.RequestBody is { IsFormUrlEncoded: true };
+        operation.HeaderParameters.Count > 0 || TypeScriptWireParameterObject.DefaultContentType(operation.RequestBody, includeJson: false) != null;
 
     /// <summary>Determines whether a successful response returns binary data.</summary>
     /// <param name="response">The documented HTTP response.</param>

@@ -42,6 +42,14 @@ public sealed class CSharpModelsStep : ICodeGenerationStep
         var opts = context.PluginOptions as CSharpGenerationOptions;
         var ns = opts?.Namespace ?? context.Configuration.Namespace ?? "Generated";
         var document = CSharpObjectIntersections.GetDocument(context, _namingConverter);
+        if (opts?.GenerateValidationAttributes == true && document.ModelsInDependencyOrder.Any(model =>
+            model.Properties.Any(CSharpAstBuilder.HasStringValidation)))
+        {
+            if (document.KnownTypeNames.Contains("OpenApiString") || document.KnownTypeNames.Contains("OpenApiStringAttribute"))
+                throw new InvalidOperationException("A C# schema name conflicts with the generated OpenAPI string validation attribute.");
+            context.GeneratedFiles.Add(new GeneratedFile("Models/OpenApiStringAttribute.cs",
+                CSharpRuntimeSource.Render("OpenApiStringAttribute.cs", ns)));
+        }
         var builder = new CSharpAstBuilder(_namingConverter, document, opts)
         {
             UsePascalCaseProperties = context.Configuration.NamingConvention.Properties == NamingConvention.PascalCase,

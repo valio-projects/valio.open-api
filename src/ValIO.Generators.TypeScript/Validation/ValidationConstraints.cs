@@ -12,6 +12,9 @@ internal static class ValidationConstraints
     public static bool Equivalent(IrPropertyConstraints first, IrPropertyConstraints second) =>
         first.Min == second.Min && first.Max == second.Max &&
         first.ExclusiveMin == second.ExclusiveMin && first.ExclusiveMax == second.ExclusiveMax &&
+        first.MultipleOf == second.MultipleOf &&
+        first.MinItems == second.MinItems && first.MaxItems == second.MaxItems && first.UniqueItems == second.UniqueItems &&
+        first.MinProperties == second.MinProperties && first.MaxProperties == second.MaxProperties &&
         first.MinLength == second.MinLength && first.MaxLength == second.MaxLength &&
         string.Equals(first.Pattern, second.Pattern, StringComparison.Ordinal);
 }

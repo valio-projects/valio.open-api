@@ -263,6 +263,7 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         return $"DECLARE_DYNAMIC_MULTICAST_DELEGATE{macroSuffix}({args});\n";
     }
 
+    /// <inheritdoc />
     public override string VisitUEnum(UEnumDeclarationNode node)
     {
         var sb = new StringBuilder();
@@ -278,7 +279,7 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         {
             var val = node.Values[i];
             var displayMeta = !string.IsNullOrEmpty(val.DisplayName)
-                ? $" UMETA(DisplayName = \"{val.DisplayName}\")"
+                ? $" UMETA(DisplayName = \"{EscapeCppString(val.DisplayName)}\")"
                 : "";
             var comma = i < node.Values.Count - 1 ? "," : "";
             sb.AppendLine($"{Indent()}{val.Name.Name}{displayMeta}{comma}");
@@ -986,9 +987,13 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         return $"USTRUCT({string.Join(", ", parts)})";
     }
 
+    /// <summary>Renders reflection flags and editor metadata for one Unreal field.</summary>
+    /// <param name="spec">The field's Unreal property settings.</param>
+    /// <returns>The complete UPROPERTY declaration.</returns>
     private static string RenderUPropertyMacro(UPropertySpecifiers spec)
     {
         var parts = new List<string>();
+        if (spec.Transient) parts.Add("Transient");
         if (spec.EditAnywhere) parts.Add("EditAnywhere");
         if (spec.BlueprintReadWrite) parts.Add("BlueprintReadWrite");
         if (spec.BlueprintReadOnly) parts.Add("BlueprintReadOnly");
@@ -996,7 +1001,7 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         if (!string.IsNullOrEmpty(spec.Category)) parts.Add($"Category = \"{spec.Category}\"");
         if (spec.Meta.Count > 0)
         {
-            var metaParts = spec.Meta.Select(kv => $"{kv.Key} = \"{kv.Value}\"");
+            var metaParts = spec.Meta.Select(kv => $"{kv.Key} = \"{EscapeCppString(kv.Value)}\"");
             parts.Add($"meta = ({string.Join(", ", metaParts)})");
         }
         return $"UPROPERTY({string.Join(", ", parts)})";
@@ -1036,8 +1041,14 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         $"// {title}\n" +
         "// ---------------------------------------------------------------------------";
 
+    /// <summary>Escapes schema text used in both C++ string literals and UHT metadata.</summary>
+    /// <param name="s">The exact value read from the contract.</param>
+    /// <returns>String contents without the surrounding C++ quotes.</returns>
+    /// <exception cref="NotSupportedException">The text contains a control code that cannot be represented here.</exception>
     private static string EscapeCppString(string s)
     {
+        if (s.Any(character => char.IsControl(character) && character is not ('\t' or '\r' or '\n')))
+            throw new NotSupportedException("The generated Unreal string contains an unsupported control character.");
         return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r").Replace("\t", "\\t");
     }
 

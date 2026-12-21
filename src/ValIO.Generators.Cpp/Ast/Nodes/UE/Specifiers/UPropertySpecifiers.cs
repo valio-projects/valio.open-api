@@ -8,6 +8,10 @@ namespace ValIO.Generators.Cpp.Ast.Nodes.UE.Specifiers;
 /// </summary>
 public sealed class UPropertySpecifiers : IEquatable<UPropertySpecifiers>
 {
+    /// <summary>Excludes runtime bookkeeping from ordinary Unreal persistence and default JSON conversion.</summary>
+    /// <value>True when the reflected field is transient.</value>
+    public bool Transient { get; init; }
+
     /// <summary>
     /// EditAnywhere — свойство можно редактировать в Details Panel
     /// </summary>
@@ -88,6 +92,7 @@ public sealed class UPropertySpecifiers : IEquatable<UPropertySpecifiers>
     /// <param name="other">The instance to compare.</param>
     /// <returns>True when all stored members are equal.</returns>
     public bool Equals(UPropertySpecifiers? other) => other is not null
+        && Transient == other.Transient
         && EqualityComparer<bool>.Default.Equals(EditAnywhere, other.EditAnywhere)
         && EqualityComparer<bool>.Default.Equals(BlueprintReadWrite, other.BlueprintReadWrite)
         && EqualityComparer<bool>.Default.Equals(BlueprintReadOnly, other.BlueprintReadOnly)
@@ -100,7 +105,7 @@ public sealed class UPropertySpecifiers : IEquatable<UPropertySpecifiers>
     public override bool Equals(object? obj) => obj is UPropertySpecifiers other && Equals(other);
 
     /// <inheritdoc />
-    public override int GetHashCode() => HashCode.Combine(EditAnywhere, BlueprintReadWrite, BlueprintReadOnly, BlueprintAssignable, Category, DisplayName, Meta);
+    public override int GetHashCode() => HashCode.Combine(Transient, EditAnywhere, BlueprintReadWrite, BlueprintReadOnly, BlueprintAssignable, Category, DisplayName, Meta);
 
     /// <summary>Compares two values for equality.</summary>
     /// <param name="left">The first value.</param>

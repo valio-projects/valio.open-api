@@ -249,15 +249,12 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
 
         if (options.MockLibrary != null)
             yield return "Option 'exactJsonNumbers' does not support generated mock handlers";
-
-        if (options.GenerateDefaultValues)
-            yield return "Option 'exactJsonNumbers' does not support generated model default value constants";
     }
 
     /// <inheritdoc />
     public IReadOnlyList<OptionDescription> GetOptionDescriptions() =>
     [
-        new(Name: "generateDefaultValues", Description: "Export explicitly specified non-null OpenAPI default values.",
+        new(Name: "generateDefaultValues", Description: "Export explicit OpenAPI defaults including null. Requests keep omitted values absent.",
             DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Models"),
         new(Name: "exactJsonNumbers", Description: "Preserve decimal and int64 JSON numbers with lossless-json. Requires Zod 4.",
             DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),

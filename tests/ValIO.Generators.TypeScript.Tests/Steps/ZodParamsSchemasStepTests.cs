@@ -69,9 +69,10 @@ public class ZodParamsSchemasStepTests
         paramsSchema.Content.Should().Contain("GetUserByIdRouteParamsSchema: ZodSchema<GetUserByIdParams, z.ZodTypeDef, unknown>");
     }
 
-    /// <summary>Verifies parameter coercion preserves false strings alongside defaults and descriptions.</summary>
+    /// <summary>Verifies parameter coercion preserves false strings and omitted values.</summary>
+    /// <returns>The generated parameter schema assertions.</returns>
     [Test]
-    public async Task Zod_QueryParams_Coerce_Default_AndDescribe()
+    public async Task Zod_QueryParams_Coerce_KeepPresence_AndDescribe()
     {
         var doc = await OpenApiFixture.LoadAsync("TypeScript/numeric-query-param.json");
         var ctx = await _harness.RunAsync(doc, new TypeScriptGenerationOptions
@@ -82,8 +83,7 @@ public class ZodParamsSchemasStepTests
 
         var paramsSchema = ctx.GeneratedFiles.First(f =>
             f.RelativePath.EndsWith("listItems.params.schema.ts", StringComparison.Ordinal));
-        // page: integer, optional, default 10, described.
-        paramsSchema.Content.Should().Contain("z.coerce.number().int().optional().default(10).describe(\"Page number (1-based).\")");
+        paramsSchema.Content.Should().Contain(".optional().describe(\"Page number (1-based).\")").And.NotContain(".default(");
         // The nonempty string "false" must be parsed as false instead of JavaScript truthiness.
         paramsSchema.Content.Should().Contain("z.enum([\"true\", \"false\"]).transform((value) => (value === \"true\"))");
         paramsSchema.Content.Should().NotContain("z.coerce.boolean()");

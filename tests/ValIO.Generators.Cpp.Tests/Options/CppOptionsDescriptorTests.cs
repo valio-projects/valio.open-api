@@ -7,6 +7,7 @@ using ValIO.Generators.Cpp.Options;
 
 namespace ValIO.Generators.Cpp.Tests.Options;
 
+/// <summary>Exercises the shared C++ configuration reader and runtime-specific settings.</summary>
 [TestFixture]
 public class CppOptionsDescriptorTests
 {
@@ -160,6 +161,36 @@ public class CppOptionsDescriptorTests
         options.BlueprintCategory.Should().Be("Game");
         options.AddUnrealEngineIncludesInHeaders.Should().BeFalse();
         options.BaseAsyncActionClassName.Should().Be("UCustomAsync");
+    }
+
+    /// <summary>Checks that Unreal request labels require an explicit boolean opt-in.</summary>
+    [Test]
+    public void HttpTelemetry_RequiresExplicitUnrealOptIn()
+    {
+        var defaults = (CppGenerationOptions)_descriptor.ParseOptions([], out var errors)!;
+        errors.Should().BeEmpty();
+        defaults.EmitHttpTelemetry.Should().BeFalse();
+        Parse(FixtureFile.ReadJsonCase("Configuration/cpp-options.json", "ue-telemetry-disabled")).EmitHttpTelemetry.Should().BeFalse();
+        var enabled = Parse(FixtureFile.ReadJsonCase("Configuration/cpp-options.json", "ue-telemetry-enabled"));
+        enabled.EmitHttpTelemetry.Should().BeTrue();
+        _descriptor.ValidateOptions(enabled).Should().BeEmpty();
+        _descriptor.GetOptionDescriptions().Should().ContainSingle(option =>
+            option.Name == "emitHttpTelemetry" && option.DefaultValue == "false" && option.DependsOn == "runtime");
+    }
+
+    /// <summary>Checks diagnostics both when loading project JSON and when validating typed options.</summary>
+    /// <param name="fixture">The invalid option combination from the configuration fixtures.</param>
+    [TestCase("invalid-telemetry-flag")]
+    [TestCase("invalid-telemetry-runtime")]
+    public void HttpTelemetry_RejectsInvalidConfiguration(string fixture)
+    {
+        var raw = ParseRaw(FixtureFile.ReadJsonCase("Configuration/cpp-options.json", fixture));
+        var options = (CppGenerationOptions)_descriptor.ParseOptions(raw, out var errors)!;
+        errors.Should().ContainSingle(error => error.Contains("emitHttpTelemetry", StringComparison.Ordinal));
+        if (options.Runtime == CppRuntimeProfile.Std)
+            _descriptor.ValidateOptions(options).Should().Equal(errors);
+        else
+            options.EmitHttpTelemetry.Should().BeFalse();
     }
 
     /// <summary>Checks definition-only generation has a typed option that is visible in configuration metadata.</summary>

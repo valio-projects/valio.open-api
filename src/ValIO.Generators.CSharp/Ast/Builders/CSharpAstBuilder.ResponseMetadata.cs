@@ -5,6 +5,7 @@ using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.IR;
+using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Generators.CSharp.Ast.Nodes;
 
@@ -79,9 +80,11 @@ public partial class CSharpAstBuilder
             new IdentifierExpressionNode(new IdentifierNode("cancellationToken")),
         };
 
-        foreach (var (status, mediaType, bodyType) in MetadataRepresentations(operation))
+        foreach (var (field, status, mediaType, bodyType) in NamedRepresentations(operation))
         {
-            var decodedType = bodyType is not null && (status == -2 || status is >= 200 and < 300)
+            var binary = mediaType == "application/octet-stream" && bodyType is not null;
+            var decodedType = binary ? new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Binary }
+                : bodyType is not null && (status == -2 || status is >= 200 and < 300)
                 ? success?.Type ?? bodyType
                 : bodyType;
             var contract = new List<ExpressionNode>
@@ -91,8 +94,8 @@ public partial class CSharpAstBuilder
                 decodedType is null ? new LiteralExpressionNode(null, LiteralKind.Null) : ValidationType(decodedType),
             };
             if (_options.DetailedValidation && decodedType is not null)
-                contract.Add(ValidationCall(local, "Decoder", ValidationRules(decodedType, decodedType is not IrOptionalType).ToArray(),
-                    BuildType(decodedType)));
+                contract.Add(ValidationCall(local, binary ? "BinaryDecoder" : "Decoder", [RuleReference(operation, field)],
+                    binary ? null : BuildType(decodedType)));
             arguments.Add(new CallExpressionNode(new IdentifierExpressionNode(new IdentifierNode("ApiResponseContract")),
                 contract, isNewExpression: true));
         }
@@ -111,7 +114,7 @@ public partial class CSharpAstBuilder
         yield return new VariableDeclarationStatementNode(metadata.Identifier, initializer: new AwaitExpressionNode(call));
         yield return new ExpressionStatementNode(ValidationCall(local, "CheckHeaders", [
             new MemberAccessExpressionNode(metadata, new IdentifierNode("StatusCode")),
-            new MemberAccessExpressionNode(new MemberAccessExpressionNode(metadata, new IdentifierNode("Headers")), new IdentifierNode("Keys"))
+            new MemberAccessExpressionNode(metadata, new IdentifierNode("Headers"))
         ]));
         yield return new ReturnStatementNode(metadata);
     }
@@ -120,7 +123,7 @@ public partial class CSharpAstBuilder
     /// <remarks>Negative status values represent ranges, such as -2 for 2XX. A declaration without a schema on a nonempty media type is unconfirmed.</remarks>
     /// <param name="operation">The operation whose response contracts are projected.</param>
     /// <returns>One row for each supported media type or declared absence, including exact unsupported statuses to block range fallback.</returns>
-    private static IEnumerable<(int Status, string? MediaType, IrType? Type)> MetadataRepresentations(IrOperation operation)
+    private IEnumerable<(int Status, string? MediaType, IrType? Type)> MetadataRepresentations(IrOperation operation)
     {
         foreach (var response in operation.Responses)
         {
@@ -146,7 +149,7 @@ public partial class CSharpAstBuilder
             if (response.MediaTypes.Count > 0)
             {
                 foreach (var media in response.MediaTypes)
-                    yield return (status, NormalizeMetadataMediaType(media.Name), IsJsonMediaType(media.Name) ? media.Type : null);
+                    yield return (status, NormalizeMetadataMediaType(media.Name), SupportedResponseType(media.Name, media.Type));
                 continue;
             }
 
@@ -157,8 +160,24 @@ public partial class CSharpAstBuilder
             }
 
             foreach (var media in response.ContentTypes.DefaultIfEmpty("application/json"))
-                yield return (status, NormalizeMetadataMediaType(media), IsJsonMediaType(media) ? response.Type : null);
+                yield return (status, NormalizeMetadataMediaType(media), SupportedResponseType(media, response.Type));
         }
+    }
+
+    /// <summary>Limits metadata decoding to representations with an unambiguous CLR wire codec.</summary>
+    /// <param name="media">The declared media key, with optional parameters.</param>
+    /// <param name="type">The schema for just this representation.</param>
+    /// <returns>The body type, or null when the response cannot be decoded safely.</returns>
+    private IrType? SupportedResponseType(string media, IrType? type)
+    {
+        if (type is null || IsJsonMediaType(media))
+            return type;
+        var format = NormalizeMetadataMediaType(media);
+        if (format == "application/octet-stream" && IsBinaryResponseType(type))
+            return type;
+        return format == "text/plain" && (IsEnumReference(type) || UnwrapNullableOrOptional(type) is IrPrimitiveType
+            { PrimitiveKind: not (IrPrimitiveKind.Any or IrPrimitiveKind.Null or IrPrimitiveKind.File or IrPrimitiveKind.Binary or IrPrimitiveKind.Void) })
+            ? type : null;
     }
 
     /// <summary>Normalizes a concrete OpenAPI representation to its HTTP media type.</summary>

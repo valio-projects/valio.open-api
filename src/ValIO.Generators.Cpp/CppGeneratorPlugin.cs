@@ -28,6 +28,7 @@ public sealed class CppGeneratorPlugin : IGeneratorPlugin
         var steps = new ICodeGenerationStep[]
         {
             // Each step selects its runtime profile through ShouldExecute.
+            new CppUeRulesStep(renderer),
             new CppUeModelsStep(renderer),
             new CppUeEnumsStep(renderer),
             new CppUeEndpointsStep(renderer),

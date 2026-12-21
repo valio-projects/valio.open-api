@@ -138,10 +138,13 @@ public sealed class TypeScriptParamsSchemasAstBuilder : AstBuilderBase
             var headerInterface = useFlatOnly ? $"{opPascal}Params" : $"{opPascal}HeaderParams";
             annotatedInterfaces.Add(headerInterface);
             declarations.AddRange(TypeScriptHeaderValidation.Build(operation, opPascal, headerInterface, _validation));
+            var headerRules = $"{opPascal}HeaderParamsConstraints";
+            if (declarations.Any(declaration => TypeScriptIdentifierUsage.References(declaration, headerRules)))
+                constraintConstNames.Add(headerRules);
         }
 
         var paramTypes = operation.PathParameters.Concat(operation.QueryParameters).Concat(operation.HeaderParameters)
-            .Select(p => p.Type).ToList();
+            .Select(p => p.Constraints == null ? p.Type : p.Type.WithConstraints(p.Constraints)).ToList();
         if (_validation.DetailedValidation)
         {
             annotatedInterfaces.Add($"{opPascal}Params");

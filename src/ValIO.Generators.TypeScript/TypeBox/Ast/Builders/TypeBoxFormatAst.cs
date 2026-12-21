@@ -20,7 +20,9 @@ internal static class TypeBoxFormatAst
     /// <returns>The original schema after its runtime format has been registered.</returns>
     public static ExpressionNode Register(string format, ExpressionNode schema)
     {
-        var predicate = StandardStringFormatAst.Build(format);
+        var predicate = format is "date" or "date-time" or "time" or "uuid"
+            ? StandardStringFormatAst.Build(format)
+            : ConstraintPredicates.Predicate(format);
         var formatLiteral = new LiteralExpressionNode(format, LiteralKind.String);
         var registration = new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot,
             Call(Member(Id("FormatRegistry"), "Has"), formatLiteral)),
@@ -30,14 +32,28 @@ internal static class TypeBoxFormatAst
         ])));
     }
 
+    /// <summary>Resolves known string formats and ignores unsupported application-specific annotations.</summary>
+    /// <param name="primitive">The primitive and its normalized schema format.</param>
+    /// <param name="uuidMode">The selected UUID validation mode.</param>
+    /// <returns>The registered format or null when the string is not checked through FormatRegistry.</returns>
+    internal static string? Format(IrPrimitiveType primitive, string uuidMode) => primitive.PrimitiveKind switch
+    {
+        IrPrimitiveKind.Date => "date",
+        IrPrimitiveKind.DateTime => "date-time",
+        IrPrimitiveKind.Time => "time",
+        IrPrimitiveKind.Uuid when uuidMode == TypeScriptOptionIds.UuidFormat.Guid => "uuid",
+        IrPrimitiveKind.String when primitive.Format is "email" or "uri" or "ipv4" or "ipv6" or "hostname"
+            or "duration" or "byte" => primitive.Format,
+        _ => null
+    };
+
     /// <summary>Determines whether inline schemas require a standard format registry import.</summary>
     /// <param name="type">The recursively inspected IR type.</param>
     /// <param name="uuidMode">The selected UUID validation mode.</param>
     /// <returns>True when a standard registered format is emitted locally.</returns>
     public static bool RequiresRegistry(IrType type, string uuidMode) => type switch
     {
-        IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Date or IrPrimitiveKind.DateTime or IrPrimitiveKind.Time } => true,
-        IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Uuid } => uuidMode == TypeScriptOptionIds.UuidFormat.Guid,
+        IrPrimitiveType primitive => Format(primitive, uuidMode) != null,
         IrArrayType array => RequiresRegistry(array.ElementType, uuidMode),
         IrDictionaryType dictionary => RequiresRegistry(dictionary.KeyType, uuidMode) || RequiresRegistry(dictionary.ValueType, uuidMode),
         IrNullableType nullable => RequiresRegistry(nullable.InnerType, uuidMode),

@@ -45,7 +45,9 @@ public sealed class TypeScriptResultsStep : ICodeGenerationStep
             IncludeResponseHeaders = opts?.IncludeResponseHeaders == true &&
                 opts.Transports.Any(transport => transport is TypeScriptOptionIds.Transport.Axios
                     or TypeScriptOptionIds.Transport.Fetch or TypeScriptOptionIds.Transport.Nextjs),
-            StreamBinaryResponses = TypeScriptBinaryResponse.UsesNextJsStreams(opts)
+            StreamBinaryResponses = TypeScriptBinaryResponse.UsesNextJsStreams(opts),
+            GenerateDefaultValues = opts?.GenerateDefaultValues == true,
+            ExactJsonNumbers = opts?.ExactJsonNumbers == true
         };
         var fileOrg = context.Configuration.FileOrganization;
         var clientsPath = fileOrg.ClientsPath ?? "api";

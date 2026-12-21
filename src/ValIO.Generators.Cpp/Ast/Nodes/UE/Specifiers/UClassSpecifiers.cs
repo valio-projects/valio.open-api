@@ -14,16 +14,16 @@ public sealed class UClassSpecifiers : IEquatable<UClassSpecifiers>
     /// </summary>
     public string? Category { get; init; }
 
-    /// <summary>
-    /// Meta-спецификаторы: meta = (Key = "Value", ...).
-    /// Пример: meta = (ExposedAsyncProxy = "AsyncTask")
-    /// </summary>
+    /// <summary>Passes reflection metadata through UCLASS, including the Blueprint proxy pin name.</summary>
+    /// <value>Metadata keys and their quoted string values.</value>
     public IReadOnlyDictionary<string, string> Meta { get; init; } =
         ImmutableDictionary<string, string>.Empty;
 
     /// <summary>
-    /// Предустановка: async action class с ExposedAsyncProxy
+    /// Exposes the typed proxy so Blueprint graphs can inspect or cancel the live action.
     /// </summary>
+    /// <param name="category">The generated operation category.</param>
+    /// <returns>The metadata shared by all typed Unreal actions.</returns>
     public static UClassSpecifiers AsyncAction(string? category = null) => new()
     {
         Category = category,

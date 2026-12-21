@@ -1,474 +1,170 @@
-# TypeScript Code Generation
+# Генерация клиента TypeScript
 
-ValIO поддерживает генерацию TypeScript клиентов, моделей и валидационных схем из OpenAPI спецификаций.
-
-## Возможности
-
-### Форматы моделей
-
-- **Interfaces** - TypeScript интерфейсы (по умолчанию)
-- **ValidationSchemas** - Zod/Yup/Valli схемы для валидации
-
-### HTTP клиенты
-
-- **Fetch** - стандартный JavaScript Fetch API (по умолчанию)
-- **Axios** - библиотека Axios для HTTP запросов
-
-### Query менеджеры
-
-- **TanStack Query** - React Query для управления состоянием запросов
-- Поддержка `useQuery` для GET запросов
-- Поддержка `useMutation` для POST/PUT/DELETE запросов
-
-### Валидационные библиотеки
-
-- **Zod** - схема-валидатор с TypeScript типами
-- **Yup** - (планируется)
-- **Valli** - (планируется)
-
-### Сериализация и десериализация
-
-При использовании валидационных схем (Zod/Yup/Valli) с TanStack Query:
-- **Сериализация** - валидация и преобразование данных перед отправкой запроса
-- **Десериализация** - валидация и преобразование данных после получения ответа (например, преобразование строк в даты)
-
-## Presence, nullability, and HTTP results
-
-TypeScript properties preserve independent OpenAPI presence and nullability:
-
-| Required | Nullable | Generated property | Zod property |
-| --- | --- | --- | --- |
-| yes | no | `value: T` | `schema` |
-| yes | yes | `value: T \| null` | `schema.nullable()` |
-| no | no | `value?: T` | `schema.optional()` |
-| no | yes | `value?: T \| null` | `schema.nullish()` |
-
-Zod 3 and Zod 4 both emit string-keyed dictionaries as `z.record(z.string(), valueSchema)`.
-Numeric model schemas validate the original value strictly: strings and null are not coerced to numbers, integer schemas reject fractional values, and OpenAPI bounds use culture-independent decimal syntax. Route and query parameter schemas retain their explicit coercion behavior.
-`uuidFormat: regex` validates a complete UUID, accepts uppercase and the all-zero UUID, and rejects
-prefixes, suffixes, and embedded newlines. Shared format imports are emitted for schemas that use them.
-
-Query parameter identifiers may be sanitized for TypeScript, but every implemented transport sends the original OpenAPI wire name: `Paging_Page` becomes `Paging.Page`. Optional `false` and `0` remain present.
-
-Axios clients accept `client?: AxiosInstance` after `signal`. If omitted, they use the configured
-`axios.customInstancePath` and `axios.customInstanceName` instance, preserving its interceptors.
-When at least one response has a body, a documented bodyless 2xx response remains a successful result
-variant with `body: undefined`; operations without response bodies return `Promise<void>`.
-For `allOf`, local redeclarations intersect inherited presence and value constraints. Multiple base
-interfaces that independently declare incompatible properties retain TypeScript's existing `extends`
-limitation and may require a schema redesign.
+ValIO создаёт модели, функции HTTP-клиента и типы результатов из OpenAPI. Схемы проверки, константы значений по умолчанию и обёртки TanStack Query включаются независимо.
 
 ## Конфигурация
 
-### Базовый пример
+Задайте параметры генератора в `projects.<проект>.options`. Для клиента без сторонней библиотеки достаточно `"transports": ["fetch"]`. В этом примере клиент также проверяет данные с помощью Zod 4 и предоставляет функции для React Query.
 
 ```json
 {
-  "language": "TypeScript",
-  "outputPath": "./generated",
-  "generateEnums": true,
-  "generateModels": true,
-  "generateClients": true,
-  "options": {
-    "typescript": {
-      "modelFormat": "Interfaces",
-      "httpClientLibrary": "Fetch",
-      "useTanStackQuery": false
+  "projects": {
+    "Catalog": {
+      "language": "TypeScript",
+      "schema": "./catalog.openapi.json",
+      "outputPath": "./src/generated",
+      "generateModels": true,
+      "generateEnums": true,
+      "generateClients": true,
+      "options": {
+        "transports": ["fetch", "axios"],
+        "validation": "zod4",
+        "detailedValidation": true,
+        "queryWrapper": "tanstack-react",
+        "queryTransport": "fetch",
+        "generateDefaultValues": true,
+        "includeResponseHeaders": true
+      }
     }
   }
 }
 ```
 
-### Полный пример с Zod и TanStack Query
+Установите зависимости в приложении, которое импортирует клиент. Для этого примера нужны `axios`, `zod` с точкой входа `zod/v4` и `@tanstack/react-query`. Для проверки через Valibot или TypeBox установите соответственно `valibot` или `@sinclair/typebox`. Общие функции проверки из `runtime/constraints.ts` используют встроенный `BigInt`. В тестах генератора TypeScript компилируется с `target: ES2022`, `strict: true` и библиотеками DOM.
 
-```json
-{
-  "language": "TypeScript",
-  "outputPath": "./generated",
-  "generateEnums": true,
-  "generateModels": true,
-  "generateClients": true,
-  "options": {
-    "typescript": {
-      "modelFormat": "ValidationSchemas",
-      "validationLibrary": "Zod",
-      "httpClientLibrary": "Axios",
-      "useTanStackQuery": true,
-      "serializeWithSchemas": true,
-      "deserializeWithSchemas": true,
-      "enumFormat": "Enum",
-      "useStrictNullChecks": true
-    }
-  },
-  "fileOrganization": {
-    "groupingStrategy": "ByTag",
-    "separateModels": true,
-    "separateClients": true,
-    "modelsPath": "models",
-    "clientsPath": "api"
-  },
-  "namingConvention": {
-    "models": "PascalCase",
-    "properties": "CamelCase",
-    "methods": "CamelCase",
-    "enums": "PascalCase"
-  }
-}
-```
+| Параметр | Назначение |
+|---|---|
+| `transports` | Одно имя или массив из `fetch`, `axios`, `ky`, `ofetch`, `got`, `undici`, `nextjs`, `solid`, `angular-rxjs`, `angular-promise`. По умолчанию используется Fetch |
+| `validation` | `zod3`, `zod4`, `valibot` или `typebox`. Без настройки генератор обычно пропускает схемы. Сокращение `zod` выбирает Zod 3 |
+| `detailedValidation` | Включает структурированные ошибки и функцию предварительной проверки. Если библиотека не указана, выбирает Zod 4 |
+| `generateDefaultValues` | Включает экспорт явно заданных значений по умолчанию |
+| `exactJsonNumbers` | Сохраняет десятичные и 64-битные числа через `lossless-json`. Требуется Zod 4 |
+| `queryWrapper` | Для TanStack Query выберите `tanstack-react`, `tanstack-vue`, `tanstack-angular`, `tanstack-solid` или `tanstack-svelte` |
+| `queryTransport` | Задаёт клиент для обёртки. Доступны `fetch`, `axios` и `ky`. По умолчанию берётся первый подходящий транспорт |
+| `enumFormat` | Представление перечислений. По умолчанию `union`. Для TypeScript enum выберите `enum` |
+| `uuidFormat` | `guid` проверяет каноническую запись UUID, `regex` использует общую регулярную маску, `string` оставляет строку без проверки UUID |
+| `resultTypePrefix`, `resultTypeSuffix` | Префикс и суффикс объединения типов ответов. По умолчанию имя имеет вид `ListRowsResults` |
+| `includeResponseHeaders` | Возвращает доступные заголовки в типизированных результатах Fetch, Axios и Next.js |
+| `throwOnResponseParseError`, `emitResponseParseErrorHook` | Настраивают обработку ошибок разбора типизированного ответа на Fetch, Axios и Next.js |
 
-## Опции конфигурации
+Все перечисленные логические параметры по умолчанию выключены. [Описание опций](../src/ValIO.Generators.TypeScript/Options/TypeScriptOptionsDescriptor.cs) содержит допустимые сочетания и названия.
 
-### TypeScript опции
+## Какие файлы получает приложение
 
-| Опция | Тип | По умолчанию | Описание |
-|-------|-----|--------------|----------|
-| `modelFormat` | `"Interfaces"` \| `"ValidationSchemas"` | `"Interfaces"` | Формат генерации моделей |
-| `validationLibrary` | `"Zod"` \| `"Yup"` \| `"Valli"` \| `null` | `null` | Библиотека валидации (требуется если `modelFormat = "ValidationSchemas"`) |
-| `httpClientLibrary` | `"Fetch"` \| `"Axios"` | `"Fetch"` | HTTP клиент для запросов |
-| `useTanStackQuery` | `boolean` | `false` | Использовать TanStack Query для управления запросами |
-| `serializeWithSchemas` | `boolean` | `true` | Валидировать и сериализовать данные через схемы перед отправкой |
-| `deserializeWithSchemas` | `boolean` | `true` | Валидировать и десериализовать данные через схемы после получения |
-| `enumFormat` | `"Enum"` \| `"UnionType"` | `"Enum"` | Формат генерации enum'ов |
-| `useStrictNullChecks` | `boolean` | `true` | Использовать strict null checks в TypeScript |
+При стандартной структуре файлы модели `Row` находятся в `models/row/`. Файл `row.ts` содержит тип и константы, а `row.schema.ts` содержит схему проверки. Для операции `listRows` каталог `api/listRows/` объединяет файлы параметров, результатов, транспортов и обёрток. Например, `listRows.fetch.ts` экспортирует функцию `listRows`, а `listRows.query.ts` экспортирует `getListRowsQueryOptions`. Доступные публичные символы также перечислены в сгенерированном `index.ts`.
 
-## Примеры использования
+Если у операции одна группа параметров пути, строки запроса или заголовков, её поля находятся прямо в `params`. При нескольких группах используйте `params.route`, `params.query` и `params.headers`. Тело всегда передаётся как `params.body` или `params.form`. Генератор может привести имя свойства к допустимому идентификатору TypeScript. В HTTP-запросе он использует исходное имя из OpenAPI. Например, свойство `Paging_Page` может соответствовать ключу `Paging.Page`.
 
-### Генерация интерфейсов с Fetch
+### Присутствие и null
 
-```json
-{
-  "language": "TypeScript",
-  "outputPath": "./src/generated",
-  "options": {
-    "typescript": {
-      "modelFormat": "Interfaces",
-      "httpClientLibrary": "Fetch"
-    }
-  }
-}
-```
+| Поле обязательно | Допускает null | Тип TypeScript | Схема Zod |
+|---|---|---|---|
+| Да | Нет | `value: T` | `schema` |
+| Да | Да | `value: T \| null` | `schema.nullable()` |
+| Нет | Нет | `value?: T` | `schema.optional()` |
+| Нет | Да | `value?: T \| null` | `schema.nullable().optional()` |
 
-**Результат:**
-- `models/user.model.ts` - интерфейс `User`
-- `api/users.client.ts` - клиент с методами для работы с пользователями
+`requestBody.required` управляет наличием самого тела. Обязательные поля внутри схемы проверяются, когда тело передано. В JSON явно переданные `null`, `0`, `false` и пустая строка различаются. Для параметров пути, запроса и заголовков отправляйте значения в соответствии с их способом сериализации. В них нет универсального представления JSON `null`.
 
-### Генерация Zod схем с Axios
+## Экспорт правил и значений по умолчанию
 
-```json
-{
-  "language": "TypeScript",
-  "outputPath": "./src/generated",
-  "options": {
-    "typescript": {
-      "modelFormat": "ValidationSchemas",
-      "validationLibrary": "Zod",
-      "httpClientLibrary": "Axios"
-    }
-  }
-}
-```
+Генератор экспортирует объект `as const` для каждой группы с объявленными ограничениями или форматом. При `generateDefaultValues: true` появляется отдельный объект `DefaultValues`, если в группе есть хотя бы один явный `default`. Объекты экспортируются и при отключённой проверке. Для каждой строки таблицы замените окончание `Constraints` на `DefaultValues`, чтобы получить имя соответствующей константы.
 
-**Результат:**
-- `models/user.schema.ts` - Zod схема `UserSchema`
-- `api/users.client.ts` - Axios клиент
+| Часть контракта | Пример обращения |
+|---|---|
+| Поле модели | `RowConstraints.price.multipleOf` |
+| Корневая схема модели | `RowRootConstraints.value.minProperties` |
+| Путь | `ListRowsRouteParamsConstraints.code.pattern` |
+| Строка запроса | `ListRowsQueryParamsConstraints.offset.min` |
+| Заголовок запроса | `ListRowsHeaderParamsConstraints.limit.max` |
+| Тело запроса | `SaveAmountsBodyParamsConstraints.body.items.format` |
+| Форма | `UploadFormParamsConstraints.form.maxProperties` |
+| Тело ответа | `ListRowsResult200Constraints.body.uniqueItems` |
+| Заголовки ответа | `ListRowsResult200HeadersConstraints["X-Count"].min` |
 
-### Генерация с TanStack Query
+Значение `default` служит подсказкой для инициализации формы или вызова. Валидация сохраняет пропуск параметра. Обязательные параметры с `default` остаются обязательными. В константе сохраняются `false`, `0`, `""`, массивы, объекты и явный `null`. При отсутствии `default` поле пропускается. Для свойств JSON-объекта формы используйте константы его модели.
 
-```json
-{
-  "language": "TypeScript",
-  "outputPath": "./src/generated",
-  "options": {
-    "typescript": {
-      "modelFormat": "Interfaces",
-      "httpClientLibrary": "Axios",
-      "useTanStackQuery": true
-    }
-  }
-}
-```
-
-**Результат:**
-- `models/user.model.ts` - интерфейс `User`
-- `api/users.client.ts` - Axios клиент
-- `api/users.queries.ts` - TanStack Query хуки (`useGetUsers`, `useCreateUser`, и т.д.)
-
-### Полная интеграция: Zod + Axios + TanStack Query
-
-```json
-{
-  "language": "TypeScript",
-  "outputPath": "./src/generated",
-  "options": {
-    "typescript": {
-      "modelFormat": "ValidationSchemas",
-      "validationLibrary": "Zod",
-      "httpClientLibrary": "Axios",
-      "useTanStackQuery": true,
-      "serializeWithSchemas": true,
-      "deserializeWithSchemas": true
-    }
-  }
-}
-```
-
-**Результат:**
-- `models/user.schema.ts` - Zod схема с валидацией
-- `api/users.client.ts` - Axios клиент
-- `api/users.queries.ts` - TanStack Query хуки с автоматической валидацией и преобразованием типов
-
-## Использование в коде
-
-### С интерфейсами и Fetch
+В примере операция имеет параметры пути и строки запроса. Приложение само выбирает, отправлять ли значения из документа.
 
 ```typescript
-import { UsersClient } from './api/users.client';
-import type { User } from './models/user.model';
+import { listRows } from "./generated/api/listRows/listRows.fetch"
+import { ListRowsQueryParamsDefaultValues } from "./generated/api/listRows/listRows.params"
 
-const client = new UsersClient('https://api.example.com');
-
-// Получение пользователей
-const users: User[] = await client.getUsers();
-
-// Создание пользователя
-const newUser: User = await client.createUser({
-  name: 'John Doe',
-  email: 'john@example.com'
-});
+const route = { code: "A" }
+const fromServer = await listRows({ route })
+const fromContract = await listRows({
+  route,
+  query: { ...ListRowsQueryParamsDefaultValues, enabled: false }
+})
 ```
 
-### С Zod схемами и Axios
+В TanStack Query передавайте ту же структуру в `getListRowsQueryOptions(params)`. Ключ учитывает путь и параметры запроса. Ключ запроса с отсутствующим `offset` может отличаться от ключа запроса с явным `offset: 0`. Заголовки авторизации в ключ не копируются. Разделяйте кеши разных пользовательских сессий на уровне приложения.
+
+## Что проверяет схема
+
+- Числовые правила `min` и `max` включают границу, `exclusiveMin` и `exclusiveMax` исключают её. Для кратности `multipleOf` используется десятичное представление. Значение `0.3` кратно `0.1`, а `0.30000000000000004` отклоняется. Рядом с `multipleOf` экспортируется строка `multipleOfExact`. Для непредставимых без округления границ есть соответствующая строка, например `minExact`.
+- Форматы целых чисел определяют диапазон. В обычном режиме для `int64` и `uint64` валидаторы ограничены безопасным диапазоном JS `number`. Для всего диапазона используйте точные числа.
+- `minLength` и `maxLength` считают кодовые точки Unicode. Символ `😀` занимает одну позицию. Составной символ с отдельным комбинируемым знаком может занимать две. `pattern` использует регулярные выражения ECMAScript с флагом `u` и поддерживает старые маски, допустимые только без этого флага.
+- `minItems` и `maxItems` относятся к массиву. При `uniqueItems: true` объекты с одинаковыми полями в разном порядке считаются равными. Ограничения элементов хранятся в `items`, значений словаря в `additionalProperties`. Для объектов действуют `minProperties` и `maxProperties`.
+- Даты, время и UUID сохраняются как строки. Поддерживаемые проверки строк включают `date`, `date-time`, `time`, `uuid`, `email`, `uri`, `hostname`, `ipv4`, `ipv6` и `duration`. Пользовательский формат остаётся в метаданных. Его предметную семантику проверяет приложение.
+- Модели и тела ответов требуют правильные JSON-типы. Zod принимает для числового параметра также десятичную строку, если преобразование сохраняет её числовое значение. Пустая строка, пробелы, массив и `false` не превращаются в ноль. Логические параметры допускают строки `"true"` и `"false"`.
+
+Для `allOf` проверяются составляющие схемы и локальные уточнения. Для `oneOf` подходит ровно одна альтернатива. При конфликте одноимённых свойств нескольких базовых интерфейсов TypeScript может отклонить их совместное наследование. В этом случае согласуйте свойства в исходном контракте.
+
+## Точные числа JSON
+
+Включите `"validation": "zod4"` и `"exactJsonNumbers": true`, затем добавьте зависимость `lossless-json`. Клиенты Fetch, Axios и Next.js разбирают исходный JSON до преобразования в JavaScript `number`. Поля `number/decimal`, `integer/int64` и `integer/uint64` получают тип `LosslessNumber`. Обычные целые и дробные значения сохраняют тип `number`.
 
 ```typescript
-import { UsersClient } from './api/users.client';
-import { UserSchema } from './models/user.schema';
-import { z } from 'zod';
+import { LosslessNumber } from "lossless-json"
 
-const client = new UsersClient('https://api.example.com');
-
-// Валидация перед отправкой
-const userData = UserSchema.parse({
-  name: 'John Doe',
-  email: 'john@example.com'
-});
-
-const newUser = await client.createUser(userData);
+const revision = new LosslessNumber("9007199254740993")
+const amount = new LosslessNumber("0.100000000000000001")
 ```
 
-### С TanStack Query
+Создавайте такие значения из исходной строки. Преобразование уже округлённого `number` не восстановит потерянные цифры. Для отображения и передачи через границу серверного и клиентского кода используйте `.toString()`. В JSON клиент отправляет числовые токены без кавычек, в пути, строке запроса и заголовках поддерживаются отдельные числа и их массивы.
 
-```typescript
-import { useGetUsers, useCreateUser } from './api/users.queries';
-import type { User } from './models/user.model';
+Сочетание с `generateDefaultValues` сохраняет точные типы и в экспортированных значениях, включая массивы и словари. Режим требует явных числовых форматов. Он исключает автоматически создаваемые mock-обработчики, числовые перечисления с 64-битными значениями, точные числа в телах вне JSON и совмещение точного JSON с бинарным ответом в одной операции Axios.
 
-function UsersList() {
-  const { data: users, isLoading } = useGetUsers();
-  const createUserMutation = useCreateUser();
+## Тела запросов и ответов
 
-  const handleCreate = () => {
-    createUserMutation.mutate({
-      name: 'John Doe',
-      email: 'john@example.com'
-    });
-  };
+Для JSON используйте типизированное значение `body`. Генератор распознаёт типы с суффиксом `+json`, регистр имени и параметр `charset` не влияют на выбор кодировки тела.
 
-  if (isLoading) return <div>Loading...</div>;
+Для запроса и ответа `text/plain` без схемы клиент использует `string`. Текст передаётся без JSON-кавычек. Для `application/octet-stream` без схемы или с простой строкой без формата клиент принимает и возвращает `Blob`, как при явном `format: binary`. Массив байтов представлен типом `Uint8Array`. Если передать срез массива, в запрос попадут только байты среза. Пропущенное необязательное тело не отправляется.
 
-  return (
-    <div>
-      {users?.map(user => <div key={user.id}>{user.name}</div>)}
-      <button onClick={handleCreate}>Create User</button>
-    </div>
-  );
-}
-```
+Для `multipart/form-data` и `application/x-www-form-urlencoded` передайте поля в `form`. Повторяющиеся поля массива сохраняют порядок. При отправке `FormData` позвольте HTTP-клиенту выбрать разделитель частей.
 
-### С Zod + TanStack Query (автоматическая валидация)
+Если в операции описан хотя бы один ответ с телом, результат содержит `status`, `body`, `isSuccessful` и `isFailed`. Проверяйте статус перед обращением к полям конкретной модели. Документированный успешный ответ без тела сохраняет `body: undefined`. Операции без тел ответов возвращают `Promise<void>` в асинхронных клиентах. В Angular RxJS результат доступен через Observable.
 
-```typescript
-import { useGetUsers, useCreateUser } from './api/users.queries';
-import type { User } from './models/user.model';
+`includeResponseHeaders` добавляет `result.headers` в результаты Axios, Fetch и Next.js. Имена в полученной карте приведены к нижнему регистру, значения представлены строками. Например, `result.headers?.location` может вернуть адрес ресурса. Axios соединяет массивы через запятую с пробелом. Браузер может скрыть часть полей из-за CORS. Отсутствующий заголовок имеет значение `undefined`. Константы с описанием схем заголовков ответа сохраняют исходные имена из OpenAPI.
 
-function UsersList() {
-  // useGetUsers автоматически валидирует ответ через UserSchema
-  // и преобразует типы (например, строки в даты)
-  const { data: users, isLoading } = useGetUsers();
-  
-  // useCreateUser автоматически валидирует входные данные
-  // и преобразует их перед отправкой
-  const createUserMutation = useCreateUser();
+Можно передать собственный `AxiosInstance` после аргумента `signal`. Без него применяется настроенный экземпляр `axios.customInstancePath` и `axios.customInstanceName`, если он задан.
 
-  const handleCreate = () => {
-    // Данные автоматически валидируются через UserSchema
-    createUserMutation.mutate({
-      name: 'John Doe',
-      email: 'john@example.com'
-    });
-  };
+## Диагностика
 
-  // users уже валидированы и имеют правильные типы
-  return (
-    <div>
-      {users?.map(user => (
-        <div key={user.id}>
-          {user.name} - {user.createdAt.toLocaleDateString()}
-        </div>
-      ))}
-    </div>
-  );
-}
-```
+При `detailedValidation: true` функция вида `validateListRowsRequest(params)` проверяет аргументы до отправки. Ошибка `ValioValidationError` содержит `operationId`, этап `request` или `response`, статус и массив `issues`. До получения ответа статус равен нулю. Каждая проблема указывает путь и код, например `request.query.offset` и `MINIMUM`. Для строк поле `size` считает кодовые точки. В диагностике заголовков скрываются значения и размеры.
 
-## Организация файлов
-
-### Отдельные папки для моделей и клиентов
-
-```json
-{
-  "fileOrganization": {
-    "separateModels": true,
-    "separateClients": true,
-    "modelsPath": "models",
-    "clientsPath": "api"
-  }
-}
-```
-
-**Структура:**
-```
-generated/
-├── models/
-│   ├── user.model.ts
-│   └── product.model.ts
-└── api/
-    ├── users.client.ts
-    └── products.client.ts
-```
-
-### Все в одной папке
-
-```json
-{
-  "fileOrganization": {
-    "separateModels": false,
-    "separateClients": false
-  }
-}
-```
-
-**Структура:**
-```
-generated/
-├── user.model.ts
-├── product.model.ts
-├── users.client.ts
-└── products.client.ts
-```
-
-## Enum форматы
-
-### TypeScript enum
-
-```json
-{
-  "options": {
-    "typescript": {
-      "enumFormat": "Enum"
-    }
-  }
-}
-```
-
-**Результат:**
-```typescript
-export enum Status {
-  Active = "active",
-  Inactive = "inactive"
-}
-```
-
-### Union type
-
-```json
-{
-  "options": {
-    "typescript": {
-      "enumFormat": "UnionType"
-    }
-  }
-}
-```
-
-**Результат:**
-```typescript
-export type Status = "active" | "inactive";
-```
-
-## Зависимости
-
-### Для Fetch клиентов
-
-Никаких дополнительных зависимостей не требуется.
-
-### Для Axios клиентов
-
-```bash
-npm install axios
-```
-
-### Для TanStack Query
-
-```bash
-npm install @tanstack/react-query
-```
-
-### Для Zod схем
-
-```bash
-npm install zod
-```
-
-## Ограничения и известные проблемы
-
-1. **Циклические зависимости**: ValIO автоматически обнаруживает и обрабатывает циклические ссылки в схемах
-2. **AllOf/OneOf**: В текущей реализации используется первый тип из списка. Полная поддержка intersection/union типов планируется
-3. **Форматы дат**: При использовании Zod схем с `deserializeWithSchemas`, строки автоматически преобразуются в Date объекты согласно схеме
-
-## Примеры конфигураций
-
-См. файлы:
-- `valio.config.typescript.example.json` - полный пример конфигурации
-- `valio.config.example.json` - пример для C#
-
-### Explicit default values
-
-Set `options.generateDefaultValues` to `true` to export `{Model}DefaultValues` and `{Operation}RouteParamsDefaultValues` / `{Operation}QueryParamsDefaultValues` constants. Only explicitly specified non-null OpenAPI defaults are included; requiredness and nullability of generated types do not change. The option defaults to `false`. Validation constraint constants are generated independently when constraints exist.
-
-### Exact JSON numbers
-
-Set <code>"exactJsonNumbers": true</code> and <code>"validation": "zod4"</code> in the TypeScript project and install lossless-json in the SDK consumer. The generated Next.js, Axios, and Fetch clients read the original JSON tokens. Models represent number/decimal and integer/int64 as LosslessNumber instances. Create one from form text and use its toString() value when formatting or passing data across a server-to-client boundary. JSON request bodies serialize these values as numeric tokens. Ordinary numeric and string fields retain their TypeScript types.
-
-Exact numeric values are supported in JSON bodies and as scalar or array path, query, and header values. The mode currently requires explicit contracts and excludes generated mock handlers, exported default value constants, exact numeric form fields, and mixed JSON and binary Axios responses.
-
-### Response headers
-
-Set `options.includeResponseHeaders` to `true` to include the received headers on typed Axios, Fetch, and Next.js results. Read a header by its lowercase name, for example `result.headers?.location` for an HTTP 202 response. Missing headers are `undefined`. Header values are strings in the representation exposed by the transport; Axios arrays are joined with a comma and a space. A browser can expose only the headers allowed by its CORS policy.
-
-The option defaults to `false`. It does not change void return types or make other transports return headers. A generated Next.js client returning `Promise<void>` resolves for a successful HTTP response and rejects with the status in the error message for a failed response.
-
-### Response parse errors
-
-Set `options.throwOnResponseParseError` to `true` to reject a malformed typed response with `ValioResponseParseError` on Axios, Fetch, and Next.js. The error includes the original `cause`, `operationId`, HTTP `status`, parse `phase` (`json` or `schema`), and the available response correlation headers. Invalid successful responses throw by default. With both options off, existing clients retain their original behavior.
-
-Set `options.emitResponseParseErrorHook` to `true` to accept a synchronous `onResponseParseError` callback in the existing request options. Its argument contains the error, transport, method and URL along with the native response and effective request options. Axios provides the `AxiosResponse` and its request configuration. Fetch and Next.js provide the `Response` and the `RequestInit` sent to fetch. The callback is removed from the options passed to the HTTP transport.
+У Axios, Fetch и Next.js параметр `throwOnResponseParseError` включает исключение `ValioResponseParseError` при ошибке разбора типизированного HTTP-ответа с ошибкой. Некорректный успешный ответ по умолчанию отклоняется. При `emitResponseParseErrorHook: true` можно задать синхронный обработчик в параметрах запроса.
 
 ```typescript
 const result = await getReport({
-    onResponseParseError({ error, method, url }) {
-        reportParseFailure({ operation: error.operationId, method, status: error.status, phase: error.phase });
-        return isRecoverableReportUrl(url) ? "return-undefined" : "throw";
-    },
-});
+  onResponseParseError({ error }) {
+    reportParseFailure({
+      operation: error.operationId,
+      status: error.status,
+      phase: error.phase
+    })
+    return "throw"
+  }
+})
 ```
 
-Return `undefined` from the hook to use the generated policy. Return `"throw"` to reject with the typed error or `"return-undefined"` to receive a failed result with the original status and an undefined body. A hook that throws leaves the configured outcome in effect and preserves the original parse error. Empty contract responses, unsupported failure media, cancellation, and network failures follow the ordinary transport behavior. The request, response, and original exception can contain private details. Select only the fields needed for telemetry.
+Возврат `undefined` оставляет настроенное поведение, `"throw"` отклоняет вызов, `"return-undefined"` возвращает неуспешный результат с исходным статусом и `body: undefined`. Исключение из самого обработчика сохраняет исходную ошибку и политику. Обработчик получает исходные данные транспорта, которые могут содержать приватную информацию. Выбирайте для телеметрии только необходимые поля. Отмена запроса и сетевые ошибки обрабатываются транспортом отдельно.
+
+## Проверки
+
+- [ZodWireRulesTests](../tests/ValIO.Generators.TypeScript.Tests/Integration/ZodWireRulesTests.cs) охватывает предварительную проверку, React Query, экспорт правил, точность и передачу значений в Fetch.
+- [ValibotConstraintsTests](../tests/ValIO.Generators.TypeScript.Tests/Integration/ValibotConstraintsTests.cs) и [TypeBoxConstraintTests](../tests/ValIO.Generators.TypeScript.Tests/Integration/TypeBoxConstraintTests.cs) проверяют формы, запросы и ответы с настоящими библиотеками.
+- [ExactJsonNumbersTests](../tests/ValIO.Generators.TypeScript.Tests/Integration/ExactJsonNumbersTests.cs) проверяет передачу чисел клиентами Fetch, Axios и Next.js.
+- [RawBodyTransportTests](../tests/ValIO.Generators.TypeScript.Tests/Integration/RawBodyTransportTests.cs) и [RawNativePayloadTests](../tests/ValIO.Generators.TypeScript.Tests/Integration/RawNativePayloadTests.cs) проверяют передачу текста и байтов в обоих направлениях на границе с HTTP-клиентами.
+- Для тестов категории `NodeIntegration` задайте `VALIO_VALIDATOR_NODE_MODULES` с путём к каталогу зависимостей из [Runtime/package.json](../tests/ValIO.Generators.TypeScript.Tests/Runtime/package.json). Без этого параметра проверки с Node пропускаются.

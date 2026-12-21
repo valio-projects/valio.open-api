@@ -58,13 +58,15 @@ public static class TypeScriptWireParameterObject
             preferMultilineFormat: true);
     }
 
-    /// <summary>Resolves default content types for request bodies that serialize to text.</summary>
+    /// <summary>Resolves declared media types while leaving multipart boundaries to the HTTP adapter.</summary>
     /// <param name="body">The optional request-body contract.</param>
     /// <param name="includeJson">Whether to explicitly describe JSON bodies.</param>
-    /// <returns>The required text content type, or no default for native multipart/binary values.</returns>
+    /// <returns>The MIME type to supply in the absence of an explicit caller override.</returns>
     internal static string? DefaultContentType(IrRequestBody? body, bool includeJson) => body switch
     {
-        { IsFormUrlEncoded: true } => "application/x-www-form-urlencoded",
+        { IsFormUrlEncoded: true } => body.ContentType,
+        { } when TypeScriptRawBody.IsText(body) || TypeScriptRawBody.IsBinary(body) => body.ContentType,
+        { IsJson: true, ContentType: { } mime } when includeJson || mime != "application/json" => mime,
         { IsJson: true } when includeJson => "application/json",
         _ => null,
     };

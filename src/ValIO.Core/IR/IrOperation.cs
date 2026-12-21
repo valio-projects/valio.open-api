@@ -336,25 +336,27 @@ public sealed class IrRequestBody : IEquatable<IrRequestBody>
     /// </summary>
     public string? Description { get; init; }
 
-    /// <summary>
-    /// True когда content type — application/json или null.
-    /// </summary>
-    public bool IsJson => ContentType is null or "application/json";
+    /// <summary>Recognizes JSON media types independently of case and media parameters.</summary>
+    /// <value>True for JSON, structured JSON suffixes, and the historical unspecified content type.</value>
+    public bool IsJson => NormalizeMediaType(ContentType) is not { Length: > 0 } media ||
+                          media == "application/json" || media.EndsWith("+json", StringComparison.Ordinal);
 
-    /// <summary>
-    /// True когда content type — multipart/form-data или application/x-www-form-urlencoded.
-    /// </summary>
-    public bool IsForm => ContentType is "multipart/form-data" or "application/x-www-form-urlencoded";
+    /// <summary>Determines whether the representation carries named form fields.</summary>
+    /// <value>True for URL-encoded and multipart forms.</value>
+    public bool IsForm => NormalizeMediaType(ContentType) is "multipart/form-data" or "application/x-www-form-urlencoded";
 
-    /// <summary>
-    /// True когда content type — multipart/form-data.
-    /// </summary>
-    public bool IsMultipartFormData => ContentType == "multipart/form-data";
+    /// <summary>Determines whether a multipart writer is required.</summary>
+    /// <value>True for multipart form data, including parameterized declarations.</value>
+    public bool IsMultipartFormData => NormalizeMediaType(ContentType) == "multipart/form-data";
 
-    /// <summary>
-    /// True когда content type — application/x-www-form-urlencoded.
-    /// </summary>
-    public bool IsFormUrlEncoded => ContentType == "application/x-www-form-urlencoded";
+    /// <summary>Determines whether fields require URL encoding.</summary>
+    /// <value>True for URL-encoded forms, including parameterized declarations.</value>
+    public bool IsFormUrlEncoded => NormalizeMediaType(ContentType) == "application/x-www-form-urlencoded";
+
+    /// <summary>Extracts a case-independent media token without changing the original wire declaration.</summary>
+    /// <param name="contentType">The full content type, possibly including parameters.</param>
+    /// <returns>The trimmed lowercase media token, or null for an unspecified declaration.</returns>
+    internal static string? NormalizeMediaType(string? contentType) => contentType?.Split(';', 2)[0].Trim().ToLowerInvariant();
 
     /// <summary>Determines whether another value has the same stored members.</summary>
     /// <param name="other">The instance to compare.</param>
@@ -413,7 +415,7 @@ public sealed class IrResponse : IEquatable<IrResponse>
     public required string StatusCode { get; init; }
     
     /// <summary>Gets the payload type of the first declared media type for existing generators.</summary>
-    /// <value>The selected payload type, or <see langword="null"/> when it has no schema.</value>
+    /// <value>The declared or inferred payload type, or null when the response has no known representation.</value>
     public IrType? Type { get; init; }
 
     /// <summary>Gets every media type declared for this response status in document order.</summary>
@@ -485,8 +487,8 @@ public sealed class IrResponseMediaType : IEquatable<IrResponseMediaType>
     /// <value>The key declared in the OpenAPI response content map.</value>
     public required string Name { get; init; }
 
-    /// <summary>Gets the schema for this response representation.</summary>
-    /// <value>The translated payload type, if the source declares a schema.</value>
+    /// <summary>Gets the payload type for this response representation.</summary>
+    /// <value>The translated schema or inferred raw body type, if known.</value>
     public IrType? Type { get; init; }
 
     /// <summary>Preserves the anonymous declaration before its generated type name is assigned.</summary>
@@ -523,6 +525,27 @@ public sealed class IrResponseMediaType : IEquatable<IrResponseMediaType>
 /// <summary>Describes a declared HTTP response header independently of its runtime presence.</summary>
 public sealed class IrResponseHeader : IEquatable<IrResponseHeader>
 {
+    /// <summary>Creates a response header using OpenAPI simple serialization by default.</summary>
+    public IrResponseHeader()
+    {
+    }
+
+    /// <summary>Copies the wire metadata when a name transformation replaces a referenced type.</summary>
+    /// <param name="source">The original header contract.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="source"/> is null.</exception>
+    [System.Diagnostics.CodeAnalysis.SetsRequiredMembers]
+    public IrResponseHeader(IrResponseHeader source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        Name = source.Name;
+        Description = source.Description;
+        Type = source.Type;
+        IsRequired = source.IsRequired;
+        Style = source.Style;
+        Explode = source.Explode;
+        ContentType = source.ContentType;
+    }
+
     /// <summary>Gets the original header name from the OpenAPI document.</summary>
     /// <value>The case-preserving wire name.</value>
     public required string Name { get; init; }
@@ -530,6 +553,22 @@ public sealed class IrResponseHeader : IEquatable<IrResponseHeader>
     /// <summary>Gets the source description of the header.</summary>
     /// <value>The header documentation, when supplied.</value>
     public string? Description { get; init; }
+
+    /// <summary>Gets the declared value representation of this response header.</summary>
+    /// <value>The header type with its schema constraints and default, or null when the header has no schema.</value>
+    public IrType? Type { get; init; }
+
+    /// <summary>Gets the serialization strategy for a schema-based header.</summary>
+    /// <value>The declared style, or simple when omitted.</value>
+    public IrParameterStyle Style { get; init; } = IrParameterStyle.Simple;
+
+    /// <summary>Gets whether object entries are expanded as individual key-value pairs.</summary>
+    /// <value>The header's explode flag, false by default.</value>
+    public bool Explode { get; init; }
+
+    /// <summary>Distinguishes content-based headers from values serialized with a parameter style.</summary>
+    /// <value>The declared media type, or null when the header uses a direct schema.</value>
+    public string? ContentType { get; init; }
 
     /// <summary>Gets whether the source contract declares the header required.</summary>
     /// <value>True when an implementing server must send the header.</value>
@@ -541,13 +580,17 @@ public sealed class IrResponseHeader : IEquatable<IrResponseHeader>
     public bool Equals(IrResponseHeader? other) => other is not null
         && EqualityComparer<string>.Default.Equals(Name, other.Name)
         && EqualityComparer<string?>.Default.Equals(Description, other.Description)
+        && EqualityComparer<IrType?>.Default.Equals(Type, other.Type)
+        && Style == other.Style
+        && Explode == other.Explode
+        && ContentType == other.ContentType
         && EqualityComparer<bool>.Default.Equals(IsRequired, other.IsRequired);
 
     /// <inheritdoc />
     public override bool Equals(object? obj) => obj is IrResponseHeader other && Equals(other);
 
     /// <inheritdoc />
-    public override int GetHashCode() => HashCode.Combine(Name, Description, IsRequired);
+    public override int GetHashCode() => HashCode.Combine(Name, Description, Type, IsRequired, Style, Explode, ContentType);
 
     /// <summary>Compares two values for equality.</summary>
     /// <param name="left">The first value.</param>

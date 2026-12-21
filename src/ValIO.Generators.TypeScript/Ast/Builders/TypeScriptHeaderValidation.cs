@@ -36,7 +36,7 @@ internal static class TypeScriptHeaderValidation
         {
             var schema = $"{opName}Header_{header.Name}Schema";
             yield return new VariableDeclarationNode(new(schema), VariableDeclarationKind.Const,
-                initializer: validation.BuildParamsSchema([header]));
+                initializer: validation.BuildParamsSchema([header], validation.UsesConstraintConstants ? $"{opName}HeaderParamsConstraints" : null));
             var value = TypeScriptRequestPath.BuildParameterAccess(Id("headers"), header.Name, mayBeUndefined: true);
             var input = new ObjectLiteralExpressionNode([new PropertyAssignmentNode(new(header.Name), value)]);
             if (validation.DetailedValidation)

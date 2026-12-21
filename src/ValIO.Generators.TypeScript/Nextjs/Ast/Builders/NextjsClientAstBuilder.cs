@@ -498,7 +498,8 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
                 ? new CallExpressionNode(_exactJsonNumbers ? TypeScriptExactJson.Runtime("stringify") : Member(Id("JSON"), "stringify"),
                     ImmutableList.Create<ExpressionNode>(sources.BodySource))
                 : new CastExpressionNode(Simple("string", isPrimitive: true),
-                    new CastExpressionNode(Simple("unknown", isPrimitive: true), sources.BodySource, useAsOperator: true), useAsOperator: true);
+                    new CastExpressionNode(Simple("unknown", isPrimitive: true),
+                        TypeScriptRawBody.Encode(operation.RequestBody, sources.BodySource), useAsOperator: true), useAsOperator: true);
 
             if (sources.BodySourceMayBeUndefined)
                 props.Add(SpreadProperty(new ConditionalExpressionNode(
@@ -657,9 +658,7 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
             return Id("undefined");
         if (!_validation.IsEnabled || !Validation.ValidationTypes.IsValidatable(response.Type!))
             return responseData;
-        var schema = response.Type is IrModelReference modelRef
-            ? $"{modelRef.ModelName}Schema"
-            : Validation.ClientResponseSchemas.ResultSchemaName(_namingConverter, operation.MethodName, response.StatusCode);
+        var schema = Validation.ClientResponseSchemas.SchemaName(_namingConverter, operation, response);
         return TypeScriptClientValidation.Response(_validation, operation, schema, responseData, Member(Id("response"), "status"));
     }
 

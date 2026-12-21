@@ -7,7 +7,7 @@ public sealed class TypeScriptGenerationOptions
     /// <value>False by default. Enabling this without choosing a validator selects Zod 4.</value>
     public bool DetailedValidation { get; set; }
 
-    /// <summary>Whether to export explicitly specified non-null OpenAPI defaults.</summary>
+    /// <summary>Whether to export explicit OpenAPI defaults, including null, without inserting them into requests.</summary>
     /// <value>False unless default-value constants are requested.</value>
     public bool GenerateDefaultValues { get; set; }
 

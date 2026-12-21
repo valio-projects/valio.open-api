@@ -3,9 +3,6 @@ using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.IR;
-using ValIO.Core.IR.Enums;
-using ValIO.Core.IR.Types;
-using ValIO.Core.IR.Utilities;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
 using static ValIO.Generators.TypeScript.Validation.ValidationAst;
 
@@ -23,37 +20,23 @@ public static class TypeScriptResponseBody
     /// <param name="signal">The effective abort signal passed to the Fetch implementation.</param>
     /// <param name="preserveFailureMetadata">Whether unavailable failure bodies leave status and headers accessible.</param>
     /// <param name="preserveParseErrors">Whether configured parse policy decisions must reach the result boundary.</param>
-    /// <returns>A bodyless, text, or JSON expression selected from the response contract.</returns>
+    /// <returns>A bodyless, text, binary or JSON expression selected from the response contract.</returns>
     internal static ExpressionNode ReadFetch(IrOperation operation, ExpressionNode response, ExpressionNode decoder,
         ExpressionNode? fallback, ExpressionNode signal, bool preserveFailureMetadata, bool preserveParseErrors = false)
     {
         var status = new MemberAccessExpressionNode(response, new IdentifierNode("status"));
-        ExpressionNode? textCondition = null;
-        foreach (var variant in operation.Responses)
-        {
-            if (!int.TryParse(variant.StatusCode, out _))
-                continue;
-
-            var matches = TypeScriptResponseMedia.StatusMatches(status, variant.StatusCode);
-            if (variant.ContentTypes.Count == 1 && string.Equals(variant.ContentTypes[0], "text/plain", StringComparison.OrdinalIgnoreCase)
-                && variant.Type is { } type && IrTypeQueries.UnwrapNullableOptional(type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String })
-            {
-                textCondition = Or(textCondition, matches);
-                continue;
-            }
-
-            foreach (var media in TypeScriptResponseMedia.Alternatives(operation, variant).Where(TypeScriptResponseMedia.IsPlainText))
-                textCondition = Or(textCondition, new BinaryExpressionNode(matches, BinaryOperator.LogicalAnd, TypeScriptResponseMedia.Matches(media.Name)));
-        }
+        var text = new AwaitExpressionNode(Call(Member(response, "text")));
+        var blob = new AwaitExpressionNode(Call(Member(response, "blob")));
+        var buffer = new AwaitExpressionNode(Call(Member(response, "arrayBuffer")));
+        var bytes = new CallExpressionNode(Id("Uint8Array"), [buffer], isNewExpression: true);
+        decoder = TypeScriptRawBody.Select(operation, status, decoder, text, blob, bytes);
 
         var undocumentedFailure = UndocumentedFailure(operation, response, status);
         var isRawError = new BinaryExpressionNode(undocumentedFailure, BinaryOperator.LogicalAnd,
             new UnaryExpressionNode(UnaryOperator.LogicalNot, IsJsonResponse(response)));
 
         if (!preserveFailureMetadata)
-            textCondition = Or(textCondition, isRawError);
-        if (textCondition is not null)
-            decoder = new ConditionalExpressionNode(textCondition, new AwaitExpressionNode(Call(Member(response, "text"))), decoder);
+            decoder = new ConditionalExpressionNode(isRawError, text, decoder);
 
         ExpressionNode skipBody = new BinaryExpressionNode(undocumentedFailure, BinaryOperator.LogicalAnd, IsMissingBody(response));
         ExpressionNode skipped = Id("undefined");
@@ -124,7 +107,7 @@ public static class TypeScriptResponseBody
 
         var selectMedia = new List<StatementNode>();
         var responsesByMedia = variants.GroupBy(variant => string.Join("\n", variant.ContentTypes
-            .Select(media => media.ToLowerInvariant()).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)));
+            .Select(TypeScriptRawBody.Media).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)));
         foreach (var group in responsesByMedia)
         {
             var groupStatuses = group.Select(variant => int.Parse(variant.StatusCode)).Order().ToArray();
@@ -139,7 +122,17 @@ public static class TypeScriptResponseBody
         statements.Add(Local("matchesFailureMedia", Call(includes, Id(mediaTypeName))));
         var unsupported = new UnaryExpressionNode(UnaryOperator.LogicalNot, Id("matchesFailureMedia"));
         if (isMissingBody is not null)
+        {
+            // Zero bytes are valid text and file representations, even on a documented HTTP error.
+            if (variants.Any(variant => variant.ContentTypes.Any(name =>
+                TypeScriptRawBody.Media(name) is "text/plain" or "application/octet-stream")))
+            {
+                var raw = Or(TypeScriptResponseMedia.Matches("text/plain"), TypeScriptResponseMedia.Matches("application/octet-stream"));
+                isMissingBody = new BinaryExpressionNode(isMissingBody, BinaryOperator.LogicalAnd,
+                    new UnaryExpressionNode(UnaryOperator.LogicalNot, raw));
+            }
             statements.Add(Local("missingFailureBody", isMissingBody));
+        }
         const string name = "unmatchedFailureBody";
         statements.Add(Local(name, new BinaryExpressionNode(Id("hasDeclaredFailureMedia"), BinaryOperator.LogicalAnd,
             Or(isMissingBody is null ? null : Id("missingFailureBody"), unsupported))));

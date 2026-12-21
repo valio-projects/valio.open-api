@@ -80,22 +80,41 @@ function field(path: string, key: string): string {
     return /^[A-Za-z_$][\w$]*$/.test(key) ? path + "." + key : path + "[" + JSON.stringify(key) + "]";
 }
 
+// A custom validator can supply arbitrary messages. Only our known constants may leave the parser.
+const customCodes = new Set(["MIN_LENGTH", "MAX_LENGTH", "MIN_ITEMS", "MAX_ITEMS", "UNIQUE_ITEMS",
+    "MIN_PROPERTIES", "MAX_PROPERTIES", "MULTIPLE_OF", "MINIMUM", "MAXIMUM", "EXCLUSIVE_MINIMUM",
+    "EXCLUSIVE_MAXIMUM", "FORMAT"]);
+
 function category(issue: Entry, value: unknown): string {
     if (value === undefined) return "REQUIRED";
+    if ((issue.code === "custom" || issue.type === "check") && typeof issue.message === "string" && customCodes.has(issue.message))
+        return issue.message;
     if (typeof issue.type === "number") {
         const schema = record(issue.schema);
         if (typeof value === "string") {
-            if (typeof schema.minLength === "number" && value.length < schema.minLength) return "MIN_LENGTH";
-            if (typeof schema.maxLength === "number" && value.length > schema.maxLength) return "MAX_LENGTH";
+            const length = Array.from(value).length;
+            if (typeof schema.minLength === "number" && length < schema.minLength) return "MIN_LENGTH";
+            if (typeof schema.maxLength === "number" && length > schema.maxLength) return "MAX_LENGTH";
             if (schema.pattern || schema.format) return "FORMAT";
         }
         if (typeof value === "number") {
             if (typeof schema.minimum === "number" && value < schema.minimum) return "MINIMUM";
             if (typeof schema.maximum === "number" && value > schema.maximum) return "MAXIMUM";
+            if (typeof schema.exclusiveMinimum === "number" && value <= schema.exclusiveMinimum) return "EXCLUSIVE_MINIMUM";
+            if (typeof schema.exclusiveMaximum === "number" && value >= schema.exclusiveMaximum) return "EXCLUSIVE_MAXIMUM";
+            if (typeof schema.minimum === "string") return "MINIMUM";
+            if (typeof schema.maximum === "string") return "MAXIMUM";
+            if (typeof schema.exclusiveMinimum === "string") return "EXCLUSIVE_MINIMUM";
+            if (typeof schema.exclusiveMaximum === "string") return "EXCLUSIVE_MAXIMUM";
+            if (schema.multipleOf !== undefined) return "MULTIPLE_OF";
         }
         if (Array.isArray(value)) {
             if (typeof schema.minItems === "number" && value.length < schema.minItems) return "MIN_ITEMS";
             if (typeof schema.maxItems === "number" && value.length > schema.maxItems) return "MAX_ITEMS";
+            if (schema.uniqueItems === true) return "UNIQUE_ITEMS";
+        } else if (value !== null && typeof value === "object") {
+            if (typeof schema.minProperties === "number" && Object.keys(value).length < schema.minProperties) return "MIN_PROPERTIES";
+            if (typeof schema.maxProperties === "number" && Object.keys(value).length > schema.maxProperties) return "MAX_PROPERTIES";
         }
         if (schema.const !== undefined || Array.isArray(schema.enum)) return "ENUM";
         if (Array.isArray(schema.anyOf)) return "UNION";
@@ -105,6 +124,7 @@ function category(issue: Entry, value: unknown): string {
     if (min || issue.code === "too_big") {
         if (type === "string") return min ? "MIN_LENGTH" : "MAX_LENGTH";
         if (type === "array") return min ? "MIN_ITEMS" : "MAX_ITEMS";
+        if (issue.inclusive === false) return min ? "EXCLUSIVE_MINIMUM" : "EXCLUSIVE_MAXIMUM";
         return min ? "MINIMUM" : "MAXIMUM";
     }
     switch (issue.code ?? issue.type) {
@@ -115,6 +135,11 @@ function category(issue: Entry, value: unknown): string {
         case "max_length": return Array.isArray(value) ? "MAX_ITEMS" : "MAX_LENGTH";
         case "min_value": return "MINIMUM";
         case "max_value": return "MAXIMUM";
+        case "gt_value": return "EXCLUSIVE_MINIMUM";
+        case "lt_value": return "EXCLUSIVE_MAXIMUM";
+        case "not_multiple_of": case "multiple_of": return "MULTIPLE_OF";
+        case "min_entries": return "MIN_PROPERTIES";
+        case "max_entries": return "MAX_PROPERTIES";
         case "custom": return "CONSTRAINT";
         default: return "TYPE_MISMATCH";
     }
@@ -126,7 +151,8 @@ const codes = new Set(["invalid_type", "invalid_literal", "invalid_enum_value", 
     "invalid_format", "invalid_union", "invalid_union_discriminator", "invalid_key", "invalid_element",
     "invalid_date", "invalid_intersection_types", "invalid_arguments", "invalid_return_type", "unrecognized_keys",
     "too_small", "too_big", "not_multiple_of", "not_finite", "custom", "min_length", "max_length", "min_value",
-    "max_value", "email", "uuid", "regex", "enum", "picklist", "union", ...kinds]);
+    "max_value", "gt_value", "lt_value", "check", "multiple_of", "min_entries", "max_entries",
+    "email", "uuid", "regex", "enum", "picklist", "union", ...kinds]);
 
 function details(issue: Entry, value: unknown) {
     const native = issue.code ?? issue.type;
@@ -138,8 +164,9 @@ function details(issue: Entry, value: unknown) {
         code, ...(validatorCode ? { validatorCode } : {}),
         expected: expected ?? (code === "ENUM" ? "enum" : code === "UNION" ? "union"
             : code === "MIN_LENGTH" || code === "MAX_LENGTH" || code === "FORMAT" ? "string"
-            : code === "MINIMUM" || code === "MAXIMUM" ? "number"
-            : code === "MIN_ITEMS" || code === "MAX_ITEMS" ? "array" : "schema"),
+            : code.endsWith("MINIMUM") || code.endsWith("MAXIMUM") || code === "MULTIPLE_OF" ? "number"
+            : code.endsWith("_PROPERTIES") ? "object"
+            : code.endsWith("_ITEMS") ? "array" : "schema"),
         actual: kind(value)
     };
 }
@@ -172,7 +199,8 @@ function append(issues: ValioValidationIssue[], operationId: string, root: Root,
     const issue: ValioValidationIssue = Object.freeze({
         operationId, stage: root === "response.body" ? "response" : "request", status, path,
         ...details(native, value),
-        ...(safe && (typeof value === "string" || Array.isArray(value)) ? { size: value.length } : {})
+        ...(safe && typeof value === "string" ? { size: Array.from(value).length }
+            : safe && Array.isArray(value) ? { size: value.length } : {})
     });
     if (safe && (value === null || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))
         || (typeof value === "string" && value.length <= 128 && !/[\r\n]|^(bearer|basic)\s/i.test(value)))) {

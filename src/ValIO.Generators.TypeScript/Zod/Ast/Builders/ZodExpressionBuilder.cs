@@ -1,4 +1,6 @@
 using System.Collections.Immutable;
+using System.Globalization;
+using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.Ast.Nodes.Types;
@@ -30,6 +32,7 @@ public static class ZodExpressionBuilder
     /// <param name="description">An optional description attached as schema metadata.</param>
     /// <param name="coerceNumbers">Whether numeric input may be coerced to its runtime representation.</param>
     /// <param name="exactJsonType">The original primitive type when exact JSON numbers are enabled.</param>
+    /// <param name="format">The normalized wire format, independent of the selected numeric codec.</param>
     /// <returns>The complete schema expression.</returns>
     public static ZodExpressionSchemaNode BuildPrimitiveExpression(
         IrPrimitiveKind primitiveKind,
@@ -39,18 +42,34 @@ public static class ZodExpressionBuilder
         string? uuidFormat = null,
         string? description = null,
         bool coerceNumbers = false,
-        IrPrimitiveType? exactJsonType = null)
+        IrPrimitiveType? exactJsonType = null,
+        string? format = null)
     {
         ExpressionNode expr;
         if (exactJsonType is not null && TypeScriptExactJson.IsExact(exactJsonType))
         {
             expr = TypeScriptExactJson.ExactSchema(exactJsonType, constraints);
+            if (constraints?.MultipleOf is { } unit)
+                expr = MultipleOf(expr, unit, constraintsRef);
         }
         else
         {
-            expr = BuildBasePrimitive(primitiveKind, useBigInt, coerceNumbers);
-            expr = ApplyConstraints(expr, primitiveKind, constraints, constraintsRef);
+            var bigint = useBigInt && primitiveKind == IrPrimitiveKind.Long;
+            expr = BuildBasePrimitive(primitiveKind, useBigInt, coerceNumbers && bigint);
+            if (primitiveKind == IrPrimitiveKind.Number)
+                expr = Chain(expr, "finite", []);
+            if ((primitiveKind == IrPrimitiveKind.Integer || primitiveKind == IrPrimitiveKind.Long && !useBigInt)
+                && ConstraintPredicates.IntegerRange(format) is { } range)
+            {
+                expr = Chain(expr, "min", [Lit((decimal)range.Minimum)]);
+                expr = Chain(expr, "max", [Lit((decimal)range.Maximum)]);
+            }
             expr = ApplyFormatRefinements(expr, primitiveKind, TypeScriptOptionIds.UuidFormat.Resolve(uuidFormat));
+            if (primitiveKind == IrPrimitiveKind.String && format is "email" or "uri" or "ipv4" or "ipv6" or "hostname" or "duration" or "byte")
+                expr = Check(expr, format, null, "FORMAT");
+            expr = ApplyConstraints(expr, primitiveKind, constraints, constraintsRef, bigint);
+            if (coerceNumbers && !bigint && primitiveKind is IrPrimitiveKind.Integer or IrPrimitiveKind.Long or IrPrimitiveKind.Number)
+                expr = Call(MemberAccess(Identifier("z"), "preprocess"), [ConstraintPredicates.NumberParameter(), expr]);
             if (exactJsonType is not null && TypeScriptExactJson.UsesNumberCodec(exactJsonType))
                 expr = TypeScriptExactJson.OrdinaryNumberSchema(expr, integer: primitiveKind != IrPrimitiveKind.Number);
         }
@@ -147,17 +166,19 @@ public static class ZodExpressionBuilder
         };
     }
 
-    /// <summary>Applies numeric or string constraints before effects wrap a primitive schema.</summary>
+    /// <summary>Applies numeric bounds before custom effects and combines all compatible string rules.</summary>
     /// <param name="expr">The primitive schema expression.</param>
     /// <param name="kind">The primitive kind deciding compatible constraints.</param>
     /// <param name="constraints">The value constraints, when present.</param>
     /// <param name="constraintsRef">An optional generated constants object reference.</param>
+    /// <param name="bigInteger">Whether the input uses the bigint representation.</param>
     /// <returns>The constrained schema expression.</returns>
     private static ExpressionNode ApplyConstraints(
         ExpressionNode expr,
         IrPrimitiveKind kind,
         IrPropertyConstraints? constraints,
-        string? constraintsRef)
+        string? constraintsRef,
+        bool bigInteger)
     {
         if (constraints == null)
             return expr;
@@ -169,38 +190,111 @@ public static class ZodExpressionBuilder
 
         if (isNumeric)
         {
-            if (constraints.Min.HasValue)
-                expr = Chain(expr, "min", new[] { useRef ? Ref(constraintsRef!, "min") : Lit(constraints.Min.Value) });
-            if (constraints.Max.HasValue)
-                expr = Chain(expr, "max", new[] { useRef ? Ref(constraintsRef!, "max") : Lit(constraints.Max.Value) });
-            if (constraints.ExclusiveMin.HasValue)
-                expr = Chain(expr, "gt", new[] { useRef ? Ref(constraintsRef!, "exclusiveMin") : Lit(constraints.ExclusiveMin.Value) });
-            if (constraints.ExclusiveMax.HasValue)
-                expr = Chain(expr, "lt", new[] { useRef ? Ref(constraintsRef!, "exclusiveMax") : Lit(constraints.ExclusiveMax.Value) });
+            var bounds = new[] {
+                (constraints.Min, "min", "minimum", "min", "MINIMUM"),
+                (constraints.Max, "max", "maximum", "max", "MAXIMUM"),
+                (constraints.ExclusiveMin, "exclusiveMin", "exclusiveMinimum", "gt", "EXCLUSIVE_MINIMUM"),
+                (constraints.ExclusiveMax, "exclusiveMax", "exclusiveMaximum", "lt", "EXCLUSIVE_MAXIMUM")
+            };
+            // Zod 3's first refine wraps the number. Apply native numeric rules before exact checks.
+            foreach (var (value, key, _, method, _) in bounds)
+                if (value is { } limit && !bigInteger && !ConstraintPredicates.NeedsExactBound(limit))
+                    expr = Chain(expr, method, [useRef ? Ref(constraintsRef!, key) : Lit(limit)]);
+            foreach (var (value, key, predicate, _, message) in bounds)
+                if (value is { } limit && (bigInteger || ConstraintPredicates.NeedsExactBound(limit)))
+                    expr = Check(expr, predicate, useRef && !bigInteger ? Ref(constraintsRef!, key + "Exact")
+                        : Text(limit.ToString(CultureInfo.InvariantCulture)), message);
+            if (constraints.MultipleOf is { } multiple)
+                expr = MultipleOf(expr, multiple, constraintsRef);
         }
         else if (isString)
         {
-            if (constraints.MinLength.HasValue)
-                expr = Chain(expr, "min", new[] { useRef ? Ref(constraintsRef!, "minLength") : Lit(constraints.MinLength.Value) });
-            if (constraints.MaxLength.HasValue)
-                expr = Chain(expr, "max", new[] { useRef ? Ref(constraintsRef!, "maxLength") : Lit(constraints.MaxLength.Value) });
+            if (constraints.MinLength is { } min)
+                expr = Check(expr, "minLength", useRef ? Ref(constraintsRef!, "minLength") : Lit(min), "MIN_LENGTH");
+            if (constraints.MaxLength is { } max)
+                expr = Check(expr, "maxLength", useRef ? Ref(constraintsRef!, "maxLength") : Lit(max), "MAX_LENGTH");
             if (!string.IsNullOrEmpty(constraints.Pattern))
-            {
-                var patternLit = new LiteralExpressionNode(constraints.Pattern, ValIO.Core.Ast.Enums.LiteralKind.String);
-                var regexExpr = new CallExpressionNode(
-                    new IdentifierExpressionNode(new IdentifierNode("RegExp")),
-                    new[] { patternLit }.ToImmutableList(),
-                    isNewExpression: true);
-                expr = Chain(expr, "regex", new[] { regexExpr });
-            }
+                expr = Check(expr, "pattern", useRef ? Ref(constraintsRef!, "pattern") : Text(constraints.Pattern), "FORMAT");
         }
-
         return expr;
     }
 
-    /// <summary>Creates a decimal literal without converting it through a binary floating-point representation.</summary>
-    /// <param name="value">The exact numeric value.</param>
-    /// <returns>The literal expression.</returns>
+    /// <summary>Applies array bounds to validated values and detects repeated JSON values.</summary>
+    /// <param name="schema">The base Zod array expression.</param>
+    /// <param name="rules">The constraints for this particular array depth.</param>
+    /// <param name="reference">An optional path to the exported rule object.</param>
+    /// <returns>The array schema with any applicable checks.</returns>
+    internal static ExpressionNode ArrayRules(ExpressionNode schema, IrPropertyConstraints? rules, string? reference)
+    {
+        if (rules?.MinItems is { } min)
+            schema = Chain(schema, "min", [reference is null ? Lit(min) : Ref(reference, "minItems")]);
+        if (rules?.MaxItems is { } max)
+            schema = Chain(schema, "max", [reference is null ? Lit(max) : Ref(reference, "maxItems")]);
+        if (rules?.UniqueItems != true)
+            return schema;
+        // Distinct wire objects may project to the same shape when unknown fields are stripped.
+        var input = Check(Call(MemberAccess(Identifier("z"), "unknown"), []), "uniqueItems", null, "UNIQUE_ITEMS");
+        return Chain(input, "pipe", [schema]);
+    }
+
+    /// <summary>Guards the original wire value before validation by a named schema can strip keys.</summary>
+    /// <param name="schema">The reusable schema reference.</param>
+    /// <param name="rules">The additional rules on the use site of the reference.</param>
+    /// <returns>The reusable schema with any additional validation pipeline.</returns>
+    internal static ExpressionNode ReferenceRules(ExpressionNode schema, IrPropertyConstraints? rules)
+    {
+        ExpressionNode? input = null;
+        foreach (var (predicate, code) in ConstraintPredicates.ReferenceRules(rules))
+        {
+            input ??= Call(MemberAccess(Identifier("z"), "unknown"), []);
+            input = Chain(input, "refine", [predicate, Text(code)]);
+        }
+        return input is null ? schema : Chain(input, "pipe", [schema]);
+    }
+
+    /// <summary>Counts properties on the wire object before Zod can strip unrecognized keys.</summary>
+    /// <param name="schema">The model or dictionary expression.</param>
+    /// <param name="rules">The constraints on the current object.</param>
+    /// <param name="reference">An optional path to the exported rule object.</param>
+    /// <returns>The original schema or an input check piped into that schema.</returns>
+    internal static ExpressionNode ObjectRules(ExpressionNode schema, IrPropertyConstraints? rules, string? reference)
+    {
+        if (rules == null || rules.MinProperties is null && rules.MaxProperties is null)
+            return schema;
+        ExpressionNode input = Call(MemberAccess(Identifier("z"), "unknown"), []);
+        if (rules.MinProperties is { } min)
+            input = Check(input, "minProperties", reference is null ? Lit(min) : Ref(reference, "minProperties"), "MIN_PROPERTIES");
+        if (rules.MaxProperties is { } max)
+            input = Check(input, "maxProperties", reference is null ? Lit(max) : Ref(reference, "maxProperties"), "MAX_PROPERTIES");
+        return Chain(input, "pipe", [schema]);
+    }
+
+    /// <summary>Checks decimal divisibility without taking a floating-point remainder.</summary>
+    /// <param name="schema">The schema for a number, bigint or lossless token.</param>
+    /// <param name="multiple">The positive unit supplied by the contract.</param>
+    /// <param name="reference">An optional path to the exported rule object.</param>
+    /// <returns>The refined schema.</returns>
+    private static ExpressionNode MultipleOf(ExpressionNode schema, decimal multiple, string? reference) =>
+        Check(schema, "multipleOf", string.IsNullOrEmpty(reference)
+            ? Text(multiple.ToString(CultureInfo.InvariantCulture)) : Ref(reference, "multipleOfExact"), "MULTIPLE_OF");
+
+    /// <summary>Assigns a fixed diagnostic code to an external wire value predicate.</summary>
+    /// <param name="schema">The base expression.</param>
+    /// <param name="rule">The exported validation rule.</param>
+    /// <param name="bound">A rule argument when required.</param>
+    /// <param name="code">The safe code used by detailed validation.</param>
+    /// <returns>The refined schema.</returns>
+    private static ExpressionNode Check(ExpressionNode schema, string rule, ExpressionNode? bound, string code) =>
+        Chain(schema, "refine", [ConstraintPredicates.Predicate(rule, bound), Text(code)]);
+
+    /// <summary>Wraps a wire value so that the TypeScript renderer escapes it once.</summary>
+    /// <param name="value">The source string.</param>
+    /// <returns>The string literal.</returns>
+    private static LiteralExpressionNode Text(string value) => new(value, LiteralKind.String);
+
+    /// <summary>Emits an invariant numeric literal.</summary>
+    /// <param name="value">The bound represented by a JavaScript number.</param>
+    /// <returns>The numeric expression.</returns>
     private static ExpressionNode Lit(decimal value)
     {
         return new LiteralExpressionNode(value, ValIO.Core.Ast.Enums.LiteralKind.Number);

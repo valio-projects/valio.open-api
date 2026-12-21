@@ -204,7 +204,8 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
         var statements = new List<StatementNode>();
         var sources = TypeScriptParameterSources.Create(operation);
 
-        if ((_promiseMode || _validation.DetailedValidation) && _validation.IsEnabled)
+        var observe = _promiseMode || _validation.DetailedValidation || TypeScriptNativePayload.IsRaw(operation);
+        if (observe && _validation.IsEnabled)
             TypeScriptClientValidation.AddRequest(_validation, operation, _namingConverter.ToPascalCase(operation.MethodName),
                 sources, statements, appendBlankLine: false);
 
@@ -221,10 +222,20 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             initializer: TypeScriptRequestPath.BuildUrl(operation, sources.RouteSource)));
 
         // Build HttpParams + HttpHeaders only if relevant.
-        var hasOptionsObject = (_promiseMode || _validation.DetailedValidation) && hasResultType;
+        var hasOptionsObject = observe && hasResultType;
         var optionsProperties = new List<PropertyAssignmentNode>();
         if (hasOptionsObject)
             optionsProperties.Add(new PropertyAssignmentNode(new IdentifierNode("observe"), new LiteralExpressionNode("response", LiteralKind.String)));
+        if (TypeScriptNativePayload.IsRaw(operation))
+            optionsProperties.Add(new PropertyAssignmentNode(new IdentifierNode("responseType"),
+                new LiteralExpressionNode(TypeScriptRawBody.HasBinary(operation) ? "arraybuffer" : "text", LiteralKind.String)));
+        if (operation.HttpMethod.Equals("DELETE", StringComparison.OrdinalIgnoreCase) && operation.RequestBody is { } deleteBody &&
+            sources.BodySource != null && (TypeScriptRawBody.IsText(deleteBody) || TypeScriptRawBody.IsBinary(deleteBody)))
+        {
+            hasOptionsObject = true;
+            optionsProperties.Add(new PropertyAssignmentNode(new IdentifierNode("body"),
+                TypeScriptNativePayload.Encode(deleteBody, sources.BodySource, angular: true)));
+        }
 
         if (operation.QueryParameters.Count > 0 && sources.QuerySource != null)
         {
@@ -239,7 +250,8 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             hasOptionsObject = true;
         }
 
-        if ((operation.HeaderParameters.Count > 0 && sources.HeadersSource != null) || operation.RequestBody is { IsFormUrlEncoded: true })
+        if ((operation.HeaderParameters.Count > 0 && sources.HeadersSource != null) ||
+            TypeScriptWireParameterObject.DefaultContentType(operation.RequestBody, includeJson: false) != null)
         {
             statements.Add(new BlankLineStatementNode());
             statements.Add(new VariableDeclarationStatementNode(
@@ -264,7 +276,7 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
 
         // return this.http.{verb}<T>(url, body?, options?);
         var httpCall = BuildHttpCall(operation, sources, hasResultType, resultTypeName, optionsObject);
-        statements.Add(new ReturnStatementNode(_promiseMode || (_validation.DetailedValidation && hasResultType)
+        statements.Add(new ReturnStatementNode(_promiseMode || (observe && hasResultType)
             ? BuildResponseCall(operation, hasResultType, resultTypeName, httpCall)
             : httpCall));
 
@@ -295,15 +307,7 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
 
         if (hasBody)
         {
-            // For binary body (Blob / Uint8Array), Angular HttpClient accepts
-            // many ad-hoc body shapes; the body interface from our params
-            // doesn't always line up with the union, so cast through unknown.
-            var bodyExpression = operation.RequestBody!.IsJson
-                ? sources.BodySource!
-                : (ExpressionNode)new CastExpressionNode(
-                    new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true),
-                    sources.BodySource!,
-                    useAsOperator: true);
+            var bodyExpression = TypeScriptNativePayload.Encode(operation.RequestBody!, sources.BodySource!, angular: true);
             arguments.Add(bodyExpression);
         }
 
@@ -328,7 +332,7 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
                     member: new IdentifierNode("http")),
                 member: new IdentifierNode(verb)),
             arguments: arguments.ToImmutableList(),
-            genericTypeArgument: genericTypeArg);
+            genericTypeArgument: TypeScriptNativePayload.IsRaw(operation) ? null : genericTypeArg);
     }
 
     /// <summary>Maps documented HTTP responses into the selected observable or promise result.</summary>
@@ -347,24 +351,28 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
 
         var responseStatements = new List<StatementNode>();
         var status = Member(Id("response"), "status");
+        var data = Member(Id("response"), "body");
+        var decoded = TypeScriptNativePayload.Read(operation, responseStatements, data, buffered: "body");
+        if (TypeScriptNativePayload.IsRaw(operation))
+            responseStatements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseData"), type: null,
+                initializer: new CastExpressionNode(new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true), decoded, useAsOperator: true)));
         foreach (var response in operation.Responses.Where(response => int.TryParse(response.StatusCode, out _)))
         {
             var statusCode = int.Parse(response.StatusCode);
             var successful = statusCode >= 200 && statusCode < 300;
-            ExpressionNode body = response.Type == null || statusCode is 204 or 205 || string.Equals(operation.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase)
+            ExpressionNode body = response.Type == null || statusCode is 204 or 205 or 304 ||
+                string.Equals(operation.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase)
                 ? Id("undefined")
-                : Member(Id("response"), "body");
-            if (response.Type != null && body is not IdentifierExpressionNode && _validation.IsEnabled && ValidationTypes.IsValidatable(response.Type))
-            {
-                var schemaName = response.Type is IrModelReference model
-                    ? $"{model.ModelName}Schema"
-                    : ClientResponseSchemas.ResultSchemaName(_namingConverter, operation.MethodName, response.StatusCode);
-                body = TypeScriptClientValidation.Response(_validation, operation, schemaName, body, status);
-            }
-            else if (response.Type != null && body is not IdentifierExpressionNode)
-            {
-                body = new CastExpressionNode(_typeBuilder(response.Type), body, useAsOperator: true);
-            }
+                : TypeScriptResponseMedia.SelectBody(operation, response, variant =>
+                {
+                    ExpressionNode payload = TypeScriptNativePayload.IsRaw(operation) ? Id("responseData") : data;
+                    if (_validation.IsEnabled && ValidationTypes.IsValidatable(variant.Type!))
+                    {
+                        var schemaName = ClientResponseSchemas.SchemaName(_namingConverter, operation, variant);
+                        return TypeScriptClientValidation.Response(_validation, operation, schemaName, payload, status);
+                    }
+                    return new CastExpressionNode(_typeBuilder(variant.Type!), payload, useAsOperator: true);
+                });
             responseStatements.Add(new IfStatementNode(
                 new BinaryExpressionNode(status, BinaryOperator.Equal, new LiteralExpressionNode(statusCode, LiteralKind.Number)),
                 new BlockNode(ImmutableList.Create<StatementNode>(new ReturnStatementNode(BuildResultObject(
@@ -483,12 +491,12 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             ImmutableList<ExpressionNode>.Empty,
             isNewExpression: true);
 
-        if (operation.RequestBody is { IsFormUrlEncoded: true })
+        if (TypeScriptWireParameterObject.DefaultContentType(operation.RequestBody, includeJson: false) is { } contentType)
         {
             chain = new CallExpressionNode(new MemberAccessExpressionNode(chain, new IdentifierNode("set")),
                 ImmutableList.Create<ExpressionNode>(
                     new LiteralExpressionNode("Content-Type", LiteralKind.String),
-                    new LiteralExpressionNode("application/x-www-form-urlencoded", LiteralKind.String)));
+                    new LiteralExpressionNode(contentType, LiteralKind.String)));
         }
 
         foreach (var parameter in operation.HeaderParameters)
@@ -556,7 +564,8 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
         // HttpClient + co. Only include HttpHeaders/HttpParams when used.
         var commonHttpItems = new List<IdentifierNode> { new("HttpClient") };
         var anyQuery = client.Operations.Any(op => op.QueryParameters.Count > 0);
-        var anyHeaders = client.Operations.Any(op => op.HeaderParameters.Count > 0 || op.RequestBody is { IsFormUrlEncoded: true });
+        var anyHeaders = client.Operations.Any(op => op.HeaderParameters.Count > 0 ||
+            TypeScriptWireParameterObject.DefaultContentType(op.RequestBody, includeJson: false) != null);
         if (anyHeaders) commonHttpItems.Add(new IdentifierNode("HttpHeaders"));
         if (anyQuery) commonHttpItems.Add(new IdentifierNode("HttpParams"));
         imports.Add(new ImportNode(
@@ -593,44 +602,45 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             }
         }
 
-        if (_promiseMode && !_validation.IsEnabled)
+        var observed = client.Operations.Where(operation => _promiseMode || _validation.DetailedValidation ||
+            TypeScriptNativePayload.IsRaw(operation)).ToArray();
+        if (!_promiseMode && observed.Any(_resultsBuilder.HasResponsesWithBody))
+            imports.Add(new ImportNode([new IdentifierNode("map")], "rxjs"));
+        if (observed.Length > 0 && !_validation.IsEnabled)
         {
             var responseModels = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var response in client.Operations.SelectMany(operation => operation.Responses).Where(response => response.Type != null))
+            foreach (var response in observed.SelectMany(operation =>
+                TypeScriptResponseMedia.SchemaInputs(operation, includeAlternatives: true)).Where(response => response.Type != null))
                 ValidationTypes.CollectModelSchemaNames(response.Type!, responseModels);
             foreach (var modelName in responseModels)
                 imports.Add(new ImportNode([new IdentifierNode(modelName)], BuildModelImportPath(modelName, fileOrganization, schema: false), isTypeOnly: true));
         }
 
-        if ((_promiseMode || _validation.DetailedValidation) && _validation.IsEnabled)
+        if (observed.Length > 0 && _validation.IsEnabled)
         {
             if (_validation.DetailedValidation)
-            {
                 imports.Add(TypeScriptClientValidation.Import(fileOrganization, ["validateValio"], service: true));
-                if (!_promiseMode && client.Operations.Any(_resultsBuilder.HasResponsesWithBody))
-                    imports.Add(new ImportNode([new IdentifierNode("map")], "rxjs"));
-            }
-            var uuidImport = TypeScriptInlineUuidImport.Create(client.Operations, _validation, _uuidFormat, fileOrganization?.ModelsPath, "..");
+            var uuidImport = TypeScriptInlineUuidImport.Create(observed, _validation, _uuidFormat, fileOrganization?.ModelsPath, "..");
             if (uuidImport != null)
                 imports.Add(uuidImport);
 
-            var bodyTypes = client.Operations.Where(operation => operation.RequestBody != null && ValidationTypes.IsValidatable(operation.RequestBody.Type))
+            var bodyTypes = observed.Where(operation => operation.RequestBody != null && ValidationTypes.IsValidatable(operation.RequestBody.Type))
                 .Select(operation => operation.RequestBody!.Type).ToArray();
             imports.AddRange(_validation.RuntimeImports(bodyTypes,
-                hasParams: client.Operations.Any(operation => operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0),
-                hasNamedSchemaParse: client.Operations.Any(operation => ClientResponseSchemas.ValidatedResponses(operation).Any())));
-            foreach (var operation in client.Operations)
+                hasParams: observed.Any(operation => operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0),
+                hasNamedSchemaParse: observed.Any(operation => ClientResponseSchemas.ValidatedResponses(operation, includeAlternatives: true).Any())));
+            foreach (var operation in observed)
             {
                 var operationName = _namingConverter.ToPascalCase(operation.MethodName);
                 var operationFile = _namingConverter.ToCamelCase(operation.OriginalMethodName);
                 var paramsSchemas = TypeScriptParamsSchemasAstBuilder.SchemaNames(operation, operationName);
                 if (paramsSchemas.Count > 0)
                     imports.Add(new ImportNode(paramsSchemas, $"./{operationFile}/{operationFile}.params.schema"));
-                foreach (var modelName in ClientResponseSchemas.ModelSchemaNames(operation))
+                foreach (var modelName in ClientResponseSchemas.ModelSchemaNames(operation, includeAlternatives: true))
                 {
                     imports.Add(new ImportNode([new IdentifierNode($"{modelName}Schema")], BuildModelImportPath(modelName, fileOrganization, schema: true)));
                 }
-                var responseSchemas = ClientResponseSchemas.ConstructedResultSchemaNames(_namingConverter, operation);
+                var responseSchemas = ClientResponseSchemas.ConstructedResultSchemaNames(_namingConverter, operation, includeAlternatives: true);
                 if (responseSchemas.Count > 0)
                     imports.Add(new ImportNode(responseSchemas.Select(name => new IdentifierNode(name)).ToList(), $"./{operationFile}/{operationFile}.results.schemas"));
             }
