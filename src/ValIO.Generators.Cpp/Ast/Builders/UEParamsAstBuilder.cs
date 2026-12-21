@@ -42,8 +42,10 @@ public sealed class UEParamsAstBuilder : AstBuilderBase
     /// <param name="operation">The operation contract to emit.</param>
     /// <param name="clientName">The owning client's generated name.</param>
     /// <returns>The generated Unreal header AST.</returns>
+    /// <exception cref="NotSupportedException">Two inputs share a reflected name or an input cannot be represented.</exception>
     public CppHeaderFileNode Build(IrOperation operation, string clientName)
     {
+        operation = _typeMapper.ResolveOperation(operation);
         var enumNames = EnumNames;
         var paramsName = _naming.ParamsStructName(operation.MethodName);
         // File name uses the ORIGINAL (pre-affix) method name so the emitted file/include doesn't change with affixes.
@@ -56,7 +58,7 @@ public sealed class UEParamsAstBuilder : AstBuilderBase
         var hasRoute = operation.PathParameters.Count > 0;
         var hasQuery = operation.QueryParameters.Count > 0;
         var rb = operation.RequestBody;
-        var hasBody = rb != null && rb.IsJson;
+        var hasBody = rb is { IsForm: false };
         var hasForm = rb != null && rb.IsForm;
         var hasHeaders = operation.HeaderParameters.Count > 0;
 
@@ -139,37 +141,8 @@ public sealed class UEParamsAstBuilder : AstBuilderBase
                     documentation: new CommentNode("@brief HTTP header parameters.\n@see Params.Headers", CommentKind.MultiLine)));
             }
 
-            // Body (JSON) — напрямую в Params, без обёртки BodyParams
-            if (hasBody && operation.RequestBody != null)
-            {
-                var bodyType = _typeMapper.MapType(operation.RequestBody.Type);
-                var bodyDoc = new CommentNode(
-                    string.IsNullOrWhiteSpace(operation.RequestBody.Description)
-                        ? "@brief Request body (JSON).\n@details Sent in the HTTP request body."
-                        : $"@brief Request body (JSON).\n@details Sent in the HTTP request body.\n\n{operation.RequestBody.Description}",
-                    CommentKind.MultiLine);
-                aggregateFields.Add(new UPropertyFieldNode(
-                    name: new IdentifierNode("Body"),
-                    type: bodyType,
-                    specifiers: UPropertySpecifiers.ParamField(category),
-                    documentation: bodyDoc));
-            }
-
-            // Form (multipart/form-data) — напрямую в Params, без обёртки FormParams
-            if (hasForm && operation.RequestBody != null)
-            {
-                var formType = _typeMapper.MapType(operation.RequestBody.Type);
-                var formDoc = new CommentNode(
-                    string.IsNullOrWhiteSpace(operation.RequestBody.Description)
-                        ? "@brief Form data (multipart/form-data).\n@details For file uploads and form submissions."
-                        : $"@brief Form data (multipart/form-data).\n@details For file uploads and form submissions.\n\n{operation.RequestBody.Description}",
-                    CommentKind.MultiLine);
-                aggregateFields.Add(new UPropertyFieldNode(
-                    name: new IdentifierNode("Form"),
-                    type: formType,
-                    specifiers: UPropertySpecifiers.ParamField(category),
-                    documentation: formDoc));
-            }
+            if (rb is not null)
+                AddBodyFields(aggregateFields, rb, hasForm ? "Form" : "Body", category);
 
             // Агрегирующая структура
             var aggregateDoc = new CommentNode(DoxygenCommentBuilder.BuildParamsStructDocumentation(operation, paramsName, methodNamePascal, hasBody: hasBody || hasForm), CommentKind.MultiLine);
@@ -184,6 +157,10 @@ public sealed class UEParamsAstBuilder : AstBuilderBase
         var includes = new List<CppIncludeDirectiveNode>();
         if (_options.AddUnrealEngineIncludesInHeaders)
             includes.Add(new("CoreMinimal.h"));
+        if (operation.PathParameters.Concat(operation.QueryParameters).Concat(operation.HeaderParameters)
+                .Any(parameter => NeedsRuntimeHeader(parameter.Type, parameter.IsRequired)) ||
+            rb is not null && NeedsRuntimeHeader(rb.Type, rb.IsRequired))
+            includes.Add(new(UETypeMapper.JsonValueHeader));
 
         var referencedModels = new HashSet<string>();
         var referencedEnums = new HashSet<string>();
@@ -226,45 +203,64 @@ public sealed class UEParamsAstBuilder : AstBuilderBase
             declarations: declarations);
     }
 
-    /// <summary>
-    /// Строит плоский список полей для упрощённой структуры (одна группа параметров)
-    /// </summary>
+    /// <summary>Emits fields directly in the argument struct for operations with one input group.</summary>
+    /// <param name="operation">The operation with flat input parameters.</param>
+    /// <param name="category">The Blueprint category used for the reflected fields.</param>
+    /// <returns>The fields consumed by the operation library.</returns>
     private List<UPropertyFieldNode> BuildFlatFields(IrOperation operation, string category)
     {
-        var fields = new List<UPropertyFieldNode>();
-
-        foreach (var param in operation.PathParameters)
-            fields.Add(BuildParamField(param, category));
-        foreach (var param in operation.QueryParameters)
-            fields.Add(BuildParamField(param, category));
-        foreach (var param in operation.HeaderParameters)
-            fields.Add(BuildParamField(param, category));
-
-        if (operation.RequestBody != null)
-        {
-            var bodyDoc = new CommentNode(
-                string.IsNullOrWhiteSpace(operation.RequestBody.Description)
-                    ? "@brief Request body (JSON).\n@details Sent in the HTTP request body."
-                    : $"@brief Request body (JSON).\n@details Sent in the HTTP request body.\n\n{operation.RequestBody.Description}",
-                CommentKind.MultiLine);
-            fields.Add(new UPropertyFieldNode(
-                name: new IdentifierNode("Body"),
-                type: _typeMapper.MapType(operation.RequestBody.Type),
-                specifiers: UPropertySpecifiers.ParamField(category),
-                documentation: bodyDoc));
-        }
-
+        var parameters = operation.PathParameters.Concat(operation.QueryParameters).Concat(operation.HeaderParameters);
+        var fields = BuildParameterFields(parameters.ToList(), category);
+        if (operation.RequestBody is { } body)
+            AddBodyFields(fields, body, "Body", category);
         return fields;
     }
 
-    /// <summary>
-    /// Строит список полей из списка IrParameter
-    /// </summary>
+    /// <summary>Checks dependencies for both value storage and the generated state pin.</summary>
+    /// <param name="type">The input declaration.</param>
+    /// <param name="required">Whether the input is required.</param>
+    /// <returns>Whether the parameter header includes the plugin's JSON support.</returns>
+    private static bool NeedsRuntimeHeader(IrType type, bool required) => !required || UETypeMapper.IsOptional(type) ||
+        UETypeMapper.IsNullable(type) || UETypeMapper.RequiresJsonValueHeader(type);
+
+    /// <summary>Emits one payload and, where needed, a separate Blueprint state selector.</summary>
+    /// <param name="fields">The fields of the containing struct.</param>
+    /// <param name="body">The endpoint's payload contract.</param>
+    /// <param name="fieldName">Body for a flat request or Form for a grouped form request.</param>
+    /// <param name="category">The endpoint's Blueprint category.</param>
+    private void AddBodyFields(List<UPropertyFieldNode> fields, IrRequestBody body, string fieldName, string category)
+    {
+        var brief = body.IsForm ? "@brief Form fields." : "@brief Request body.";
+        fields.Add(new UPropertyFieldNode(
+            name: new IdentifierNode(fieldName),
+            type: _typeMapper.MapType(body.Type),
+            specifiers: UPropertySpecifiers.ParamField(category),
+            defaultValue: _typeMapper.BuildDefaultValue(body.Type),
+            documentation: new CommentNode(string.IsNullOrWhiteSpace(body.Description)
+                ? brief : $"{brief}\n@details {body.Description}", CommentKind.MultiLine)));
+        var state = UETypeMapper.BuildPresenceField(fieldName, body.Type, body.IsRequired, category,
+            editAnywhere: true, json: UEApiAstBuilder.IsJsonBody(body));
+        if (state is not null)
+            fields.Add(state);
+    }
+
+    /// <summary>Appends per-input state without shifting the original native aggregate positions.</summary>
+    /// <param name="parameters">One reflected input group.</param>
+    /// <param name="category">The endpoint's Blueprint category.</param>
+    /// <returns>The typed value fields followed by their state selectors.</returns>
+    /// <exception cref="NotSupportedException">Two schema names map to the same Unreal field.</exception>
     private List<UPropertyFieldNode> BuildParameterFields(IReadOnlyList<IrParameter> parameters, string category)
     {
-        return parameters
-            .Select(p => BuildParamField(p, category))
-            .ToList();
+        var fields = parameters.Select(parameter => BuildParamField(parameter, category)).ToList();
+        foreach (var parameter in parameters)
+        {
+            var state = UETypeMapper.BuildPresenceField(_naming.PropertyName(parameter.Name), parameter.Type,
+                parameter.IsRequired, category, editAnywhere: true, json: false);
+            if (state is not null)
+                fields.Add(state);
+        }
+        UETypeMapper.EnsureUniqueFieldNames(fields.Select(field => field.Name.Name));
+        return fields;
     }
 
     /// <summary>

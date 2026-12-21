@@ -8,10 +8,34 @@ and standalone C++17/20/23 (`runtime: "std"`). Both use the shared IR and langua
 - Standalone clients use cpp-httplib and nlohmann JSON behind generated runtime and serializer files.
   `apiStyle` selects `sync`, `async`, or `both`; `clientShape` selects `class` or `interface+impl`.
 
+## Unreal wire contracts
+
+Use the matching Unreal plugin revision when regenerating clients. The generated structs
+depend on `EValIOFieldPresence`, `FValIOJsonValue`, `FValIOTemporal` and the request
+builder's `MarkInvalidRequest()`. This runtime requirement also applies when tracing is off.
+
+- Use the presence companion alongside an optional or nullable property. `Missing`
+  omits an optional key, `Null` writes a JSON null only where permitted and `Value`
+  preserves zero, false and empty strings. `Auto` retains the ordinary field default.
+  In a non-JSON parameter there is no general encoding for null. A literal string
+  containing "null" remains a string.
+- Generated model properties keep their public C++ names. Their transient companions
+  carry the original UTF-8 property names in hex so serialization also works without
+  editor metadata. Keep these members through generation and exclude them from payloads.
+- A UUID uses the hyphenated form. Calendar, clock, timestamp and interval strings are
+  validated using the schema format. Use the plugin's native or Blueprint temporal
+  conversion helpers to preserve units, fractional precision and offsets.
+- Dynamic values retain the JSON token type. Use the exact integer reader for IDs.
+  Unions with multiple representations use `FValIOJsonValue` in reflected fields.
+  Business rules and any constraints absent from the source IR belong to the consumer.
+- Both public `Build` and `Send` enforce the generated checks. A schema rejection on
+  a builder survives later edits to its URL and body. A successful transport still
+  needs a matching response status, body contract and successful DTO decoding.
+
 ## Unreal HTTP telemetry
 
 `emitHttpTelemetry` is an optional JSON boolean in `projects.<name>.options`. The default is
-`false`. Omit it or set it to `false` to keep the existing output and support older UE plugins.
+`false`. Omit it or set it to `false` to skip generation of telemetry labels.
 Enabling it requires `runtime` set to `ue` or left at its UE default. A string such as
 `"true"` or enabling it for `std` produces a configuration error.
 

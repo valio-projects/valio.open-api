@@ -37,16 +37,33 @@ public sealed class UEValidationTests
             "path.id.minimum", "path.id.maximum", "query.search.score.non_finite", "query.search.score.exclusive_minimum",
             "query.search.score.exclusive_maximum", "header.X-Trace.carriage_return", "header.X-Trace.line_feed",
             "body.title.min_length", "body.title.max_length", "body.detail.code.max_length",
-            "body.details[].code.max_length", "body.limits{}.minimum", "body.serialization"
+            "body.details[].code.max_length", "body.limits{}.minimum"
         };
         foreach (var check in checks)
         {
-            var assignment = $"Invalid.ValidationError = TEXT(\"request.{check}\");";
+            var assignment = $"return TEXT(\"request.{check}\");";
             source.Should().Contain(assignment, Exactly.Once());
             CheckOrder(source, assignment,
                 "return MakeFulfilledPromise<FSaveResult>(Invalid).GetFuture();", "Client->Send(Request)");
         }
-        CheckOrder(source, "Build(Params);", "if (Request.BodyBytes.IsEmpty())", "request.body.serialization");
+        CheckOrder(source, "InputError = Validate(Params);", "Invalid.ValidationError = InputError;",
+            "RequestBuilder = BuildValidated(Params);", "if (Request.BodyBytes.IsEmpty())",
+            "Invalid.ValidationError = TEXT(\"request.body.serialization\");");
+    }
+
+    /// <summary>Checks that native builders, Blueprint builders and dispatch share one input validation pass per call.</summary>
+    [Test]
+    public void StandaloneBuilderCannotBypassARejectedSchema()
+    {
+        var source = Render(Record).Source;
+        source.Should().Contain("Validate(Params)", Exactly.Times(2))
+            .And.Contain("Invalid.MarkInvalidRequest();", Exactly.Once());
+        CheckOrder(source, "::Build(const FSaveParams& Params)", "if (Validate(Params))",
+            "Invalid.MarkInvalidRequest();", "return Invalid;", "return BuildValidated(Params);",
+            "::BuildValidated(const FSaveParams& Params)", "RequestBuilder.SetJsonBodyFromStruct",
+            "::BuildRequestBuilder(const FSaveParams& Params)", "RequestBuilder = Build(Params);",
+            "::SendWithRequestId(", "InputError = Validate(Params);", "if (InputError)",
+            "EValIOErrorType::InvalidRequest", "RequestBuilder = BuildValidated(Params);", "Client->Send(Request)");
     }
 
     /// <summary>Checks presence and type before accessing fields, including nullable and optional members.</summary>
@@ -59,7 +76,7 @@ public sealed class UEValidationTests
             "JsonObject->TryGetField(TEXT(\"title\"))", "response.SuccessBody.title.missing", "return Out;",
             "response.SuccessBody.title.null", "return Out;", "response.SuccessBody.title.expected_string", "return Out;",
             "response.SuccessBody.title.min_length", "response.SuccessBody.title.max_length",
-            "response.SuccessBody.count.missing", "response.SuccessBody.count.fractional", "response.SuccessBody.count.out_of_range",
+            "response.SuccessBody.count.missing", "response.SuccessBody.count.invalid_integer",
             "response.SuccessBody.note.expected_string", "response.SuccessBody.detail.code.missing",
             "FValIOJsonSerializer::JsonObjectToStruct", "response.SuccessBody.conversion", "Out.SuccessBody = MoveTemp(DecodedBody);");
         source.Should().NotContain("response.SuccessBody.count.null")
@@ -90,13 +107,14 @@ public sealed class UEValidationTests
     {
         var (header, source) = Render(new IrArrayType { ElementType = Record });
         header.Should().Contain("Record.h").And.Contain("TArray<FRecord> SuccessBody;");
-        CheckOrder(source, "response.SuccessBody.expected_array", "for (const auto& JsonValueItem : JsonValue->AsArray())",
+        CheckOrder(source, "Response.GetBodyAsJsonValue()", "response.SuccessBody.expected_array", "for (const auto& JsonValueItem : JsonValue->AsArray())",
             "response.SuccessBody[].expected_object", "response.SuccessBody[].title.missing",
-            "FindFProperty<FProperty>(Out.StaticStruct(), TEXT(\"SuccessBody\"))", "FJsonObjectConverter::JsonValueToUProperty",
+            "FindFProperty<FProperty>(Out.StaticStruct(), TEXT(\"SuccessBody\"))",
+            "FValIOJsonSerializer::JsonValueToProperty(JsonValue, BodyProperty, &DecodedBody)",
             "Out.SuccessBody = MoveTemp(DecodedBody);", "if (Response.StatusCode >= 300)", "if (Response.StatusCode == 404)",
             "response.Body404.code.missing", "if (Response.StatusCode / 100 == 4)", "response.Body4XX.code.missing",
             "response.BodyDefault.code.missing");
-        source.Should().NotContain("GetBodyAs<TArray");
+        source.Should().NotContain("GetBodyAs<TArray").And.NotContain("FJsonObjectConverter::JsonValueToUProperty");
     }
 
     /// <summary>Checks that typed scalar failures return individually while binary and HEAD responses bypass JSON.</summary>
@@ -105,10 +123,22 @@ public sealed class UEValidationTests
     {
         CheckOrder(Render(new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer }).Source,
                 "response.SuccessBody.invalid_json", "response.SuccessBody.expected_number",
-                "response.SuccessBody.fractional", "response.SuccessBody.out_of_range", "response.SuccessBody.conversion");
+                "FValIOJsonSerializer::TryGetInt32(JsonValue, JsonValueInteger)",
+                "response.SuccessBody.invalid_integer", "response.SuccessBody.conversion");
         Render(new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Binary }).Source.Should()
             .Contain("Out.SuccessBody = Response.BodyBytes;").And.NotContain("response.SuccessBody.invalid_json");
         Render(Record, "HEAD").Source.Should().NotContain("Response.GetBodyAsJson()").And.NotContain("MarkDeserializationError()");
+    }
+
+    /// <summary>Checks that int64 bounds use the parsed integer without passing it through double precision.</summary>
+    [Test]
+    public void LongBoundsUseTheParsedInteger()
+    {
+        var number = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Long };
+        var source = Render(number.WithConstraints(new() { Min = 9007199254740993m })).Source;
+        CheckOrder(source, "Response.GetBodyAsJsonValue()", "FValIOJsonSerializer::TryGetInt64(JsonValue, JsonValueInteger)",
+            "JsonValueInteger < 9007199254740993", "response.SuccessBody.minimum",
+            "FValIOJsonSerializer::JsonValueToProperty", "Out.SuccessBody = MoveTemp(DecodedBody);");
     }
 
     /// <summary>Checks that earlier failure branches precede dependent reads and final assignments.</summary>

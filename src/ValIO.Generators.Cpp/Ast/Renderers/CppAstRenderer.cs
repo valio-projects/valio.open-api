@@ -986,9 +986,13 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         return $"USTRUCT({string.Join(", ", parts)})";
     }
 
+    /// <summary>Renders reflection flags and editor metadata for one Unreal field.</summary>
+    /// <param name="spec">The field's Unreal property settings.</param>
+    /// <returns>The complete UPROPERTY declaration.</returns>
     private static string RenderUPropertyMacro(UPropertySpecifiers spec)
     {
         var parts = new List<string>();
+        if (spec.Transient) parts.Add("Transient");
         if (spec.EditAnywhere) parts.Add("EditAnywhere");
         if (spec.BlueprintReadWrite) parts.Add("BlueprintReadWrite");
         if (spec.BlueprintReadOnly) parts.Add("BlueprintReadOnly");

@@ -43,8 +43,10 @@ public sealed class UEResultAstBuilder : AstBuilderBase
     /// <param name="operation">The operation contract to emit.</param>
     /// <param name="clientName">The owning client's generated name.</param>
     /// <returns>The generated Unreal header AST.</returns>
+    /// <exception cref="NotSupportedException">A payload cannot be represented by an Unreal property.</exception>
     public CppHeaderFileNode Build(IrOperation operation, string clientName)
     {
+        operation = _typeMapper.ResolveOperation(operation);
         var enumNames = EnumNames;
         var resultName = _naming.ResultStructName(operation.MethodName);
         // File name uses the ORIGINAL (pre-affix) method name so the emitted file/include doesn't change with affixes.
@@ -53,7 +55,7 @@ public sealed class UEResultAstBuilder : AstBuilderBase
 
         var fields = new List<UPropertyFieldNode>();
 
-        // StatusCode — всегда присутствует
+        var requiresJsonValue = false;
         fields.Add(new UPropertyFieldNode(
             name: new IdentifierNode("StatusCode"),
             type: new SimpleTypeNode(new IdentifierNode("int32"), isPrimitive: true),
@@ -61,14 +63,14 @@ public sealed class UEResultAstBuilder : AstBuilderBase
             defaultValue: new LiteralExpressionNode(0, LiteralKind.Number),
             documentation: new CommentNode("@brief HTTP status code.\n@details IsSuccess() also checks transport completion.", CommentKind.MultiLine)));
 
-        // Response — всегда присутствует (сырой ответ)
+        // Raw transport metadata is available even when DTO decoding failed.
         fields.Add(new UPropertyFieldNode(
             name: new IdentifierNode("Response"),
             type: new SimpleTypeNode(new IdentifierNode("FValIOResponse")),
             specifiers: UPropertySpecifiers.ResultField(category),
             documentation: new CommentNode("@brief Raw HTTP response.\n@details Contains StatusCode, headers, body.", CommentKind.MultiLine)));
 
-        // SuccessBody — присутствует если есть 2xx ответ с телом
+        // The success payload can be absent, explicitly null or populated.
         var successResponse = FindSuccessResponse(operation);
         if (successResponse?.Type != null)
         {
@@ -76,12 +78,14 @@ public sealed class UEResultAstBuilder : AstBuilderBase
                 name: new IdentifierNode("SuccessBody"),
                 type: _typeMapper.MapType(successResponse.Type),
                 specifiers: UPropertySpecifiers.ResultField(category),
+                defaultValue: _typeMapper.BuildDefaultValue(successResponse.Type),
                 documentation: new CommentNode(
                     $"@brief Success response body.\n@details Check IsSuccess() and the body-bearing status ({successResponse.StatusCode}) before use.",
                     CommentKind.MultiLine)));
+            requiresJsonValue |= AddPresence(fields, category, "SuccessBody", successResponse.Type);
         }
 
-        // Body per status code — для каждого не-успешного ответа из схемы
+        // Each declared error status keeps its own typed payload.
         var nonSuccessResponses = GetNonSuccessResponses(operation);
         foreach (var r in nonSuccessResponses)
         {
@@ -91,9 +95,12 @@ public sealed class UEResultAstBuilder : AstBuilderBase
                 name: new IdentifierNode(fieldName),
                 type: bodyType,
                 specifiers: UPropertySpecifiers.ResultField(category),
+                defaultValue: r.Type is null ? null : _typeMapper.BuildDefaultValue(r.Type),
                 documentation: new CommentNode(
                     $"@brief Error response body.\n@details Valid when StatusCode is {r.StatusCode}.{(string.IsNullOrWhiteSpace(r.Description) ? "" : $" {r.Description}")}",
                     CommentKind.MultiLine)));
+            if (r.Type is { } type)
+                requiresJsonValue |= AddPresence(fields, category, fieldName, type);
         }
 
         fields.Add(new UPropertyFieldNode(
@@ -108,7 +115,7 @@ public sealed class UEResultAstBuilder : AstBuilderBase
         var isSuccessMethod = new CppFreeFunctionNode(
             name: new IdentifierNode("IsSuccess"),
             returnType: new SimpleTypeNode(new IdentifierNode("bool"), isPrimitive: true),
-            isDeclarationOnly: false); // будет отрендерен inline
+            isDeclarationOnly: false);
 
         var structNode = new UStructDeclarationNode(
             name: new IdentifierNode(resultName),
@@ -120,7 +127,9 @@ public sealed class UEResultAstBuilder : AstBuilderBase
         var includes = new List<CppIncludeDirectiveNode>();
         if (_options.AddUnrealEngineIncludesInHeaders)
             includes.Add(new("CoreMinimal.h"));
-        includes.Add(new(_options.ValIOResponseIncludePath)); // Result использует FValIOResponse — всегда нужен
+        includes.Add(new(_options.ValIOResponseIncludePath));
+        if (requiresJsonValue)
+            includes.Add(new("Serialization/ValIOJsonValue.h"));
 
         // Container element types and nullable wrappers need their declarations before UHT sees the field.
         var referenced = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -137,7 +146,7 @@ public sealed class UEResultAstBuilder : AstBuilderBase
             includes.Add(new CppIncludeDirectiveNode(path));
         }
 
-        // .generated.h должен быть всегда последним (требование UHT)
+        // UHT requires the generated header to be the final include.
         includes.Add(new CppIncludeDirectiveNode(fileName.Replace(".h", _options.GeneratedHeaderSuffix)));
 
         return new CppHeaderFileNode(
@@ -147,26 +156,52 @@ public sealed class UEResultAstBuilder : AstBuilderBase
             declarations: new AstNode[] { structNode });
     }
 
-    /// <summary>
-    /// Определяет есть ли успешный тип ответа (для SuccessBody)
-    /// </summary>
+    /// <summary>Exposes the decoded payload state without requiring a sentinel value in the native field.</summary>
+    /// <param name="fields">The result struct's reflected fields.</param>
+    /// <param name="category">The Blueprint category used by the payload.</param>
+    /// <param name="name">The native field holding decoded data.</param>
+    /// <param name="type">The response schema including optional and nullable wrappers.</param>
+    /// <returns>Whether a reflected field needs the plugin JSON value header.</returns>
+    /// <exception cref="NotSupportedException">The generated presence field exceeds Unreal's naming limits.</exception>
+    private static bool AddPresence(List<UPropertyFieldNode> fields, string category, string name, IrType type)
+    {
+        var presence = UETypeMapper.PresenceName(name, type, required: true);
+        if (presence is null)
+            return UETypeMapper.RequiresJsonValueHeader(type);
+        fields.Add(new UPropertyFieldNode(
+            name: new IdentifierNode(presence),
+            type: new SimpleTypeNode(new("EValIOFieldPresence")),
+            specifiers: new UPropertySpecifiers
+            {
+                Transient = true, BlueprintReadOnly = true, Category = category,
+                Meta = new Dictionary<string, string> { ["DisplayName"] = $"{name} Presence", ["DisplayAfter"] = name }
+            },
+            defaultValue: new MemberAccessExpressionNode(new IdentifierExpressionNode(new("EValIOFieldPresence")),
+                new("Missing"), useScopeOperator: true),
+            documentation: new CommentNode($"@brief Presence of {name} after successful decoding.", CommentKind.MultiLine)));
+        return true;
+    }
+
+    /// <summary>Determines whether an operation declares a successful response with a payload.</summary>
+    /// <param name="operation">The normalized operation contract.</param>
+    /// <returns>True when the generated result includes a success field.</returns>
     public bool HasSuccessBody(IrOperation operation)
     {
         return FindSuccessResponse(operation)?.Type != null;
     }
 
-    /// <summary>
-    /// Находит первый 2xx ответ с телом
-    /// </summary>
+    /// <summary>Finds the response providing the existing success field's type.</summary>
+    /// <param name="operation">The normalized operation contract.</param>
+    /// <returns>The first 2xx response with a payload, or null.</returns>
     private static IrResponse? FindSuccessResponse(IrOperation operation)
     {
         return operation.Responses.FirstOrDefault(r =>
             r.StatusCode.StartsWith('2') && r.Type != null);
     }
 
-    /// <summary>
-    /// Возвращает все не-успешные ответы (4xx, 5xx, default)
-    /// </summary>
+    /// <summary>Collects declared non-success response bodies in schema order.</summary>
+    /// <param name="operation">The normalized operation contract.</param>
+    /// <returns>Non-2xx declarations including ranges and the default response.</returns>
     public static IReadOnlyList<IrResponse> GetNonSuccessResponses(IrOperation operation)
     {
         return operation.Responses
