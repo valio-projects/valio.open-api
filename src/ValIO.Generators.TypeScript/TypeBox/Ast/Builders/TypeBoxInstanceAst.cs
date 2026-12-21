@@ -34,10 +34,10 @@ internal static class TypeBoxInstanceAst
         return Call(factory);
     }
 
-    /// <summary>Determines whether inline schemas require the custom binary instance registry imports.</summary>
+    /// <summary>Determines whether inline schemas require the custom kind and registry imports.</summary>
     /// <param name="type">The recursively inspected type.</param>
-    /// <returns>True when Blob or File is built in the current schema.</returns>
-    public static bool RequiresRegistry(IrType type) => type switch
+    /// <returns>True when a binary instance or a non-native predicate is built in the current schema.</returns>
+    public static bool RequiresRegistry(IrType type) => TypeBoxRuleAst.RequiresRegistry(type.Constraints) || (type switch
     {
         IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.File } => true,
         IrArrayType array => RequiresRegistry(array.ElementType),
@@ -47,7 +47,7 @@ internal static class TypeBoxInstanceAst
         IrUnionType union => union.Types.Any(RequiresRegistry),
         IrIntersectionType intersection => intersection.Types.Any(RequiresRegistry),
         _ => false
-    };
+    });
 
     /// <summary>Creates an identifier expression.</summary>
     /// <param name="name">The identifier name.</param>

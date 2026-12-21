@@ -45,6 +45,8 @@ internal sealed class ZodSchemaExpressionBuilder(string? uuidFormat = null, bool
         IrPropertyConstraints? constraints = null,
         string? constraintsRef = null)
     {
+        if (constraints == null)
+            constraintsRef = null;
         constraints ??= type.Constraints;
         if (type is IrPrimitiveType constrainedPrimitive && constrainedPrimitive.Constraints is { } local
             && constraints is not null && !ValidationConstraints.Equivalent(local, constraints))
@@ -53,10 +55,11 @@ internal sealed class ZodSchemaExpressionBuilder(string? uuidFormat = null, bool
                 BuildPrimitive(constrainedPrimitive, coerceParams, constraints, constraintsRef));
         return type switch
         {
-            IrModelReference reference => Id($"{reference.ModelName}Schema"),
-            IrArrayType array => Call(Member(Id("z"), "array"), Build(array.ElementType, coerceParams)),
-            IrDictionaryType dictionary => Call(Member(Id("z"), "record"),
-                Build(dictionary.KeyType, coerceParams), Build(dictionary.ValueType, coerceParams)),
+            IrModelReference reference => ZodExpressionBuilder.ReferenceRules(Id($"{reference.ModelName}Schema"), constraints),
+            IrArrayType array => ZodExpressionBuilder.ArrayRules(Call(Member(Id("z"), "array"),
+                Build(array.ElementType, coerceParams)), constraints, constraintsRef),
+            IrDictionaryType dictionary => ZodExpressionBuilder.ObjectRules(Call(Member(Id("z"), "record"),
+                Build(dictionary.KeyType, coerceParams), Build(dictionary.ValueType, coerceParams)), constraints, constraintsRef),
             IrNullableType nullable => Call(Member(Build(nullable.InnerType, coerceParams, constraints, constraintsRef), "nullable")),
             IrOptionalType optional => Call(Member(Build(optional.InnerType, coerceParams, constraints, constraintsRef), "optional")),
             IrUnionType union => BuildUnion(union.Types, coerceParams, constraints, constraintsRef, union.Kind == IrUnionKind.OneOf),
@@ -68,8 +71,8 @@ internal sealed class ZodSchemaExpressionBuilder(string? uuidFormat = null, bool
 
     /// <summary>
     /// Builds <c>z.object({...})</c> from a set of route/query parameters: numeric/boolean primitives are
-    /// coerced (params arrive as strings), optional params get <c>.optional()</c>, OpenAPI defaults become
-    /// <c>.default(...)</c>, and descriptions become <c>.describe(...)</c>.
+    /// coerced on input and optional parameters stay absent. Defaults are exported separately so validation
+    /// never changes the presence of a request parameter or relaxes a required key.
     /// </summary>
     /// <param name="parameters">The route or query parameters.</param>
     /// <param name="constraintsRefPrefix">An optional reference to the exported parameter constraints.</param>
@@ -79,26 +82,11 @@ internal sealed class ZodSchemaExpressionBuilder(string? uuidFormat = null, bool
         var properties = parameters
             .Select(parameter =>
             {
-                var schema = Build(parameter.Type, coerceParams: true, parameter.Constraints,
+                var schema = Build(parameter.Type, coerceParams: true, parameter.Constraints ?? parameter.Type.Constraints,
                     constraintsRefPrefix == null ? null : $"{constraintsRefPrefix}.{parameter.Name}");
 
                 if (!parameter.IsRequired)
                     schema = Call(Member(schema, "optional"));
-                // `.default(x)` after `.optional()` so an undefined param is replaced by the OpenAPI default.
-                if (TryDefaultLiteral(parameter.DefaultValue, out var defaultLiteral))
-                {
-                    if (exactJsonNumbers && TypeScriptExactJson.ExactPrimitive(parameter.Type) != null)
-                    {
-                        var text = Convert.ToString(defaultLiteral!.Value, System.Globalization.CultureInfo.InvariantCulture) ?? "";
-                        var token = new CallExpressionNode(TypeScriptExactJson.Runtime("LosslessNumber"),
-                            [new LiteralExpressionNode(text, LiteralKind.String)], isNewExpression: true);
-                        schema = Call(Member(schema, "prefault"), token);
-                    }
-                    else
-                    {
-                        schema = Call(Member(schema, "default"), defaultLiteral!);
-                    }
-                }
                 if (!string.IsNullOrWhiteSpace(parameter.Description))
                     schema = Call(Member(schema, "describe"),
                         new LiteralExpressionNode(parameter.Description!, LiteralKind.String));
@@ -109,49 +97,6 @@ internal sealed class ZodSchemaExpressionBuilder(string? uuidFormat = null, bool
 
         return Call(Member(Id("z"), "object"), new ObjectLiteralExpressionNode(properties, preferMultilineFormat: true));
     }
-
-    /// <summary>Converts an OpenAPI default value to a Zod <c>.default(...)</c> literal argument.</summary>
-    /// <param name="value">The default value (number/string/bool, or a <see cref="System.Text.Json"/> node).</param>
-    /// <param name="literal">The resulting literal expression, or <see langword="null"/> if unrenderable.</param>
-    /// <returns><see langword="true"/> when a literal could be produced.</returns>
-    private static bool TryDefaultLiteral(object? value, out LiteralExpressionNode? literal)
-    {
-        literal = value switch
-        {
-            bool b => new LiteralExpressionNode(b, LiteralKind.Boolean),
-            string s => new LiteralExpressionNode(s, LiteralKind.String),
-            sbyte or byte or short or ushort or int or uint or long or ulong or float or double or decimal
-                => new LiteralExpressionNode(value, LiteralKind.Number),
-            System.Text.Json.JsonElement el => JsonElementLiteral(el),
-            System.Text.Json.Nodes.JsonValue jv => JsonValueLiteral(jv),
-            _ => null
-        };
-        return literal != null;
-    }
-
-    /// <summary>Preserves a JSON scalar default as a literal, including the original numeric token.</summary>
-    /// <param name="el">The scalar or composite JSON default.</param>
-    /// <returns>A scalar literal, or <see langword="null"/> for an unsupported default.</returns>
-    private static LiteralExpressionNode? JsonElementLiteral(System.Text.Json.JsonElement el) => el.ValueKind switch
-    {
-        System.Text.Json.JsonValueKind.Number => new LiteralExpressionNode(el.GetRawText(), LiteralKind.Number),
-        System.Text.Json.JsonValueKind.String => new LiteralExpressionNode(el.GetString(), LiteralKind.String),
-        System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False
-            => new LiteralExpressionNode(el.GetBoolean(), LiteralKind.Boolean),
-        _ => null
-    };
-
-    /// <summary>Preserves a parsed JSON scalar default as a literal.</summary>
-    /// <param name="jv">The parsed JSON value holding the default.</param>
-    /// <returns>A scalar literal, or <see langword="null"/> for an unsupported default.</returns>
-    private static LiteralExpressionNode? JsonValueLiteral(System.Text.Json.Nodes.JsonValue jv) => jv.GetValueKind() switch
-    {
-        System.Text.Json.JsonValueKind.Number => new LiteralExpressionNode(jv.ToJsonString(), LiteralKind.Number),
-        System.Text.Json.JsonValueKind.String => new LiteralExpressionNode(jv.GetValue<string>(), LiteralKind.String),
-        System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False
-            => new LiteralExpressionNode(jv.GetValue<bool>(), LiteralKind.Boolean),
-        _ => null
-    };
 
     /// <summary>Builds an alternative schema, collapsing degenerate unions.</summary>
     /// <param name="types">The alternative types.</param>
@@ -212,7 +157,7 @@ internal sealed class ZodSchemaExpressionBuilder(string? uuidFormat = null, bool
             IrPrimitiveKind.Any => detailedValidation ? ZodJsonValue.Schema() : Call(Member(Id("z"), "unknown")),
             _ => ZodExpressionBuilder.BuildPrimitiveExpression(primitive.PrimitiveKind, useBigInt: false,
                 constraints, constraintsRef, _uuidFormat, coerceNumbers: coerce,
-                exactJsonType: exactJsonNumbers ? primitive : null).Expression
+                exactJsonType: exactJsonNumbers ? primitive : null, format: primitive.Format).Expression
         };
 
     /// <summary>Parses OpenAPI boolean strings without treating the nonempty string "false" as true.</summary>

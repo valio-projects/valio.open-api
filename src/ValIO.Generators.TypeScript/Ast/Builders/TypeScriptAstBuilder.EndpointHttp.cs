@@ -151,7 +151,7 @@ public partial class TypeScriptAstBuilder
                 new SimpleTypeNode(new IdentifierNode("BodyInit"), isPrimitive: false),
                 new CastExpressionNode(
                     new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true),
-                    ctx.BodySource,
+                    TypeScriptRawBody.Encode(operation.RequestBody, ctx.BodySource),
                     useAsOperator: true),
                 useAsOperator: true);
             initProps.Add(new PropertyAssignmentNode(new IdentifierNode("body"), bodyCast));
@@ -238,17 +238,6 @@ public partial class TypeScriptAstBuilder
             ? TypeScriptResponseParsing.ReadFetchJson(responseRef, exactJsonNumbers)
             : exactJsonNumbers ? TypeScriptExactJson.DecodeFetchResponse(responseRef)
                 : new AwaitExpressionNode(new CallExpressionNode(Member(responseRef, "json"), []));
-        var binaryStatuses = operation.Responses
-            .Where(response => TypeScriptBinaryResponse.IsBinarySuccess(operation, response))
-            .Select(response => (ExpressionNode)new LiteralExpressionNode(int.Parse(response.StatusCode), LiteralKind.Number))
-            .ToArray();
-        if (binaryStatuses.Length > 0)
-        {
-            var isBinaryStatus = new CallExpressionNode(
-                Member(new ArrayLiteralExpressionNode(binaryStatuses), "includes"), [Member(responseRef, "status")]);
-            var readBlob = new AwaitExpressionNode(new CallExpressionNode(Member(responseRef, "blob"), []));
-            decodeBody = new ConditionalExpressionNode(isBinaryStatus, readBlob, decodeBody);
-        }
 
         TypeScriptResponseMedia.AddContentTypeGuards(operation, responseRef,
             new CallExpressionNode(Member(Member(responseRef, "headers"), "get"), [Str("content-type")]), statements, preserveFailureMetadata);

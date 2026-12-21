@@ -34,11 +34,13 @@ public sealed class TypeScriptParamsStep : ICodeGenerationStep
     public bool ShouldExecute(GenerationContext context)
         => context.Configuration.GenerateClients && context.IrDocument.Clients.Count > 0;
 
+    /// <inheritdoc />
     public Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
     {
         var opts = context.PluginOptions as TypeScriptGenerationOptions;
         var astBuilder = new TypeScriptAstBuilder(context.DocumentContext, _namingConverter, opts);
-        var paramsBuilder = new TypeScriptParamsAstBuilder(context.DocumentContext, _namingConverter, astBuilder.BuildType, opts?.GenerateDefaultValues == true);
+        var paramsBuilder = new TypeScriptParamsAstBuilder(context.DocumentContext, _namingConverter, astBuilder.BuildType,
+            opts?.GenerateDefaultValues == true) { ExactJsonNumbers = opts?.ExactJsonNumbers == true };
         var fileOrg = context.Configuration.FileOrganization;
         var clientsPath = fileOrg.ClientsPath ?? "api";
 

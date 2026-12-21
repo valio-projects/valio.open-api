@@ -99,8 +99,9 @@ public class UnionResponseValidationTests
     }
 
     /// <summary>Verifies binary responses use Blob validation and the matching Axios response codec.</summary>
+    /// <returns>The generated Axios response assertions.</returns>
     [Test]
-    public async Task Zod_BinaryResponse_UsesBlobSchemaAndAxiosBlobResponseType()
+    public async Task Zod_BinaryResponse_UsesBlobSchemaAndAxiosArrayBuffer()
     {
         var document = await OpenApiFixture.LoadAsync("Validators/binary-response.json");
         var context = await _harness.RunAsync(document, new TypeScriptGenerationOptions
@@ -113,7 +114,7 @@ public class UnionResponseValidationTests
         var client = context.GeneratedFiles.Single(f => f.RelativePath.Replace('\\', '/').EndsWith("getBinary.axios.ts", StringComparison.Ordinal)).Content;
 
         schemas.Should().Contain("z.instanceof(Blob)");
-        client.Should().Contain("responseType: \"blob\"");
-        client.Should().Contain("const responseData = response.data;").And.Contain("GetBinaryResult200Schema.parse(responseData)");
+        client.Should().Contain("responseType: \"arraybuffer\"");
+        client.Should().Contain("new Blob(").And.Contain("GetBinaryResult200Schema.parse(responseData)");
     }
 }

@@ -24,6 +24,10 @@ public sealed class TypeScriptParamsAstBuilder : AstBuilderBase
     /// <summary>Controls emission of explicit parameter defaults.</summary>
     private readonly bool _generateDefaultValues;
 
+    /// <summary>Controls the numeric representation in exported defaults.</summary>
+    /// <value>True when decimal and 64-bit integers use exact JSON tokens.</value>
+    internal bool ExactJsonNumbers { get; init; }
+
 
     /// <summary>Creates a TypeScriptParamsAstBuilder for one finalized IR document.</summary>
     /// <param name="documentContext">The shared immutable indexes of the finalized IR document.</param>
@@ -169,34 +173,19 @@ public sealed class TypeScriptParamsAstBuilder : AstBuilderBase
 
         declarations.Add(paramsInterface);
 
-        // Exported validation-constraint constants (lengths/ranges/patterns) for route/query params — imported and
-        // referenced by {op}.params.schema.ts, mirroring model-property {Model}Constraints. Emitted only when a
-        // group actually has constrained parameters.
         var opName = _namingConverter.ToPascalCase(operation.MethodName);
-        var routeConstraints = TypeScriptConstraints.BuildConstraintsObject(
-            RouteParamsConstraintsName(operation.MethodName),
-            operation.PathParameters.Where(p => p.Constraints != null).Select(p => (p.Name, p.Constraints!)),
-            TypeScriptDoc.Block($"Validation constraints for {operation.MethodName} route parameters (lengths, ranges, patterns).", ("constant", "")));
-        if (routeConstraints != null)
-            declarations.Add(routeConstraints);
-
-        var queryConstraints = TypeScriptConstraints.BuildConstraintsObject(
-            QueryParamsConstraintsName(operation.MethodName),
-            operation.QueryParameters.Where(p => p.Constraints != null).Select(p => (p.Name, p.Constraints!)),
-            TypeScriptDoc.Block($"Validation constraints for {operation.MethodName} query parameters (lengths, ranges, patterns).", ("constant", "")));
-        if (queryConstraints != null)
-            declarations.Add(queryConstraints);
-
-        if (_generateDefaultValues)
+        foreach (var (group, parameters) in new[] {
+                     ("Route", operation.PathParameters), ("Query", operation.QueryParameters), ("Header", operation.HeaderParameters) })
         {
-            var routeDefaults = TypeScriptDefaultValues.Build($"{opName}RouteParamsDefaultValues",
-                operation.PathParameters.Where(p => p.DefaultValue != null)
-                    .Select(p => (p.Name, System.Text.Json.JsonSerializer.SerializeToElement(p.DefaultValue))));
-            var queryDefaults = TypeScriptDefaultValues.Build($"{opName}QueryParamsDefaultValues",
-                operation.QueryParameters.Where(p => p.DefaultValue != null)
-                    .Select(p => (p.Name, System.Text.Json.JsonSerializer.SerializeToElement(p.DefaultValue))));
-            if (routeDefaults != null) declarations.Add(routeDefaults);
-            if (queryDefaults != null) declarations.Add(queryDefaults);
+            TypeScriptConstraints.AddMetadata(declarations, $"{opName}{group}Params",
+                parameters.Select(p => new TypeScriptConstraints.Field(p.Name, p.Type, p.Constraints, p.DefaultValue)),
+                _generateDefaultValues, ExactJsonNumbers ? DocumentContext : null);
+        }
+        if (rb is not null)
+        {
+            var group = rb.IsForm ? "Form" : "Body";
+            TypeScriptConstraints.AddMetadata(declarations, $"{opName}{group}Params",
+                [new(rb.IsForm ? "form" : "body", rb.Type)], _generateDefaultValues, ExactJsonNumbers ? DocumentContext : null);
         }
 
         // Собираем все модели-зависимости: body/form (включая массивы и т.п.) +

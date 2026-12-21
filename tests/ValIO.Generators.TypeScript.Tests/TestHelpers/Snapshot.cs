@@ -1,20 +1,18 @@
+using System.Runtime.CompilerServices;
 using NUnit.Framework;
 
 namespace ValIO.Generators.TypeScript.Tests.TestHelpers;
 
 /// <summary>
-/// Minimal golden-file ("snapshot") helper. Compares <paramref name="actual"/>
-/// against a file stored at <c>__snapshots__/{snapshotName}.txt</c> relative to
-/// the source file that's calling. Set the <c>UPDATE_SNAPSHOTS</c> env var to
-/// <c>1</c> to (re)write the snapshot.
-///
-/// Usage:
-/// <code>
-/// Snapshot.Match(generatedTypeScript, "TypeScriptModelsStep/userInterface");
-/// </code>
+/// Compares generated modules with the source project's golden files regardless of the binary output path.
 /// </summary>
 public static class Snapshot
 {
+    /// <summary>Compares a generated file or updates the baseline when explicitly requested or missing.</summary>
+    /// <param name="actual">The generated module text.</param>
+    /// <param name="snapshotName">The path relative to the project snapshots directory, without its extension.</param>
+    /// <exception cref="InvalidOperationException">The test source project cannot be located.</exception>
+    /// <exception cref="AssertionException">The normalized contents differ from the baseline.</exception>
     public static void Match(string actual, string snapshotName)
     {
         var snapshotsDir = ResolveSnapshotsDir();
@@ -45,20 +43,26 @@ public static class Snapshot
         }
     }
 
+    /// <summary>Removes platform-specific line endings and trailing whitespace for stable comparisons.</summary>
+    /// <param name="text">The generated or expected text.</param>
+    /// <returns>The comparable module text.</returns>
     private static string NormalizeLineEndings(string text) =>
         text.Replace("\r\n", "\n", StringComparison.Ordinal).TrimEnd();
 
-    private static string ResolveSnapshotsDir()
+    /// <summary>Resolves snapshots across both in-tree and external build artifact layouts.</summary>
+    /// <param name="sourceFile">The compiler-provided path to this helper.</param>
+    /// <returns>The absolute baseline directory in the source checkout.</returns>
+    /// <exception cref="InvalidOperationException">Neither location resolves to this test project.</exception>
+    private static string ResolveSnapshotsDir([CallerFilePath] string sourceFile = "")
     {
-        // Walk up from the test binary to find ValIO.Generators.TypeScript.Tests source root.
-        var binDir = AppContext.BaseDirectory;
-        var dir = new DirectoryInfo(binDir);
-        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "ValIO.Generators.TypeScript.Tests.csproj")))
+        foreach (var start in new[] { Path.GetDirectoryName(sourceFile), AppContext.BaseDirectory })
         {
-            dir = dir.Parent;
+            if (string.IsNullOrEmpty(start))
+                continue;
+            for (var dir = new DirectoryInfo(start); dir != null; dir = dir.Parent)
+                if (File.Exists(Path.Combine(dir.FullName, "ValIO.Generators.TypeScript.Tests.csproj")))
+                    return Path.Combine(dir.FullName, "__snapshots__");
         }
-        if (dir == null)
-            throw new InvalidOperationException("Couldn't locate ValIO.Generators.TypeScript.Tests source root from " + binDir);
-        return Path.Combine(dir.FullName, "__snapshots__");
+        throw new InvalidOperationException("Could not locate ValIO.Generators.TypeScript.Tests from " + AppContext.BaseDirectory);
     }
 }

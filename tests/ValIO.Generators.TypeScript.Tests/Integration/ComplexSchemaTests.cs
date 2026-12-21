@@ -44,6 +44,8 @@ public class ComplexSchemaTests
         treeSchema.Content.Should().Contain("z.lazy");
     }
 
+    /// <summary>Ensures recursive Valibot projection has an explicit, typed output.</summary>
+    /// <returns>The generated schema assertions.</returns>
     [Test]
     public async Task RecursiveModel_ValibotAnnotatesWithGenericSchema()
     {
@@ -56,7 +58,7 @@ public class ComplexSchemaTests
         var treeSchema = ctx.GeneratedFiles.First(f =>
             f.RelativePath.Replace('\\', '/').EndsWith("models/treeNode/treeNode.schema.ts", StringComparison.Ordinal));
         // Without this annotation TS infers `any` because v.lazy(...) breaks inference.
-        treeSchema.Content.Should().Contain("v.GenericSchema<TreeNode>");
+        treeSchema.Content.Should().Contain("v.GenericSchema<unknown, TreeNode>");
         treeSchema.Content.Should().Contain("import type { TreeNode }");
         treeSchema.Content.Should().Contain("v.lazy(() => TreeNodeSchema)");
     }

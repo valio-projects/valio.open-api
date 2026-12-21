@@ -3,8 +3,6 @@ using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.IR;
-using ValIO.Core.IR.Enums;
-using ValIO.Core.IR.Types;
 using ValIO.Core.IR.Utilities;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
 
@@ -22,8 +20,7 @@ internal static class TypeScriptResponseMedia
         if (operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
             || !int.TryParse(response.StatusCode, out var status) || status is 204 or 205 or 304
             || response.MediaTypes.Count < 2 || response.MediaTypes.Any(media => !IsSupported(media))
-            || response.MediaTypes.Select(media => media.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != response.MediaTypes.Count
-            || operation.Responses.Any(Axios.Ast.Builders.AxiosAstBuilder.IsBinarySuccessResponse))
+            || response.MediaTypes.Select(media => TypeScriptRawBody.Media(media.Name)).Distinct(StringComparer.Ordinal).Count() != response.MediaTypes.Count)
             return [];
 
         return response.MediaTypes.Any(IsPlainText) || HasDistinctSchemas(response.MediaTypes)
@@ -66,8 +63,9 @@ internal static class TypeScriptResponseMedia
     /// <param name="header">The Content-Type header value obtained by the transport.</param>
     /// <param name="statements">The generated statements, before body decoding and validation.</param>
     /// <param name="preserveFailureMetadata">Whether the transport handles unsupported failure media in its result.</param>
+    /// <param name="statusMember">The native response member containing the HTTP status code.</param>
     internal static void AddContentTypeGuards(IrOperation operation, ExpressionNode response, ExpressionNode header, List<StatementNode> statements,
-        bool preserveFailureMetadata = false)
+        bool preserveFailureMetadata = false, string statusMember = "status")
     {
         if (!HasAlternatives(operation))
             return;
@@ -81,13 +79,13 @@ internal static class TypeScriptResponseMedia
             if (alternatives.Count == 0 || preserveFailureMetadata && TypeScriptResponseBody.IsTypedHttpFailure(variant))
                 continue;
 
-            var media = new ArrayLiteralExpressionNode(alternatives.Select(alternative => (ExpressionNode)Str(alternative.Name.ToLowerInvariant())).ToArray());
+            var media = new ArrayLiteralExpressionNode(alternatives.Select(alternative => (ExpressionNode)Str(TypeScriptRawBody.Media(alternative.Name))).ToArray());
             var unsupported = new UnaryExpressionNode(UnaryOperator.LogicalNot, Call(Member(media, "includes"), Id("responseMediaType")));
             var message = new TemplateLiteralExpressionNode([
                 new TemplateLiteralPart($"HTTP {variant.StatusCode} unexpected Content-Type: "), new TemplateLiteralPart(Id("responseMediaType"))
             ]);
             statements.Add(new IfStatementNode(
-                new BinaryExpressionNode(StatusMatches(Member(response, "status"), variant.StatusCode), BinaryOperator.LogicalAnd, unsupported),
+                new BinaryExpressionNode(StatusMatches(Member(response, statusMember), variant.StatusCode), BinaryOperator.LogicalAnd, unsupported),
                 new BlockNode([new ThrowStatementNode(new CallExpressionNode(Id("Error"), [message], isNewExpression: true))])));
         }
     }
@@ -126,7 +124,7 @@ internal static class TypeScriptResponseMedia
     /// <param name="name">The media type from the OpenAPI response.</param>
     /// <returns>The generated exact-match expression.</returns>
     internal static ExpressionNode Matches(string name) =>
-        new BinaryExpressionNode(Id("responseMediaType"), BinaryOperator.Equal, Str(name.ToLowerInvariant()));
+        new BinaryExpressionNode(Id("responseMediaType"), BinaryOperator.Equal, Str(TypeScriptRawBody.Media(name)));
 
     /// <summary>Decodes a text response from Axios after the negotiated Content-Type has been checked.</summary>
     /// <param name="data">The response data before Axios's JSON transform.</param>
@@ -153,16 +151,15 @@ internal static class TypeScriptResponseMedia
 
     /// <summary>Identifies supported text candidates independently of the first media schema.</summary>
     /// <param name="media">A declared response representation.</param>
-    /// <returns>True for a plain-text string response.</returns>
+    /// <returns>True for a schema-bearing plain text response.</returns>
     internal static bool IsPlainText(IrResponseMediaType media) =>
-        media.Name.Equals("text/plain", StringComparison.OrdinalIgnoreCase)
-        && media.Type is { } type && IrTypeQueries.UnwrapNullableOptional(type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String };
+        TypeScriptRawBody.Media(media.Name) == "text/plain" && media.Type is not null;
 
     /// <summary>Checks whether a representation can use the supported media-specific decoding path.</summary>
     /// <param name="media">A declared response representation.</param>
-    /// <returns>True for schema-bearing JSON or a plain-text string.</returns>
+    /// <returns>True for schema-bearing JSON, plain text, or raw binary content.</returns>
     private static bool IsSupported(IrResponseMediaType media) => media.Type is not null
-        && (IsPlainText(media) || IsJson(media.Name));
+        && (IsPlainText(media) || IsJson(TypeScriptRawBody.Media(media.Name)) || TypeScriptRawBody.IsBinaryMedia(media.Name, media.Type));
 
     /// <summary>Identifies JSON media types and those with a structured JSON suffix.</summary>
     /// <param name="name">The media type declared for the response.</param>

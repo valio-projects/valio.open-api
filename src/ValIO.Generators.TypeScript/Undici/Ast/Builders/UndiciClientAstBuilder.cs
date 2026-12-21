@@ -97,7 +97,7 @@ public sealed class UndiciClientAstBuilder : AstBuilderBase
         imports.AddRange(_validation.RuntimeImports(
             ClientInlineConstructedTypes(operation),
             hasParams: operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0,
-            hasNamedSchemaParse: Validation.ClientResponseSchemas.ValidatedResponses(operation).Any()));
+            hasNamedSchemaParse: Validation.ClientResponseSchemas.ValidatedResponses(operation, includeAlternatives: true).Any()));
 
         if (hasParameters)
         {
@@ -125,7 +125,7 @@ public sealed class UndiciClientAstBuilder : AstBuilderBase
 
             // Model-схемы тела/голых-ответов (рекурсивно). Члены union/array constructed-ответов
             // импортируются файлом {op}.results.schemas.ts.
-            foreach (var modelName in Validation.ClientResponseSchemas.ModelSchemaNames(operation))
+            foreach (var modelName in Validation.ClientResponseSchemas.ModelSchemaNames(operation, includeAlternatives: true))
             {
                 imports.Add(new ImportNode(
                     items: ImmutableList.Create(new IdentifierNode($"{modelName}Schema")),
@@ -134,7 +134,7 @@ public sealed class UndiciClientAstBuilder : AstBuilderBase
             }
 
             // Вынесенные result-схемы (constructed-ответы) из {op}.results.schemas.
-            var resultSchemaNames = Validation.ClientResponseSchemas.ConstructedResultSchemaNames(_namingConverter, operation);
+            var resultSchemaNames = Validation.ClientResponseSchemas.ConstructedResultSchemaNames(_namingConverter, operation, includeAlternatives: true);
             if (resultSchemaNames.Count > 0)
             {
                 imports.Add(new ImportNode(
@@ -254,7 +254,7 @@ public sealed class UndiciClientAstBuilder : AstBuilderBase
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("responseData"),
             type: null,
-            initializer: TypeScriptResponseBody.Read(operation, Member(Id("response"), "statusCode"), bodyJsonCast)));
+            initializer: TypeScriptNativePayload.Read(operation, statements, bodyJsonCast, node: true)));
         statements.Add(new BlankLineStatementNode());
 
         AddStatusResultBranches(operation, statements);
@@ -286,7 +286,9 @@ public sealed class UndiciClientAstBuilder : AstBuilderBase
             // Undici accepts string | Buffer | Readable | FormData for body.
             // For JSON we serialize via JSON.stringify and set content-type header.
             ExpressionNode bodyExpression;
-            if (operation.RequestBody.IsJson)
+            if (TypeScriptRawBody.IsText(operation.RequestBody) || TypeScriptRawBody.IsBinary(operation.RequestBody))
+                bodyExpression = TypeScriptNativePayload.Encode(operation.RequestBody, sources.BodySource, node: true);
+            else if (operation.RequestBody.IsJson)
             {
                 bodyExpression = new CallExpressionNode(
                     Member(Id("JSON"), "stringify"),
@@ -359,7 +361,8 @@ public sealed class UndiciClientAstBuilder : AstBuilderBase
         {
             var statusCode = int.Parse(response.StatusCode);
             var isSuccessful = statusCode >= 200 && statusCode < 300;
-            var body = BuildResponseBody(operation, response, responseData);
+            var body = TypeScriptResponseMedia.SelectBody(operation, response,
+                variant => BuildResponseBody(operation, variant, responseData));
 
             var returnObject = new CastExpressionNode(
                 Simple(resultTypeName),
@@ -407,9 +410,7 @@ public sealed class UndiciClientAstBuilder : AstBuilderBase
             return Id("undefined");
         if (!_validation.IsEnabled || !Validation.ValidationTypes.IsValidatable(response.Type!))
             return responseData;
-        var schema = response.Type is IrModelReference modelRef
-            ? $"{modelRef.ModelName}Schema"
-            : Validation.ClientResponseSchemas.ResultSchemaName(_namingConverter, operation.MethodName, response.StatusCode);
+        var schema = Validation.ClientResponseSchemas.SchemaName(_namingConverter, operation, response);
         return TypeScriptClientValidation.Response(_validation, operation, schema, responseData, Member(Id("response"), "statusCode"));
     }
 

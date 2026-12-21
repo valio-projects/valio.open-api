@@ -68,6 +68,18 @@ public class ZodAstBuilder : AstBuilderBase
     /// <returns>The complete model schema.</returns>
     public ZodSchemaNode BuildZodSchemaFromIrModel(IrModel model)
     {
+        var core = BuildModelCore(model);
+        var rules = model.Constraints;
+        if (model.ScalarType is not null || rules is not ({ MinProperties: not null } or { MaxProperties: not null }))
+            return core;
+        return new ZodExpressionSchemaNode(ZodExpressionBuilder.ObjectRules(core, rules, $"{model.Name}RootConstraints.value"));
+    }
+
+    /// <summary>Builds the shape before applying any object-level property counts.</summary>
+    /// <param name="model">The scalar, composed or object model.</param>
+    /// <returns>The shape schema retaining all member rules.</returns>
+    private ZodSchemaNode BuildModelCore(IrModel model)
+    {
         if (model.ScalarType is { } scalar)
             return BuildZodSchemaFromIrType(scalar, model.Name);
         if (_detailedValidation && ZodJsonValue.IsUnconstrained(model))
@@ -258,14 +270,14 @@ public class ZodAstBuilder : AstBuilderBase
                     property?.Constraints != null && !string.IsNullOrEmpty(constraintsObjectName)
                         ? $"{constraintsObjectName}.{property.Name}" : null, property?.Description)
             ]);
-        return irType switch
+        var reference = property is not null && (property.Constraints ?? property.Type.Constraints) is not null &&
+            !string.IsNullOrEmpty(constraintsObjectName) ? $"{constraintsObjectName}.{property.Name}" : null;
+        ZodSchemaNode schema = irType switch
         {
             IrPrimitiveType p => BuildZodPrimitive(
                 p,
                 constraints,
-                property?.Constraints != null && !string.IsNullOrEmpty(constraintsObjectName)
-                    ? $"{constraintsObjectName}.{property.Name}"
-                    : null,
+                reference,
                 property?.Description),
             IrModelReference r => BuildZodModelReference(r, currentModelName),
             IrArrayType arr => BuildZodArray(arr, currentModelName),
@@ -276,6 +288,14 @@ public class ZodAstBuilder : AstBuilderBase
             IrOptionalType optional => BuildZodOptional(optional, currentModelName, property, constraintsObjectName, constraints),
             _ => BuildZodAny()
         };
+        ExpressionNode constrained = irType switch
+        {
+            IrArrayType => ZodExpressionBuilder.ArrayRules(schema, constraints, reference),
+            IrDictionaryType => ZodExpressionBuilder.ObjectRules(schema, constraints, reference),
+            IrModelReference => ZodExpressionBuilder.ReferenceRules(schema, constraints),
+            _ => schema
+        };
+        return ReferenceEquals(constrained, schema) ? schema : new ZodExpressionSchemaNode(constrained);
     }
     
     /// <summary>Builds an enum schema with literal kinds matching the JSON wire values.</summary>
@@ -346,7 +366,7 @@ public class ZodAstBuilder : AstBuilderBase
             return BuildZodInstanceOf("File");
 
         return ZodExpressionBuilder.BuildPrimitiveExpression(kind, _useBigInt, constraints, constraintsRef, _uuidFormat, description,
-            exactJsonType: _exactJsonNumbers ? primitiveType : null);
+            exactJsonType: _exactJsonNumbers ? primitiveType : null, format: primitiveType.Format);
     }
 
     /// <summary>Builds an instance validator matching the generated runtime binary type.</summary>

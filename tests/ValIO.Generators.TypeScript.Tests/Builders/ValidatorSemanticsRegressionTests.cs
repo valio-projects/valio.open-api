@@ -64,11 +64,11 @@ public sealed class ValidatorSemanticsRegressionTests
         content.Should().Contain("z.record(").And.Contain("z.string()").And.Contain("z.lazy(() => NodeSchema)");
         content.Should().NotContain("z.any()");
         var record = schema.Should().BeOfType<ValIO.Generators.TypeScript.Zod.Ast.Nodes.ZodRecordNode>().Subject;
-        new ZodAstRenderer().RenderSchema(record.KeySchema).Should().Be("z.string().min(2)");
+        new ZodAstRenderer().RenderSchema(record.KeySchema).Should().Contain("z.string().refine(").And.Contain("valioConstraints.minLength(2)");
         new ZodAstRenderer().RenderSchema(record.ValueSchema).Should().Be("z.lazy(() => NodeSchema)");
     }
 
-    /// <summary>Проверяет, что allOf сохраняет локальное сужение ограничений и исключает идентичные унаследованные проверки.</summary>
+    /// <summary>Checks that allOf retains narrowed rules and excludes unchanged inherited fields.</summary>
     [Test]
     public void ZodAllOf_PreservesNarrowingAndOmitsIdenticalProperties()
     {
@@ -86,7 +86,8 @@ public sealed class ValidatorSemanticsRegressionTests
 
         var output = new ZodAstRenderer().RenderSchema(builder.BuildZodSchemaFromIrModel(child));
 
-        output.Should().Contain("BaseSchema").And.Contain("value: z.string().min(ChildConstraints.value.minLength)")
+        output.Should().Contain("BaseSchema").And.Contain("value: z.string().refine(")
+            .And.Contain("valioConstraints.minLength(ChildConstraints.value.minLength)")
             .And.NotContain("id: z.string()");
     }
 
@@ -155,7 +156,7 @@ public sealed class ValidatorSemanticsRegressionTests
         var content = new TypeScriptAstRenderer().Visit(new ValibotAstBuilder().BuildSchemaFromIrType(type,
             constraints: new IrPropertyConstraints { MinLength = 3 }));
 
-        content.Should().Contain("v.optional(v.nullable(v.pipe(").And.Contain("v.minLength(3)");
+        content.Should().Contain("v.optional(v.nullable(v.pipe(").And.Contain("valioConstraints.minLength(3)");
     }
 
     /// <summary>Verifies binary validator outputs match generated Blob, File, and Uint8Array types.</summary>

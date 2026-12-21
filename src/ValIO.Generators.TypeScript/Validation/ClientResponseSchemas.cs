@@ -13,6 +13,16 @@ namespace ValIO.Generators.TypeScript.Validation;
 /// </summary>
 internal static class ClientResponseSchemas
 {
+    /// <summary>Selects the same schema declaration that the operation imports.</summary>
+    /// <param name="naming">The generated identifier naming policy.</param>
+    /// <param name="operation">The operation declaring the response.</param>
+    /// <param name="response">The documented response with a validatable body.</param>
+    /// <returns>The model reference or the operation's constrained response schema.</returns>
+    internal static string SchemaName(INamingConverter naming, IrOperation operation, IrResponse response) =>
+        response.Type is IrModelReference model && !ValidationTypes.NeedsConstructedSchema(model)
+            ? $"{model.ModelName}Schema"
+            : ResultSchemaName(naming, operation.MethodName, response.StatusCode);
+
     /// <summary>Имя вынесенной result-схемы для status-варианта: <c>{Op}Result{Status}Schema</c>.</summary>
     public static string ResultSchemaName(INamingConverter naming, string operationName, string statusCode)
         => TypeScriptResultsAstBuilder.ResultVariantName(naming, operationName, statusCode) + "Schema";

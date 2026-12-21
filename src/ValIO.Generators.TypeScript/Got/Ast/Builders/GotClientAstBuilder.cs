@@ -104,7 +104,7 @@ public sealed class GotClientAstBuilder : AstBuilderBase
         imports.AddRange(_validation.RuntimeImports(
             ClientInlineConstructedTypes(operation),
             hasParams: operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0,
-            hasNamedSchemaParse: Validation.ClientResponseSchemas.ValidatedResponses(operation).Any()));
+            hasNamedSchemaParse: Validation.ClientResponseSchemas.ValidatedResponses(operation, includeAlternatives: true).Any()));
 
         if (hasParameters)
         {
@@ -132,7 +132,7 @@ public sealed class GotClientAstBuilder : AstBuilderBase
 
             // Model-схемы тела/голых-ответов (рекурсивно). Члены union/array constructed-ответов
             // импортируются файлом {op}.results.schemas.ts.
-            foreach (var modelName in Validation.ClientResponseSchemas.ModelSchemaNames(operation))
+            foreach (var modelName in Validation.ClientResponseSchemas.ModelSchemaNames(operation, includeAlternatives: true))
             {
                 imports.Add(new ImportNode(
                     items: ImmutableList.Create(new IdentifierNode($"{modelName}Schema")),
@@ -141,7 +141,7 @@ public sealed class GotClientAstBuilder : AstBuilderBase
             }
 
             // Вынесенные result-схемы (constructed-ответы) из {op}.results.schemas.
-            var resultSchemaNames = Validation.ClientResponseSchemas.ConstructedResultSchemaNames(_namingConverter, operation);
+            var resultSchemaNames = Validation.ClientResponseSchemas.ConstructedResultSchemaNames(_namingConverter, operation, includeAlternatives: true);
             if (resultSchemaNames.Count > 0)
             {
                 imports.Add(new ImportNode(
@@ -245,14 +245,11 @@ public sealed class GotClientAstBuilder : AstBuilderBase
             type: null,
             initializer: new AwaitExpressionNode(gotCall)));
 
-        // got returns Response<unknown> when responseType:"json"; body is parsed.
+        var data = new CastExpressionNode(Simple("unknown", isPrimitive: true), Member(Id("response"), "body"), useAsOperator: true);
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("responseData"),
             type: null,
-            initializer: new CastExpressionNode(
-                Simple("unknown", isPrimitive: true),
-                Member(Id("response"), "body"),
-                useAsOperator: true)));
+            initializer: TypeScriptNativePayload.Read(operation, statements, data, node: true, buffered: "body")));
         statements.Add(new BlankLineStatementNode());
 
         AddStatusResultBranches(operation, statements);
@@ -274,10 +271,11 @@ public sealed class GotClientAstBuilder : AstBuilderBase
         var properties = new List<PropertyAssignmentNode>
         {
             new(new IdentifierNode("method"), String(operation.HttpMethod.ToUpperInvariant())),
-            new(new IdentifierNode("responseType"), String("json"))
+            new(new IdentifierNode("responseType"), String(TypeScriptRawBody.HasBinary(operation) ? "buffer"
+                : TypeScriptRawBody.HasText(operation) ? "text" : "json"))
         };
 
-        if (sources.HeadersSource != null || operation.RequestBody is { IsFormUrlEncoded: true })
+        if (sources.HeadersSource != null || TypeScriptWireParameterObject.DefaultContentType(operation.RequestBody, includeJson: false) != null)
         {
             var wireHeaders = TypeScriptWireParameterObject.BuildHeaders(
                 operation, sources.HeadersSource, sources.HeadersSourceMayBeUndefined);
@@ -304,7 +302,9 @@ public sealed class GotClientAstBuilder : AstBuilderBase
         if (operation.RequestBody != null && sources.BodySource != null)
         {
             var bodyOptionName = operation.RequestBody.IsJson ? "json" : "body";
-            ExpressionNode bodyExpression = operation.RequestBody.IsJson
+            ExpressionNode bodyExpression = TypeScriptRawBody.IsText(operation.RequestBody) || TypeScriptRawBody.IsBinary(operation.RequestBody)
+                ? TypeScriptNativePayload.Encode(operation.RequestBody, sources.BodySource, node: true)
+                : operation.RequestBody.IsJson
                 ? sources.BodySource
                 : new CastExpressionNode(
                     Simple("string", isPrimitive: true),
@@ -363,7 +363,8 @@ public sealed class GotClientAstBuilder : AstBuilderBase
         {
             var statusCode = int.Parse(response.StatusCode);
             var isSuccessful = statusCode >= 200 && statusCode < 300;
-            var body = BuildResponseBody(operation, response, responseData);
+            var body = TypeScriptResponseMedia.SelectBody(operation, response,
+                variant => BuildResponseBody(operation, variant, responseData));
 
             var returnObject = new CastExpressionNode(
                 Simple(resultTypeName),
@@ -395,9 +396,7 @@ public sealed class GotClientAstBuilder : AstBuilderBase
             return Id("undefined");
         if (!_validation.IsEnabled || !Validation.ValidationTypes.IsValidatable(response.Type!))
             return responseData;
-        var schema = response.Type is IrModelReference modelRef
-            ? $"{modelRef.ModelName}Schema"
-            : Validation.ClientResponseSchemas.ResultSchemaName(_namingConverter, operation.MethodName, response.StatusCode);
+        var schema = Validation.ClientResponseSchemas.SchemaName(_namingConverter, operation, response);
         return TypeScriptClientValidation.Response(_validation, operation, schema, responseData, Member(Id("response"), "statusCode"));
     }
 

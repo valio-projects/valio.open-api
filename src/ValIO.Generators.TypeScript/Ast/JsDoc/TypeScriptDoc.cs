@@ -56,6 +56,9 @@ public static class TypeScriptDoc
     /// <c>@maxLength</c>, <c>@minimum</c>, <c>@maximum</c>, <c>@exclusiveMinimum</c>, <c>@exclusiveMaximum</c>,
     /// <c>@pattern</c>, <c>@default</c>). Reused by models, params and schema docs.
     /// </summary>
+    /// <param name="c">Optional wire-level limits and default.</param>
+    /// <param name="format">An explicit OpenAPI format, including custom values.</param>
+    /// <returns>Tags in deterministic order using invariant numeric notation.</returns>
     public static IEnumerable<(string Tag, string? Value)> ConstraintTags(IrPropertyConstraints? c, string? format = null)
     {
         if (!string.IsNullOrWhiteSpace(format))
@@ -70,7 +73,13 @@ public static class TypeScriptDoc
         if (c.Max.HasValue) yield return ("maximum", c.Max.Value.ToString(CultureInfo.InvariantCulture));
         if (c.ExclusiveMin.HasValue) yield return ("exclusiveMinimum", c.ExclusiveMin.Value.ToString(CultureInfo.InvariantCulture));
         if (c.ExclusiveMax.HasValue) yield return ("exclusiveMaximum", c.ExclusiveMax.Value.ToString(CultureInfo.InvariantCulture));
+        if (c.MultipleOf.HasValue) yield return ("multipleOf", c.MultipleOf.Value.ToString(CultureInfo.InvariantCulture));
+        if (c.MinItems.HasValue) yield return ("minItems", c.MinItems.Value.ToString(CultureInfo.InvariantCulture));
+        if (c.MaxItems.HasValue) yield return ("maxItems", c.MaxItems.Value.ToString(CultureInfo.InvariantCulture));
+        if (c.UniqueItems.HasValue) yield return ("uniqueItems", c.UniqueItems.Value ? "true" : "false");
+        if (c.MinProperties.HasValue) yield return ("minProperties", c.MinProperties.Value.ToString(CultureInfo.InvariantCulture));
+        if (c.MaxProperties.HasValue) yield return ("maxProperties", c.MaxProperties.Value.ToString(CultureInfo.InvariantCulture));
         if (!string.IsNullOrEmpty(c.Pattern)) yield return ("pattern", c.Pattern);
-        if (c.DefaultValue != null) yield return ("default", Convert.ToString(c.DefaultValue, CultureInfo.InvariantCulture));
+        if (c.HasDefault) yield return ("default", System.Text.Json.JsonSerializer.Serialize(c.DefaultValue));
     }
 }

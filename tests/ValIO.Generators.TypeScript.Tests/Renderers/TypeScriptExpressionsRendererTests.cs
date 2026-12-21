@@ -155,6 +155,15 @@ public class TypeScriptExpressionsRendererTests
         _renderer.VisitMemberAccessExpression(m).Should().Be("obj.prop");
     }
 
+    /// <summary>Renders Node HTTP response headers whose hyphenated keys require a computed access.</summary>
+    [Test]
+    public void IndexAccess_NodeHeader_PreservesQuotedKey()
+    {
+        var headers = new MemberAccessExpressionNode(Id("response"), new IdentifierNode("headers"));
+        var lookup = new IndexAccessExpressionNode(headers, Str("content-type"));
+        _renderer.VisitIndexAccessExpression(lookup).Should().Be("response.headers[\"content-type\"]");
+    }
+
     [Test]
     public void Spread_ExpressionRendersTripleDot()
     {

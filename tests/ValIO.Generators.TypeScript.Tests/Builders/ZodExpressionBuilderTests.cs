@@ -44,7 +44,7 @@ public class ZodExpressionBuilderTests
     public void Number_NoConstraints_UsesStrictNumber()
     {
         var schema = ZodExpressionBuilder.BuildPrimitiveExpression(IrPrimitiveKind.Number, useBigInt: false);
-        Render(schema).Should().Be("z.number()");
+        Render(schema).Should().Be("z.number().finite()");
     }
 
     [Test]
@@ -75,7 +75,7 @@ public class ZodExpressionBuilderTests
     public void Number_WithCoercionDisabled_UsesStrictNumber()
     {
         var schema = ZodExpressionBuilder.BuildPrimitiveExpression(IrPrimitiveKind.Number, useBigInt: false, coerceNumbers: false);
-        Render(schema).Should().Be("z.number()");
+        Render(schema).Should().Be("z.number().finite()");
     }
 
     /// <summary>Verifies void does not silently become an unconstrained value.</summary>
@@ -99,7 +99,8 @@ public class ZodExpressionBuilderTests
     public void Number_WithCoercionEnabled_UsesCoercedNumber()
     {
         var schema = ZodExpressionBuilder.BuildPrimitiveExpression(IrPrimitiveKind.Number, useBigInt: false, coerceNumbers: true);
-        Render(schema).Should().Be("z.coerce.number()");
+        Render(schema).Should().Contain("z.preprocess(").And.Contain("valioConstraints.numberParameter,")
+            .And.Contain("z.number().finite()");
     }
 
     /// <summary>Verifies UUIDs share the canonical text predicate with other validator libraries.</summary>
@@ -135,15 +136,15 @@ public class ZodExpressionBuilderTests
         Render(schema).Should().Contain("z.string().refine(").And.Contain("[Zz]");
     }
 
-    /// <summary>Verifies Zod 3 string constraints are applied before the shared predicate introduces a ZodEffects wrapper.</summary>
+    /// <summary>Checks that calendar, pattern and length checks compose across Zod major versions.</summary>
     [Test]
-    public void FormattedString_AppliesConstraintsBeforeRefinement()
+    public void FormattedString_ComposesAllConstraints()
     {
         var schema = ZodExpressionBuilder.BuildPrimitiveExpression(IrPrimitiveKind.Date, useBigInt: false,
             constraints: new IrPropertyConstraints { MinLength = 10, MaxLength = 10, Pattern = "^2024" });
         var rendered = Render(schema);
-        rendered.Should().Contain("z.string().min(10).max(10).regex(").And.Contain(".refine(");
-        rendered.IndexOf(".regex(", StringComparison.Ordinal).Should().BeLessThan(rendered.IndexOf(".refine(", StringComparison.Ordinal));
+        rendered.Should().Contain("z.string().refine(").And.Contain("valioConstraints.minLength(10)")
+            .And.Contain("valioConstraints.maxLength(10)").And.Contain("valioConstraints.pattern(");
     }
 
     [Test]
@@ -153,15 +154,17 @@ public class ZodExpressionBuilderTests
         Render(schema).Should().Be("z.any()");
     }
 
+    /// <summary>Verifies length uses Unicode code points.</summary>
     [Test]
     public void String_WithMinLength_AddsMinLiteral()
     {
         var schema = ZodExpressionBuilder.BuildPrimitiveExpression(
             IrPrimitiveKind.String, useBigInt: false,
             constraints: new IrPropertyConstraints { MinLength = 3 });
-        Render(schema).Should().Contain(".min(3)");
+        Render(schema).Should().Contain("valioConstraints.minLength(3)");
     }
 
+    /// <summary>Checks that patterns are escaped once and passed to the shared matcher.</summary>
     [Test]
     public void String_WithPattern_AddsRegex()
     {
@@ -169,7 +172,7 @@ public class ZodExpressionBuilderTests
             IrPrimitiveKind.String, useBigInt: false,
             constraints: new IrPropertyConstraints { Pattern = "^a-z+$" });
         var rendered = Render(schema);
-        rendered.Should().Contain(".regex(").And.Contain("new RegExp(");
+        rendered.Should().Contain(".refine(").And.Contain("valioConstraints.pattern(");
         rendered.Should().Contain("^a-z+$");
     }
 
