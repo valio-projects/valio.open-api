@@ -358,6 +358,10 @@ public class CSharpAstRenderer : CSharpAstVisitorBase<string>, ICSharpAstRendere
     /// <inheritdoc />
     public override string VisitTypeOfExpression(TypeOfExpressionNode node) => $"typeof({RenderType(node.TargetType)})";
 
+    /// <inheritdoc/>
+    public override string VisitNamedArgument(NamedArgumentNode node) =>
+        $"{CSharpIdentifier.Escape(node.Name.Name)}: {Visit(node.Value)}";
+
     /// <inheritdoc />
     public override string VisitCollectionExpression(CollectionExpressionNode node) => $"[{string.Join(", ", node.Elements.Select(Visit))}]";
 
@@ -974,6 +978,10 @@ public class CSharpAstRenderer : CSharpAstVisitorBase<string>, ICSharpAstRendere
         }
     }
 
+    /// <summary>Renders constants where C# permits them and readonly fields for constructed values.</summary>
+    /// <param name="sb">The output buffer for the generated source file.</param>
+    /// <param name="node">The field declaration and optional initializer.</param>
+    /// <param name="indentLevel">The indentation level inside the containing type.</param>
     private void RenderField(StringBuilder sb, FieldDeclarationNode node, int indentLevel)
     {
         // XML комментарий
@@ -993,8 +1001,8 @@ public class CSharpAstRenderer : CSharpAstVisitorBase<string>, ICSharpAstRendere
         var readonlyKeyword = "";
         if (node.IsStatic && node.DefaultValue != null)
         {
-            // Проверяем, является ли тип примитивным или string для const
-            var isConstCompatible = node.Type is SimpleTypeNode simpleType && 
+            // Guid, DateOnly and similar scalar mappings require runtime constructors.
+            var isConstCompatible = node.DefaultValue is LiteralExpressionNode && node.Type is SimpleTypeNode simpleType &&
                 (simpleType.IsPrimitive || simpleType.Name.Name == "string");
             
             if (isConstCompatible)

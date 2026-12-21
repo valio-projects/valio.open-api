@@ -7,10 +7,11 @@ using ValIO.Core.IR.Types;
 using ValIO.Core.IR.Utilities;
 using ValIO.Core.Models;
 using ValIO.Core.Plugins;
+using ValIO.Generators.CSharp.Options;
 
 namespace ValIO.Generators.CSharp.Services;
 
-/// <summary>Projects anonymous object intersections into named DTOs for the C# writers.</summary>
+/// <summary>Projects object intersections and named value schemas into their actual C# wire types.</summary>
 internal sealed class CSharpObjectIntersections
 {
     /// <summary>Identifies the projected document in one generation request.</summary>
@@ -34,15 +35,29 @@ internal sealed class CSharpObjectIntersections
     /// <summary>Collects synthesized models for the ordinary model writer.</summary>
     private readonly List<IrModel> _models = [];
 
+    /// <summary>Identifies scalar, array and dictionary components whose references should use their underlying CLR types.</summary>
+    private readonly HashSet<string> _aliases;
+
+    /// <summary>Reuses projected aliases so nested value declarations expand once per generation.</summary>
+    private readonly Dictionary<string, IrType> _values = new(StringComparer.Ordinal);
+
+    /// <summary>Tracks the current value-only path, without restricting recursion through named DTO properties.</summary>
+    private readonly HashSet<string> _resolving = new(StringComparer.Ordinal);
+
     /// <summary>Initializes a single projection without mutating the source document.</summary>
     /// <param name="source">The document indexes supplied by the generation request.</param>
     /// <param name="naming">The identifier conversion policy.</param>
     /// <param name="conventions">The request's model naming conventions.</param>
-    private CSharpObjectIntersections(IrDocumentContext source, INamingConverter naming, NamingConventions conventions)
+    /// <param name="options">The profile whose external type mappings take precedence over aliases.</param>
+    private CSharpObjectIntersections(IrDocumentContext source, INamingConverter naming, NamingConventions conventions,
+        CSharpGenerationOptions? options)
     {
         _source = source;
         _naming = naming;
         _conventions = conventions;
+        _aliases = source.Document.Models.Where(model => model.ScalarType is not null &&
+                options?.ExternalTypes.ContainsKey(model.Name) != true)
+            .Select(model => model.Name).ToHashSet(StringComparer.Ordinal);
         _occupied.UnionWith(source.KnownTypeNames);
         _occupied.UnionWith(source.Document.Models.Select(model => model.OriginalName));
         _occupied.UnionWith(source.Document.Clients.Select(client => client.Name + "Client"));
@@ -51,23 +66,29 @@ internal sealed class CSharpObjectIntersections
     /// <summary>Provides the same projection to the model, HTTP, and SignalR writers.</summary>
     /// <param name="context">The request owning the source document and projection.</param>
     /// <param name="naming">The identifier conversion policy.</param>
-    /// <returns>The C# document indexes, reusing the original indexes when no DTOs were added.</returns>
+    /// <returns>The C# document indexes, reusing the original indexes when no projection is required.</returns>
+    /// <exception cref="NotSupportedException">A recursive value alias has no finite C# type.</exception>
     internal static IrDocumentContext GetDocument(GenerationContext context, INamingConverter naming)
     {
         if (context.StepData.TryGetValue(DocumentKey, out var cached))
             return (IrDocumentContext)cached;
 
-        var projection = new CSharpObjectIntersections(context.DocumentContext, naming, context.Configuration.NamingConvention).Build();
+        var projection = new CSharpObjectIntersections(context.DocumentContext, naming, context.Configuration.NamingConvention,
+            context.PluginOptions as CSharpGenerationOptions).Build();
         context.StepData.Add(DocumentKey, projection);
         return projection;
     }
 
     /// <summary>Projects all value positions and registers the generated DTOs before indexing them.</summary>
     /// <returns>The document context used by the rest of the C# pipeline.</returns>
+    /// <exception cref="NotSupportedException">An alias would expand indefinitely.</exception>
     private IrDocumentContext Build()
     {
         var document = _source.Document;
-        var models = document.Models.Select(RewriteModel).ToArray();
+        foreach (var model in document.Models)
+            if (_aliases.Contains(model.Name))
+                ResolveAlias(model.Name);
+        var models = document.Models.Where(model => !_aliases.Contains(model.Name)).Select(RewriteModel).ToArray();
         var clients = document.Clients.Select(client => new IrClient(client)
         {
             Operations = client.Operations.Select(operation => RewriteOperation(client, operation)).ToArray()
@@ -77,7 +98,7 @@ internal sealed class CSharpObjectIntersections
             Methods = hub.Methods.Select(call => RewriteCall(hub.Name, call)).ToArray(),
             Events = hub.Events.Select(call => RewriteCall(hub.Name, call)).ToArray()
         }).ToArray();
-        if (_models.Count == 0)
+        if (_models.Count == 0 && _aliases.Count == 0)
             return _source;
 
         var allModels = models.Concat(_models).ToArray();
@@ -145,6 +166,10 @@ internal sealed class CSharpObjectIntersections
         return new IrResponse(response)
         {
             Type = type,
+            Headers = response.Headers.Select(header => header.Type is null ? header : new IrResponseHeader(header)
+            {
+                Type = RewriteType(header.Type, stem + _naming.ToPascalCase(header.Name))
+            }).ToArray(),
             MediaTypes = response.MediaTypes.Select(media => media.Type is null ? media : new IrResponseMediaType(media)
             {
                 Type = type is not null && IrTypeComparer.AreSemanticallyEqual(media.Type, response.Type, ignorePresence: false)
@@ -171,12 +196,35 @@ internal sealed class CSharpObjectIntersections
         };
     }
 
-    /// <summary>Projects allOf values without removing array, dictionary, or presence wrappers.</summary>
+    /// <summary>Expands one named value schema while preserving its depth, nullability and local constraints.</summary>
+    /// <param name="name">The canonical component identifier.</param>
+    /// <returns>The resolved value type shared by all references to this component.</returns>
+    /// <exception cref="NotSupportedException">A value-only reference cycle cannot be expressed as a CLR alias.</exception>
+    private IrType ResolveAlias(string name)
+    {
+        if (_values.TryGetValue(name, out var value))
+            return value;
+        if (!_resolving.Add(name))
+            throw new NotSupportedException($"Recursive value alias '{name}' cannot be represented as a C# scalar or collection.");
+        var model = _source.ModelsByName[name];
+        value = RewriteType(model.ScalarType!, model.OriginalName);
+        if (value.Constraints is null && model.Constraints is not null)
+            value = value.WithConstraints(model.Constraints);
+        _resolving.Remove(name);
+        _values.Add(name, value);
+        return value;
+    }
+
+    /// <summary>Projects allOf values and component aliases without removing collection or presence wrappers.</summary>
     /// <param name="type">The language-independent value type.</param>
     /// <param name="name">A source-derived stem for any generated DTO.</param>
     /// <returns>A C# model reference for representable intersections, or the recursively translated source type.</returns>
+    /// <exception cref="NotSupportedException">A referenced value alias would expand indefinitely.</exception>
     private IrType RewriteType(IrType type, string name) => type switch
     {
+        IrModelReference reference when _aliases.Contains(reference.ModelName) =>
+            reference.Constraints is null ? ResolveAlias(reference.ModelName)
+                : ResolveAlias(reference.ModelName).WithConstraints(reference.Constraints),
         IrIntersectionType intersection => RewriteIntersection(intersection, name),
         IrArrayType array => new IrArrayType(array) { ElementType = RewriteType(array.ElementType, name + "Item") },
         IrDictionaryType dictionary => new IrDictionaryType(dictionary)

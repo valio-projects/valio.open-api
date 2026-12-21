@@ -34,6 +34,9 @@ public abstract class CSharpAstVisitorBase<TResult> : BaseAstVisitor<TResult>, I
     public abstract TResult VisitTypeOfExpression(TypeOfExpressionNode node);
 
     /// <inheritdoc/>
+    public virtual TResult VisitNamedArgument(NamedArgumentNode node) => VisitDefault(node);
+
+    /// <inheritdoc/>
     public virtual TResult VisitCollectionExpression(CollectionExpressionNode node) => VisitDefault(node);
 
     /// <inheritdoc/>

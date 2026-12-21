@@ -46,6 +46,31 @@ public class CSharpIrTypeMapperTests
         t.Name.Name.Should().Be(expected);
     }
 
+    /// <summary>Preserves numeric widths and signedness through optional and nullable wrappers.</summary>
+    /// <param name="kind">The normalized numeric primitive.</param>
+    /// <param name="format">The OpenAPI format or alias.</param>
+    /// <param name="expected">The exact CLR keyword for the mapped value.</param>
+    [TestCase(IrPrimitiveKind.Integer, "int8", "sbyte")]
+    [TestCase(IrPrimitiveKind.Integer, "sbyte", "sbyte")]
+    [TestCase(IrPrimitiveKind.Integer, "uint8", "byte")]
+    [TestCase(IrPrimitiveKind.Integer, "int16", "short")]
+    [TestCase(IrPrimitiveKind.Integer, "short", "short")]
+    [TestCase(IrPrimitiveKind.Integer, "uint16", "ushort")]
+    [TestCase(IrPrimitiveKind.Integer, "ushort", "ushort")]
+    [TestCase(IrPrimitiveKind.Integer, "uint32", "uint")]
+    [TestCase(IrPrimitiveKind.Integer, "int32", "int")]
+    [TestCase(IrPrimitiveKind.Long, "uint64", "ulong")]
+    [TestCase(IrPrimitiveKind.Number, "float", "float")]
+    [TestCase(IrPrimitiveKind.Number, "decimal", "decimal")]
+    [TestCase(IrPrimitiveKind.Number, "double", "double")]
+    public void NumericFormats_PreserveTheirClrType(IrPrimitiveKind kind, string format, string expected)
+    {
+        var type = new IrPrimitiveType { PrimitiveKind = kind, Format = format };
+        var wrapped = new IrOptionalType { InnerType = new IrNullableType { InnerType = type } };
+        var mapped = _mapper.MapType(wrapped).Should().BeOfType<NullableTypeNode>().Which;
+        mapped.InnerType.Should().BeOfType<SimpleTypeNode>().Which.Name.Name.Should().Be(expected);
+    }
+
     /// <summary>Maps date-time to DateTimeOffset when the profile preserves the original UTC offset.</summary>
     [Test]
     public void DateTimeOffsetOption_UsesOffsetPreservingClrType()
@@ -76,6 +101,21 @@ public class CSharpIrTypeMapperTests
         var mapped = _mapper.MapType(Prim(kind)).Should().BeOfType<ArrayTypeNode>().Subject;
 
         mapped.ElementType.Should().BeOfType<SimpleTypeNode>().Which.Name.Name.Should().Be("byte");
+    }
+
+    /// <summary>Prevents a numeric array from entering byte-array Base64 or multipart file converters.</summary>
+    [Test]
+    public void UInt8Array_UsesANumericListWhileNullableElementsKeepArraySyntax()
+    {
+        var octet = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer, Format = "uint8" };
+        var list = _mapper.MapType(new IrArrayType { ElementType = octet }).Should().BeOfType<GenericTypeNode>().Which;
+        list.Name.Name.Should().Be("global::System.Collections.Generic.List");
+        list.TypeArguments.Single().Should().BeOfType<SimpleTypeNode>().Which.Name.Name.Should().Be("byte");
+
+        var nullable = new IrArrayType { ElementType = new IrNullableType { InnerType = octet } };
+        var array = _mapper.MapType(nullable).Should().BeOfType<ArrayTypeNode>().Which;
+        array.ElementType.Should().BeOfType<NullableTypeNode>().Which.InnerType.Should()
+            .BeOfType<SimpleTypeNode>().Which.Name.Name.Should().Be("byte");
     }
 
     /// <summary>Preserves the array representation emitted by generated C# models.</summary>

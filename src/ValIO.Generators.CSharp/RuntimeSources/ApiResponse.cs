@@ -7,6 +7,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -29,7 +30,7 @@ public sealed class ApiResponse<T>
         ContentType = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant();
         CacheControlNoStore = response.Headers.CacheControl?.NoStore == true;
         IsBodyless = isBodyless;
-        var headers = response.Headers.Concat(response.Content.Headers)
+        var headers = response.Headers.NonValidated.Concat(response.Content.Headers.NonValidated)
             .GroupBy(header => header.Key, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key.ToLowerInvariant(),
                 group => (IReadOnlyList<string>)Array.AsReadOnly(group.SelectMany(header => header.Value).ToArray()),
@@ -106,7 +107,7 @@ internal sealed class ApiResponseContract
     /// <param name="status">An exact code or a negative status family.</param>
     /// <param name="mediaType">The declared media type, or null for no body.</param>
     /// <param name="bodyType">The CLR type that can be decoded, or null when no type is available.</param>
-    /// <param name="decoder">The optional operation-specific validator for a bounded JSON body.</param>
+    /// <param name="decoder">The optional operation-specific validator for a bounded body.</param>
     internal ApiResponseContract(int status, string? mediaType, Type? bodyType,
         Func<int, ReadOnlyMemory<byte>?, object?>? decoder = null)
     {
@@ -125,10 +126,10 @@ internal sealed class ApiResponseContract
     internal string? MediaType { get; }
 
     /// <summary>Gets the CLR payload type associated with the representation.</summary>
-    /// <value>The known JSON body type, or null for no schema or unsupported content.</value>
+    /// <value>The known CLR payload type, or null for no schema or unsupported content.</value>
     internal Type? BodyType { get; }
 
-    /// <summary>Validates JSON before deserialization when detailed diagnostics are enabled.</summary>
+    /// <summary>Validates the selected representation when detailed diagnostics are enabled.</summary>
     /// <value>The decoder receives null for a response above the configured byte limit.</value>
     internal Func<int, ReadOnlyMemory<byte>?, object?>? Decoder { get; }
 }
@@ -202,7 +203,7 @@ internal static class ApiResponseReader
 
             if (contract.BodyType is not null && string.Equals(contract.MediaType, mediaType, StringComparison.OrdinalIgnoreCase))
             {
-                var body = await ReadJsonAsync(response.Content, status, contract, maxBodyBytes, cancellationToken).ConfigureAwait(false);
+                var body = await ReadBodyAsync(response.Content, status, contract, maxBodyBytes, cancellationToken).ConfigureAwait(false);
                 return new ApiResponse<T>(response, body);
             }
         }
@@ -223,14 +224,17 @@ internal static class ApiResponseReader
         return await stream.ReadAsync(new byte[1].AsMemory(), cancellationToken).ConfigureAwait(false) == 0;
     }
 
-    /// <summary>Reads one bounded UTF-8 JSON payload and checks the declared CLR model.</summary>
+    /// <summary>Bounds the received bytes before decoding JSON, a text scalar or an octet stream.</summary>
     /// <param name="content">The HTTP content when its declared media type matched.</param>
     /// <param name="status">The HTTP status received from the server.</param>
     /// <param name="contract">The selected JSON representation and optional validator.</param>
     /// <param name="maxBodyBytes">The maximum accepted size in bytes.</param>
     /// <param name="cancellationToken">The combined request deadline.</param>
-    /// <returns>The typed JSON body, or null for missing, malformed, or oversized content.</returns>
-    private static async Task<object?> ReadJsonAsync(HttpContent content, int status, ApiResponseContract contract, int maxBodyBytes,
+    /// <returns>The typed result, or null for missing, malformed, or oversized content.</returns>
+    /// <exception cref="IOException">The response stream failed while reading.</exception>
+    /// <exception cref="HttpRequestException">The HTTP content reader failed.</exception>
+    /// <exception cref="OperationCanceledException">The caller canceled the body read.</exception>
+    private static async Task<object?> ReadBodyAsync(HttpContent content, int status, ApiResponseContract contract, int maxBodyBytes,
         CancellationToken cancellationToken)
     {
         if (content.Headers.ContentLength > maxBodyBytes)
@@ -242,9 +246,23 @@ internal static class ApiResponseReader
         {
             var count = await stream.ReadAtLeastAsync(buffer.AsMemory(0, maxBodyBytes + 1), maxBodyBytes + 1,
                 throwOnEndOfStream: false, cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (count > maxBodyBytes)
+                return contract.Decoder?.Invoke(status, null);
+            if (contract.MediaType == "text/plain")
+            {
+                using var bounded = new ByteArrayContent(buffer, 0, count);
+                bounded.Headers.ContentType = content.Headers.ContentType;
+                var text = await bounded.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                var scalar = HttpWireValueFormatter.TextScalar(text, contract.BodyType!);
+                return contract.Decoder is { } verify
+                    ? verify(status, Encoding.UTF8.GetBytes(scalar))
+                    : JsonSerializer.Deserialize(scalar, contract.BodyType!, JsonSerializerOptions.Default);
+            }
             if (contract.Decoder is { } decode)
-                return decode(status, count > maxBodyBytes ? null : buffer.AsMemory(0, count));
-            if (count == 0 || count > maxBodyBytes)
+                return decode(status, buffer.AsMemory(0, count));
+            if (contract.MediaType == "application/octet-stream")
+                return buffer.AsSpan(0, count).ToArray();
+            if (count == 0)
                 return null;
 
             return JsonSerializer.Deserialize(buffer.AsSpan(0, count), contract.BodyType!, JsonSerializerOptions.Default);

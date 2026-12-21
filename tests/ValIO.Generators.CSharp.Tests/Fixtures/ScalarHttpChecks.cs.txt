@@ -1,0 +1,165 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using Generated.Contracts;
+
+CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("fr-FR");
+using var handler = new ScalarHandler();
+using var http = new HttpClient(handler)
+{
+    BaseAddress = new Uri("https://fixture.invalid/"),
+    MaxResponseContentBufferSize = 64
+};
+IScalarApi client = new ScalarApi(http);
+const string request = "Булат + & % 🛰\r\n";
+const string reply = "\"ответ\" \0\n";
+handler.Text("EchoText", request, reply);
+if (await client.EchoText(request) != reply)
+    throw new InvalidOperationException("The response was quoted, decoded as JSON, or trimmed.");
+handler.Text("EchoText", request, reply);
+ApiResponse<string> text = await client.EchoTextWithResponse(request);
+if (text.StatusCode != 200 || text.ContentType != "text/plain" || !text.TryGetBody<string>(out var value) || value != reply)
+    throw new InvalidOperationException("The text metadata decoder lost the raw UTF-8 response.");
+handler.Text("EchoText", "", "");
+if (await client.EchoText("") != "")
+    throw new InvalidOperationException("An empty text representation must remain an empty string.");
+handler.Text("EchoText", "", "");
+var empty = await client.EchoTextWithResponse("");
+if (empty.IsBodyless || !empty.HasBody || empty.Body != "")
+    throw new InvalidOperationException("A declared zero-byte text response must have a confirmed string body.");
+
+handler.Text("EchoNumber", "9007199254740993.125", "9007199254740993.375");
+if (await client.EchoNumber(9007199254740993.125m) != 9007199254740993.375m)
+    throw new InvalidOperationException("Text decimal conversion used the current culture or binary floating point.");
+handler.Text("EchoNumber", "0.125", "0.375");
+if (!(await client.EchoNumberWithResponse(0.125m)).TryGetBody<decimal>(out var number) || number != 0.375m)
+    throw new InvalidOperationException("Text decimal metadata did not preserve the declared scalar kind.");
+
+#if DETAILED
+// A request failure must not enter the handler. No request is armed here.
+await Checks.Reject(() => client.CheckText("x"), "request.body", "MIN_LENGTH", 0);
+handler.Text("CheckText", "ok", "x");
+await Checks.Reject(() => client.CheckTextWithResponse("ok"), "response.body", "MIN_LENGTH", 200);
+#else
+handler.Text("CheckText", "x", "x");
+if (await client.CheckText("x") != "x")
+    throw new InvalidOperationException("The basic profile unexpectedly replaced the scalar value.");
+#endif
+
+byte[] input = [0, 0xff, 0x80, 0x22, 0x0a, 0];
+byte[] bounded = Enumerable.Range(0, 64).Select(i => (byte)(i * 3)).ToArray();
+byte[] oversized = [.. bounded, 0xff];
+handler.Binary(input, oversized);
+using (HttpResponseMessage response = await client.EchoBytes(input))
+{
+    if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentType?.MediaType != "application/octet-stream" ||
+        handler.LastStream is not { CanRead: true, Position: 0 })
+        throw new InvalidOperationException("The ordinary binary method consumed the response before the caller.");
+    var stream = await response.Content.ReadAsStreamAsync();
+    using var copy = new MemoryStream();
+    await stream.CopyToAsync(copy);
+    if (!copy.ToArray().SequenceEqual(oversized))
+        throw new InvalidOperationException("The binary stream was truncated by the metadata body limit.");
+}
+handler.Binary(input, bounded);
+ApiResponse<object> bytes = await client.EchoBytesWithResponse(input);
+if (bytes.StatusCode != 200 || bytes.ContentType != "application/octet-stream" ||
+    !bytes.TryGetBody<byte[]>(out var body) || !body.SequenceEqual(bounded))
+    throw new InvalidOperationException("The metadata method lost the exact maximum-size payload.");
+handler.Binary(input, oversized);
+#if DETAILED
+await Checks.Reject(() => client.EchoBytesWithResponse(input), "response.body", "BODY_TOO_LARGE", 200);
+#else
+var over = await client.EchoBytesWithResponse(input);
+if (over.StatusCode != 200 || over.HasBody || over.IsBodyless || over.TryGetBody<byte[]>(out _))
+    throw new InvalidOperationException("The metadata decoder confirmed an oversized or partial payload.");
+#endif
+handler.VerifyCompleted();
+Console.WriteLine("Scalar HTTP checks passed");
+
+#if DETAILED
+/// <summary>Asserts only the public validation diagnostics of the generated client.</summary>
+internal static class Checks
+{
+    /// <summary>Confirms the failure phase, status and scalar wire path.</summary>
+    /// <param name="call">The generated client operation to invoke.</param>
+    /// <param name="path">The expected request or response body location.</param>
+    /// <param name="code">The expected issue code.</param>
+    /// <param name="status">Zero before dispatch or the observed HTTP response code.</param>
+    /// <returns>The asynchronous assertion.</returns>
+    /// <exception cref="InvalidOperationException">The invalid operation completed successfully.</exception>
+    internal static async Task Reject(Func<Task> call, string path, string code, int status)
+    {
+        try
+        {
+            await call();
+        }
+        catch (ApiValidationException error) when (error.StatusCode == status &&
+            error.Issues.Any(issue => issue.Path == path && issue.Code == code))
+        {
+            return;
+        }
+        throw new InvalidOperationException($"Missing {code} at {path}.");
+    }
+}
+#endif
+
+/// <summary>Validates actual request bytes and supplies independent response streams without network access.</summary>
+internal sealed class ScalarHandler : HttpMessageHandler
+{
+    /// <summary>Stores exactly one pending exchange, consumed once by the next request.</summary>
+    private (string Path, string Media, byte[] Request, byte[] Response)? _next;
+
+    /// <summary>Exposes the last stream to verify ownership and deferred reads.</summary>
+    /// <value>The stream given to the HTTP client, or null before the first response.</value>
+    internal MemoryStream? LastStream { get; private set; }
+
+    /// <summary>Schedules raw UTF-8 text with a charset parameter in the response.</summary>
+    /// <param name="method">The operation name used as a path segment.</param>
+    /// <param name="request">The exact expected text, including whitespace.</param>
+    /// <param name="response">The unquoted reply to return.</param>
+    internal void Text(string method, string request, string response)
+    {
+        VerifyCompleted();
+        _next = ("/" + method, "text/plain", Encoding.UTF8.GetBytes(request), Encoding.UTF8.GetBytes(response));
+    }
+
+    /// <summary>Schedules a binary exchange without Base64 or JSON conversion.</summary>
+    /// <param name="request">The expected octets.</param>
+    /// <param name="response">The octets to deliver via the stream.</param>
+    internal void Binary(byte[] request, byte[] response)
+    {
+        VerifyCompleted();
+        _next = ("/EchoBytes", "application/octet-stream", request.ToArray(), response);
+    }
+
+    /// <summary>Ensures the preceding exchange was dispatched exactly once and its response disposed.</summary>
+    /// <exception cref="InvalidOperationException">An expected exchange is missing or its stream has leaked.</exception>
+    internal void VerifyCompleted()
+    {
+        if (_next.HasValue || LastStream is { CanRead: true })
+            throw new InvalidOperationException("A scheduled request was skipped or a response stream leaked.");
+    }
+
+    /// <inheritdoc />
+    /// <exception cref="InvalidOperationException">The client sent an unexpected request, representation or body.</exception>
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var next = _next ?? throw new InvalidOperationException("Unexpected HTTP dispatch.");
+        _next = null;
+        var content = request.Content ?? throw new InvalidOperationException("Missing request content.");
+        var media = content.Headers.ContentType;
+        if (request.Method != HttpMethod.Post || request.RequestUri?.AbsolutePath != next.Path ||
+            media?.MediaType != next.Media ||
+            next.Media == "text/plain" && !string.Equals(media?.CharSet?.Trim('"'), "utf-8", StringComparison.OrdinalIgnoreCase) ||
+            !(await content.ReadAsByteArrayAsync(cancellationToken)).SequenceEqual(next.Request))
+            throw new InvalidOperationException("The request path, content type, charset or raw bytes changed.");
+
+        LastStream = new MemoryStream(next.Response, writable: false);
+        var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(LastStream) };
+        response.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(next.Media == "text/plain"
+            ? "text/plain; charset=utf-8" : next.Media);
+        return response;
+    }
+}

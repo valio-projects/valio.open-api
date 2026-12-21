@@ -34,6 +34,8 @@ public sealed class CSharpGeneratedCompilationTests
         var options = new CSharpOptionsDescriptor().ParseOptions(new()
         {
             ["detailedValidation"] = JsonSerializer.SerializeToElement(true),
+            ["generateValidationConstants"] = JsonSerializer.SerializeToElement(true),
+            ["generateValidationAttributes"] = JsonSerializer.SerializeToElement(true),
             ["externalTypes"] = JsonSerializer.SerializeToElement(new { OpenContent = "global::System.Text.Json.JsonElement" }),
             ["generateResponseMetadata"] = JsonSerializer.SerializeToElement(true),
             ["responseMetadataMaxBodyBytes"] = JsonSerializer.SerializeToElement(512),
@@ -96,6 +98,8 @@ public sealed class CSharpGeneratedCompilationTests
         var limit = new IrPropertyConstraints { Min = 1, Max = 100 };
         var models = new IrModel[]
         {
+            CreateFormModel(),
+            new() { Name = "Nullable", Properties = [] },
             new()
             {
                 Name = "WebProfile",
@@ -165,12 +169,101 @@ public sealed class CSharpGeneratedCompilationTests
         return new IrDocument(original)
         {
             Models = [..original.Models, ..models],
-            Clients = [new IrClient(client) { Operations = [..client.Operations, submit] }, profile],
+            Clients = [new IrClient(client)
+            {
+                Operations = [..client.Operations, submit, CreateFormOperation(),
+                    ScalarOperation("EchoState", "text/plain", new IrModelReference { ModelName = "State" }),
+                    ScalarOperation("NullableRawText", "text/plain", new IrNullableType { InnerType = text })]
+            }, profile],
             TypeDependencies = new IrTypeDependencyGraph
             {
                 Dependencies = original.TypeDependencies.Dependencies,
-                TopologicalOrder = [..original.TypeDependencies.TopologicalOrder, "Line", "Batch"]
+                TopologicalOrder = [..original.TypeDependencies.TopologicalOrder, "Line", "Batch", "WireForm", "Nullable"]
             }
+        };
+    }
+
+    /// <summary>Exercises explicit falsy defaults, exact money and non-BMP text in form and JSON models.</summary>
+    /// <returns>A model with independent defaults and constraints on scalar and array values.</returns>
+    private static IrModel CreateFormModel() => new()
+    {
+        Name = "WireForm",
+        Properties =
+        [
+            new IrProperty(Property("memo", "Memo", new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String, Format = "local-code" }))
+                { Constraints = new() { MinLength = 1, MaxLength = 2, Pattern = "🛰" } },
+            new IrProperty(Property("cost", "Cost", new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Number, Format = "decimal" }))
+                { Constraints = new() { ExclusiveMin = 0m, Max = 9007199254740993.1m, MultipleOf = 0.1m } },
+            new IrProperty(Property("ids", "Ids", new IrArrayType
+            {
+                ElementType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer, Format = "uint32" }
+            })) { Constraints = new() { MinItems = 1, MaxItems = 2, UniqueItems = true } },
+            new IrProperty(Property("note", "Note", Primitive(IrPrimitiveKind.String)))
+                { IsRequired = false, Constraints = new() { DefaultValue = "", MaxLength = 0 } },
+            new IrProperty(Property("flag", "Flag", Primitive(IrPrimitiveKind.Boolean)))
+                { IsRequired = false, Constraints = new() { DefaultValue = false } },
+            new IrProperty(Property("page", "Page", Primitive(IrPrimitiveKind.Integer)))
+                { IsRequired = false, Constraints = new() { DefaultValue = 0 } }
+        ]
+    };
+
+    /// <summary>Shares a status-specific contract across form requests and typed response readers.</summary>
+    /// <returns>A fixture with numeric and collection constraints at several wire locations.</returns>
+    private static IrOperation CreateFormOperation()
+    {
+        var integer = Primitive(IrPrimitiveKind.Integer);
+        var quota = integer.WithConstraints(new() { Min = 0, ExclusiveMax = 4 });
+        return new IrOperation
+        {
+            MethodName = "PostForm", HttpMethod = "POST", Path = "/forms/{parts}",
+            PathParameters =
+            [
+                new() { Name = "parts", Type = new IrArrayType { ElementType = Primitive(IrPrimitiveKind.String) },
+                    IsRequired = true, Constraints = new() { MinItems = 1, UniqueItems = false } }
+            ],
+            QueryParameters =
+            [
+                new() { Name = "ratio", Type = Primitive(IrPrimitiveKind.Number), IsRequired = false,
+                    DefaultValue = 0, Constraints = new() { MultipleOf = 0.1m, Max = 1m } },
+                new() { Name = "bytes", Type = Primitive(IrPrimitiveKind.ByteArray), IsRequired = false,
+                    Constraints = new() { IsExplicitNullDefault = true } }
+            ],
+            HeaderParameters =
+            [
+                new() { Name = "trace", OriginalName = "X-Trace", Type = Primitive(IrPrimitiveKind.Boolean),
+                    IsRequired = false, DefaultValue = false }
+            ],
+            RequestBody = new IrRequestBody
+            {
+                ContentType = "application/x-www-form-urlencoded", IsRequired = true,
+                Type = new IrModelReference { ModelName = "WireForm",
+                    Constraints = new() { DefaultValue = JsonSerializer.SerializeToElement(new { memo = "🛰", cost = 1, ids = new[] { 1 } }) } }
+            },
+            Responses = [new()
+            {
+                StatusCode = "200",
+                Headers =
+                [
+                    new() { Name = "X-Quota", Type = quota, IsRequired = true },
+                    new() { Name = "X-Parts", Type = new IrArrayType
+                    {
+                        ElementType = quota, Constraints = new() { MinItems = 2, UniqueItems = true }
+                    } },
+                    new() { Name = "X-Json", ContentType = "application/json",
+                        Type = new IrArrayType { ElementType = quota } }
+                ],
+                Type = new IrDictionaryType
+                {
+                    KeyType = Primitive(IrPrimitiveKind.String),
+                    Constraints = new() { MinProperties = 1, MaxProperties = 1 },
+                    ValueType = new IrArrayType
+                    {
+                        Constraints = new() { UniqueItems = true, MinItems = 1 },
+                        ElementType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Number, Format = "decimal",
+                            Constraints = new() { MultipleOf = 0.1m } }
+                    }
+                }
+            }]
         };
     }
 
@@ -703,6 +796,91 @@ public sealed class CSharpGeneratedCompilationTests
         }
     }
 
+    /// <summary>Compiles both scalar HTTP profiles and checks the actual bytes and response ownership in a fake handler.</summary>
+    /// <param name="detailed">Whether to validate scalar contracts before sending and after reading.</param>
+    /// <returns>The isolated compilation and runtime assertions.</returns>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ScalarMedia_UsesTextAndBinaryWireRepresentations(bool detailed)
+    {
+        var binary = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Binary, Format = "binary" };
+        var text = Primitive(IrPrimitiveKind.String);
+        var client = new IrClient
+        {
+            Name = "ScalarApi",
+            Operations =
+            [
+                ScalarOperation("EchoText", "text/plain", text),
+                ScalarOperation("CheckText", "text/plain", text.WithConstraints(new() { MinLength = 2 })),
+                ScalarOperation("EchoNumber", "text/plain", new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Number, Format = "decimal" }),
+                ScalarOperation("EchoBytes", "application/octet-stream", binary)
+            ]
+        };
+        var context = new GenerationContext
+        {
+            IrDocument = new IrDocument
+            {
+                Metadata = new IrDocumentMetadata(), Models = [], Enums = [], Clients = [client],
+                TypeDependencies = new IrTypeDependencyGraph
+                {
+                    Dependencies = new Dictionary<string, IReadOnlyList<string>>(), TopologicalOrder = []
+                }
+            },
+            Configuration = new GenerationConfiguration { Namespace = "Generated.Contracts" },
+            PluginOptions = new CSharpGenerationOptions
+            {
+                DetailedValidation = detailed, GenerateInterfaces = true, InterfaceFileStrategy = InterfaceFileStrategy.SeparateFile,
+                GenerateResponseMetadata = true, ResponseMetadataMaxBodyBytes = 64
+            }
+        };
+        await new CSharpClientStep(new CSharpNamingConverter(), new CSharpAstRenderer()).ExecuteAsync(context);
+        context.GeneratedFiles.Single(file => file.RelativePath == "Api/IScalarApi.cs").Content.Should()
+            .Contain("Task<string> EchoText(").And.Contain("Task<ApiResponse<string>> EchoTextWithResponse(")
+            .And.Contain("Task<HttpResponseMessage> EchoBytes(").And.Contain("Task<ApiResponse<object>> EchoBytesWithResponse(");
+
+        var directory = Path.Combine(Path.GetTempPath(), "ValIO.CSharp.ScalarMedia", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            foreach (var file in context.GeneratedFiles)
+                await File.WriteAllTextAsync(Path.Combine(directory, Path.GetFileName(file.RelativePath)), file.Content);
+            await File.WriteAllTextAsync(Path.Combine(directory, "Smoke.csproj"), $$"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <OutputType>Exe</OutputType>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                    <Nullable>enable</Nullable>
+                    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+                    <DefineConstants>{{(detailed ? "DETAILED" : "BASIC")}}</DefineConstants>
+                  </PropertyGroup>
+                </Project>
+                """);
+            await File.WriteAllTextAsync(Path.Combine(directory, "NuGet.Config"), "<configuration><packageSources><clear /></packageSources></configuration>");
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures", "ScalarHttpChecks.cs.txt"), Path.Combine(directory, "Program.cs"));
+            var result = await RunGeneratedProject(directory);
+            result.ExitCode.Should().Be(0, "the generated scalar client must preserve wire bytes and media types: {0}", result.Output);
+            result.Output.Should().Contain("Scalar HTTP checks passed");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>Declares a required POST body and a typed response using the same raw representation.</summary>
+    /// <param name="method">The generated client method and route segment.</param>
+    /// <param name="media">The declared request and response media type.</param>
+    /// <param name="type">The scalar schema, including any format and constraints.</param>
+    /// <returns>A single typed operation for the runtime fixture.</returns>
+    private static IrOperation ScalarOperation(string method, string media, IrType type) => new()
+    {
+        MethodName = method, HttpMethod = "POST", Path = "/" + method,
+        PathParameters = [], QueryParameters = [], HeaderParameters = [],
+        RequestBody = new IrRequestBody { Type = type, ContentType = media, IsRequired = true },
+        Responses = [new() { StatusCode = "200", Type = type, MediaTypes = [new() { Name = media, Type = type }] }]
+    };
+
     /// <summary>Compiles a generated binary download client and checks streaming against a loopback HTTP server.</summary>
     /// <returns>The generated client, interface, decorator, and transport assertions.</returns>
     [Test]
@@ -1116,12 +1294,12 @@ public sealed class CSharpGeneratedCompilationTests
 
     /// <summary>Executes the isolated generated program and captures compiler or runtime diagnostics.</summary>
     /// <param name="directory">The temporary project directory owned by this test.</param>
-    /// <param name="payloadFixture">The fixture copied beside the generated program.</param>
+    /// <param name="payloadFixture">The optional fixture copied beside the generated program.</param>
     /// <returns>The process exit code and combined diagnostic output.</returns>
-    private static async Task<(int ExitCode, string Output)> RunGeneratedProject(string directory, string payloadFixture)
+    private static async Task<(int ExitCode, string Output)> RunGeneratedProject(string directory, string? payloadFixture = null)
     {
-        var payloads = FixtureFile.Read(payloadFixture);
-        await File.WriteAllTextAsync(Path.Combine(directory, "payloads.json"), payloads);
+        if (payloadFixture is not null)
+            await File.WriteAllTextAsync(Path.Combine(directory, "payloads.json"), FixtureFile.Read(payloadFixture));
 
         var start = new ProcessStartInfo("dotnet")
         {

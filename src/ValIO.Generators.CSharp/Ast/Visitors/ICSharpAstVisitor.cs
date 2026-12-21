@@ -26,6 +26,11 @@ public interface ICSharpAstVisitor<TResult> : IAstVisitor<TResult>
     /// <returns>The visitor-specific result.</returns>
     TResult VisitTypeOfExpression(TypeOfExpressionNode node);
 
+    /// <summary>Visits a named constructor argument in a call or attribute.</summary>
+    /// <param name="node">The parameter and its bound value.</param>
+    /// <returns>The visitor's representation of the argument.</returns>
+    TResult VisitNamedArgument(NamedArgumentNode node) => DefaultVisit(node);
+
     /// <summary>Visits a CollectionExpression node.</summary>
     /// <param name="node">The expression to visit.</param>
     /// <returns>The visitor-specific result.</returns>

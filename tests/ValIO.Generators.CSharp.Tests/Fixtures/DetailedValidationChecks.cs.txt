@@ -1,4 +1,5 @@
 using static ValidationChecks;
+using System.ComponentModel.DataAnnotations;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -146,6 +147,93 @@ if (profile.Id != 42 || profile.Snapshot.GetProperty("private-key")[2].GetProper
 handler.Payload = """{"snapshot":{"private-key":"private-value"}}""";
 Issue(await Reject(() => profiles.Save(request)), "response.body.id", "REQUIRED");
 
+before = handler.Calls;
+Issue(await Reject(() => client.NullableRawText(null)), "request.body", "REQUIRED");
+if (handler.Calls != before)
+    throw new Exception("A null raw request was dispatched as empty text.");
+if (await client.EchoState(State.InProgress) != State.InProgress ||
+    (await client.EchoStateWithResponse(State.InProgress)).Body != State.InProgress)
+    throw new Exception("The text response lost the declared enum wire name.");
+
+var form = new WireForm { Memo = "🛰a", Cost = 9007199254740993.1m, Ids = [0, uint.MaxValue] };
+if (form.Note != null || form.Page != null || form.Flag != null ||
+    JsonSerializer.SerializeToElement(form).EnumerateObject().Count() != 3 ||
+    TransportApi.PostFormRules.query_ratio[0].GetDefault<double>() != 0 ||
+    !TransportApi.PostFormRules.query_bytes[0].HasDefault ||
+    TransportApi.PostFormRules.query_bytes[0].DefaultJson != "null" ||
+    TransportApi.PostFormRules.path_parts[0].HasDefault ||
+    TransportApi.PostFormRules.headers_trace[0].DefaultJson != "false" ||
+    TransportApi.PostFormRules.headers_trace[0].WireName != "X-Trace" ||
+    TransportApi.PostFormRules.ResponseHeader2[0].MediaType != "application/json" ||
+    TransportApi.PostFormRules.ResponseHeader2[0].StatusCode != "200" ||
+    TransportApi.PostFormRules.RequestBody[0].GetDefault<WireForm>()?.Memo != "🛰" ||
+    TransportApi.PostFormRules.path_parts[0].UniqueItems != false ||
+    TransportApi.PostFormRules.SuccessBody[0].MinProperties != 1 ||
+    TransportApi.PostFormRules.SuccessBody[2].MultipleOf != 0.1m)
+    throw new Exception("A wire rule, default or omission changed.");
+if (!Equals(WireForm.MemoConstants.Format, "local-code") || !Equals(WireForm.NoteConstants.DefaultValue, "") ||
+    !Equals(WireForm.CostConstants.Max, 9007199254740993.1m) || !Equals(WireForm.FlagConstants.DefaultValue, false) ||
+    !Equals(WireForm.PageConstants.DefaultValue, 0) || !Equals(WireForm.IdsConstants.MaxItems, 2))
+    throw new Exception("A named constraint changed value or type.");
+var context = new ValidationContext(form) { MemberName = "Memo" };
+if (!Validator.TryValidateProperty(form.Memo, context, null) || Validator.TryValidateProperty("abc", context, null))
+    throw new Exception("Data annotations used UTF-16 length or required a full regex match.");
+before = handler.Calls;
+var invalidForm = await Reject(() => client.PostForm([], 0.31, null, null,
+    new WireForm { Memo = "🛰aa", Cost = 0, Ids = [7, 7] }));
+Issue(invalidForm, "request.path.parts", "MIN_ITEMS");
+Issue(invalidForm, "request.query.ratio", "MULTIPLE_OF");
+Issue(invalidForm, "request.body.cost", "EXCLUSIVE_MINIMUM");
+Issue(invalidForm, "request.body.ids", "UNIQUE_ITEMS");
+if (Issue(invalidForm, "request.body.memo", "MAX_LENGTH").Length != 3 || handler.Calls != before)
+    throw new Exception("The form was dispatched or string length used code units.");
+var tooLarge = await Reject(() => client.PostForm(["a"], 0.30000000000000004, null, null,
+    new WireForm { Memo = "a", Cost = 9007199254740993.11m, Ids = [1, 2, 3] }));
+Issue(tooLarge, "request.query.ratio", "MULTIPLE_OF");
+Issue(tooLarge, "request.body.memo", "PATTERN");
+Issue(tooLarge, "request.body.cost", "MAXIMUM");
+Issue(tooLarge, "request.body.cost", "MULTIPLE_OF");
+Issue(tooLarge, "request.body.ids", "MAX_ITEMS");
+
+handler.Payload = """{"values":[0.1,0.2]}""";
+handler.Quota = "3";
+var exact = await client.PostForm(["a/b", "b"], 0.3, [0xfb, 0xff], null, form);
+if (exact["values"][1] != 0.2m || handler.FormBody != "memo=%F0%9F%9B%B0a&cost=9007199254740993.1&ids=0&ids=4294967295" ||
+    handler.FormUri != "/forms/a%2Fb,b?ratio=0.3&bytes=%2B%2F8%3D" || handler.Trace is not null)
+    throw new Exception("A form, route, query or optional request header was encoded incorrectly.");
+form.Note = "";
+form.Flag = false;
+form.Page = 0;
+var confirmation = await client.PostFormWithResponse(["a"], null, null, false, form);
+if (confirmation.Body?["values"][0] != 0.1m || handler.FormBody?.EndsWith("&note=&flag=false&page=0") != true ||
+    handler.Trace != "false" || handler.FormUri != "/forms/a")
+    throw new Exception("Explicit false, zero or empty text was lost, or an omitted default was sent.");
+handler.Quota = "4";
+var quota = await Reject(() => client.PostForm(["a"], null, null, null, form));
+Issue(quota, "response.headers[\"X-Quota\"]", "EXCLUSIVE_MAXIMUM");
+handler.Quota = "private-header";
+Issue(await Reject(() => client.PostFormWithResponse(["a"], null, null, null, form)),
+    "response.headers[\"X-Quota\"]", "TYPE_MISMATCH");
+handler.Quota = "0";
+handler.Parts = ["2, 3", "2"];
+Issue(await Reject(() => client.PostFormWithResponse(["a"], null, null, null, form)),
+    "response.headers[\"X-Parts\"]", "UNIQUE_ITEMS");
+handler.Parts = ["1", "3"];
+handler.JsonHeader = "[1,4]";
+Issue(await Reject(() => client.PostForm(["a"], null, null, null, form)),
+    "response.headers[\"X-Json\"][1]", "EXCLUSIVE_MAXIMUM");
+handler.JsonHeader = "[1,3]";
+handler.Payload = """{"private-1":[1,1.0],"private-2":[0.11]}""";
+var collection = await Reject(() => client.PostForm(["a"], null, null, null, form));
+Issue(collection, "response.body", "MAX_PROPERTIES");
+Issue(collection, "response.body[*]", "UNIQUE_ITEMS");
+Issue(collection, "response.body[*][0]", "MULTIPLE_OF");
+handler.Payload = """{"private-1":[1.00000000000000000000000000001]}""";
+Issue(await Reject(() => client.PostFormWithResponse(["a"], null, null, null, form)),
+    "response.body[*][0]", "PRECISION");
+handler.Payload = "{}";
+Issue(await Reject(() => client.PostForm(["a"], null, null, null, form)), "response.body", "MIN_PROPERTIES");
+
 /// <summary>Verifies structured diagnostics without sending a network request.</summary>
 internal static class ValidationChecks
 {
@@ -192,11 +280,37 @@ internal sealed class ValidationHandler : HttpMessageHandler
     internal bool IncludeReceipt = true;
     /// <summary>Captures an opaque JSON value from the outbound profile request.</summary>
     internal global::System.Text.Json.JsonElement SentSnapshot;
+    /// <summary>Raw URL-encoded fields observed by the stub.</summary>
+    internal string? FormBody;
+    /// <summary>Escaped path and query for the most recent form submission.</summary>
+    internal string? FormUri;
+    /// <summary>Optional outgoing header from that submission.</summary>
+    internal string? Trace;
+    /// <summary>Response header value for typed numeric checks.</summary>
+    internal string? Quota;
+    /// <summary>Repeated response header values for array checks.</summary>
+    internal string[]? Parts;
+    /// <summary>A response header using a JSON content declaration.</summary>
+    internal string? JsonHeader;
 
     /// <inheritdoc/>
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         Calls++;
+        if (request.RequestUri?.AbsolutePath == "/EchoState")
+        {
+            if (await request.Content!.ReadAsStringAsync(cancellationToken) != "in_progress")
+                throw new Exception("The text request lost the declared enum wire name.");
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("in_progress", Encoding.UTF8, "text/plain") };
+        }
+        if (request.RequestUri?.AbsolutePath.StartsWith("/forms/") == true)
+        {
+            if (request.Content?.Headers.ContentType?.MediaType != "application/x-www-form-urlencoded")
+                throw new Exception("The form media type changed.");
+            FormBody = await request.Content.ReadAsStringAsync(cancellationToken);
+            FormUri = request.RequestUri.PathAndQuery;
+            Trace = request.Headers.TryGetValues("X-Trace", out var trace) ? trace.Single() : null;
+        }
         if (request.RequestUri?.AbsolutePath == "/profile")
         {
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
@@ -209,6 +323,12 @@ internal sealed class ValidationHandler : HttpMessageHandler
         };
         if (IncludeReceipt)
             response.Headers.Add("x-receipt", "private-header");
+        if (Quota is not null)
+            response.Headers.TryAddWithoutValidation("x-quota", Quota);
+        if (Parts is not null)
+            response.Headers.TryAddWithoutValidation("x-parts", Parts);
+        if (JsonHeader is not null)
+            response.Headers.TryAddWithoutValidation("x-json", JsonHeader);
         return response;
     }
 }
