@@ -67,6 +67,17 @@ class Response extends RefCounted:
 		if not path.is_empty():
 			validation.add(path, reason if not reason.is_empty() else code, expected)
 
+	## Distinguishes empty responses from JSON null, including custom transports that only set data.
+	func has_body() -> bool:
+		return data != null or not raw.is_empty()
+
+	## Normalized response media type, without optional parameters such as charset.
+	func media_type() -> String:
+		for header in headers:
+			if header.get_slice(":", 0).strip_edges().to_lower() == "content-type":
+				return header.get_slice(":", 1).get_slice(";", 0).strip_edges().to_lower()
+		return ""
+
 	## Checks whether a generated client may decode the payload for the actual HTTP status.
 	func can_decode() -> bool:
 		if status < 100 or status > 599:

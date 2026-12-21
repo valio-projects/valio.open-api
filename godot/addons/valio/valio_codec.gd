@@ -110,7 +110,8 @@ static func decode(result: int, status: int, response_headers: PackedStringArray
 static func _decode_body(response: Response) -> void:
 	if response.raw.is_empty():
 		return
-	if not _is_json_response(response.headers):
+	var mime := response.media_type()
+	if mime != "application/json" and not mime.ends_with("+json"):
 		response.data = response.raw
 		return
 	var json := JSON.new()
@@ -124,14 +125,6 @@ static func _decode_body(response: Response) -> void:
 		response.data = json.data
 		return
 	response.error = "INVALID_RESPONSE"
-
-
-static func _is_json_response(response_headers: PackedStringArray) -> bool:
-	for header in response_headers:
-		if header.get_slice(":", 0).strip_edges().to_lower() == "content-type":
-			var mime := header.get_slice(":", 1).get_slice(";", 0).strip_edges().to_lower()
-			return mime == "application/json" or mime.ends_with("+json")
-	return false
 
 
 static func _merge_headers(output: Dictionary, source: Dictionary, validation: Validation, path: String) -> bool:

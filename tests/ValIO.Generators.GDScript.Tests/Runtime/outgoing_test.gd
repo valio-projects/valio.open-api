@@ -99,6 +99,13 @@ func _initialize() -> void:
 	result = await api.submit_count(0)
 	assert(result.error == "private" and _failures.size() == 1)
 	http.free()
+	var completions: Array[String] = []
+	api.operation_completed.connect(func(operation: String, status: int, error: String, _duration: int, issues: int) -> void:
+		completions.append("%s %d %s %d" % [operation, status, error, issues])
+	)
+	typed = await api.submit_item_request(request)
+	assert(not typed.ok and typed.response.error == "CANCELLED")
+	assert(completions == ["submitItem 0 CANCELLED 0"] and _failures.size() == 1)
 	print("VALIO_OUTGOING_OK")
 	quit()
 
