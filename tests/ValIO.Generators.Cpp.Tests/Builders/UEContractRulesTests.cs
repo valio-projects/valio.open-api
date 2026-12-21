@@ -144,6 +144,35 @@ public sealed class UEContractRulesTests
         renderer.Render(builder.BuildRules()["Public/Rules/MOBILERules.h"]).Should().Be(constants);
     }
 
+    /// <summary>Exports presence without inventing validation metadata on a field or its anonymous children.</summary>
+    [Test]
+    public void PlainFieldsAndParametersExposePresenceEvenWithoutValidationAttributes()
+    {
+        var text = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
+        var label = new IrProperty
+        {
+            Name = "Label", OriginalName = "label", IsRequired = true,
+            Type = new IrNullableType { InnerType = text }
+        };
+        var filters = new IrParameter
+        {
+            Name = "Tags", OriginalName = "tags", IsRequired = false, Type = new IrArrayType { ElementType = text }
+        };
+
+        var files = Render(Document([label], [filters]));
+        files["Public/Rules/PROBERules.h"].Should()
+            .Contain("Payload_Label_Required = true;")
+            .And.Contain("Payload_Label_Nullable = true;")
+            .And.Contain("Payload_Label_HasDefault = false;")
+            .And.Contain("List_Query_Tags_Required = false;")
+            .And.Contain("List_Query_Tags_Nullable = false;")
+            .And.NotContain("List_Query_Tags_Item_")
+            .And.NotContain("Payload_Label_MaxLength");
+        files["Public/Rules/PROBERulesLibrary.h"].Should()
+            .Contain("GetPayload_LabelRules()")
+            .And.Contain("GetList_Query_TagsRules()");
+    }
+
     /// <summary>Verifies that a document with no applicable metadata stays free of rule dependencies.</summary>
     [Test]
     public void NoAnnotationsDoNotEmitAnEmptyLibrary()

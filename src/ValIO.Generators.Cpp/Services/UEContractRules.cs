@@ -81,7 +81,7 @@ internal sealed class UEContractRules
                     RegisterBranches(parent, model.Composition.Types.Select(mapper.ResolveType));
                 foreach (var property in mapper.ResolveProperties(model.Properties))
                     Register($"{parent}_{Identifier(property.Name)}", property.OriginalName,
-                        property.Type, property.IsRequired, property.Constraints);
+                        property.Type, property.IsRequired, property.Constraints, exposePresence: true);
             }
         }
         if (!clients)
@@ -139,7 +139,7 @@ internal sealed class UEContractRules
         RegisterArguments(prefix + "_Query", operation.QueryParameters);
         RegisterArguments(prefix + "_Header", operation.HeaderParameters);
         if (operation.RequestBody is { } body)
-            Register(prefix + "_Body", "body", body.Type, body.IsRequired);
+            Register(prefix + "_Body", "body", body.Type, body.IsRequired, exposePresence: true);
         foreach (var response in operation.Responses)
         {
             var owner = $"{prefix}_Response{Identifier(response.StatusCode)}";
@@ -154,7 +154,7 @@ internal sealed class UEContractRules
             {
                 if (header.Type is not null)
                     Register($"{owner}_Header_{Identifier(header.Name)}", header.Name,
-                        mapper.ResolveType(header.Type), header.IsRequired);
+                        mapper.ResolveType(header.Type), header.IsRequired, exposePresence: true);
             }
         }
     }
@@ -166,7 +166,7 @@ internal sealed class UEContractRules
     {
         foreach (var parameter in parameters)
             Register($"{prefix}_{Identifier(parameter.Name)}", parameter.OriginalName, parameter.Type,
-                parameter.IsRequired, parameter.Constraints, parameter);
+                parameter.IsRequired, parameter.Constraints, parameter, exposePresence: true);
     }
 
     /// <summary>Registers a field and nested inline types without expanding recursive model references.</summary>
@@ -176,13 +176,18 @@ internal sealed class UEContractRules
     /// <param name="required">Whether the owner requires the value.</param>
     /// <param name="declared">Constraints applied by the containing field.</param>
     /// <param name="parameter">Optional parameter holding a default independent of the schema.</param>
+    /// <param name="exposePresence">
+    /// Set for named fields, HTTP arguments, request bodies and response headers. A caller can ask whether
+    /// these are required even when no constraints were declared. Synthetic array items, composition branches
+    /// and map keys only need separate symbols when they carry their own validation metadata.
+    /// </param>
     private void Register(string prefix, string wireName, IrType type, bool required,
-        IrPropertyConstraints? declared = null, IrParameter? parameter = null)
+        IrPropertyConstraints? declared = null, IrParameter? parameter = null, bool exposePresence = false)
     {
         var value = IrTypeQueries.UnwrapNullableOptional(type);
         var constraints = declared ?? type.Constraints ?? value.Constraints;
         var format = (value as IrPrimitiveType)?.Format;
-        if (constraints is not null || parameter?.DefaultValue is not null || !string.IsNullOrEmpty(format))
+        if (exposePresence || constraints is not null || parameter?.DefaultValue is not null || !string.IsNullOrEmpty(format))
         {
             constraints ??= new IrPropertyConstraints();
             var name = UniqueName(prefix);

@@ -37,8 +37,9 @@ builder's `MarkInvalidRequest()`. This runtime requirement also applies when tra
 The `cpp-ue-rules` step exports one contract per module. Set a distinct
 `moduleApiMacro` for every UE module. For `WIREPROOF_API` the generated sources are
 `Public/Rules/WIREPROOFRules.h`, `Public/Rules/WIREPROOFRulesLibrary.h` and
-`Private/Rules/WIREPROOFRulesLibrary.cpp`. Schemas without exported rules or formats
-do not need these files. Regenerate the module as a unit and remove obsolete generated files.
+`Private/Rules/WIREPROOFRulesLibrary.cpp`. A plain request argument, model property, request body or response header also gets
+its own required and nullable flags when there are no other annotations. An empty module
+needs no rules files. Regenerate the module as a unit and remove obsolete generated files.
 
 Native code can include the constants header alone. For the [WireProof endpoint](../../tests/Fixtures/UnrealWire/openapi.json)
 the limit is optional, defaults to eight and accepts even values from zero to one hundred.

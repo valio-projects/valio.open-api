@@ -322,6 +322,13 @@ bool FWireProofGeneratedRulesTest::RunTest(const FString&)
 	TestTrue(TEXT("Blueprint string default"), Label.Name == TEXT("label") && !Label.bRequired && !Label.bNullable &&
 		Label.bHasMinLength && Label.MinLength == 2 && Label.bHasMaxLength && Label.MaxLength == 8 &&
 		UValIOFieldRulesLibrary::TryGetDefaultString(Label, Text) && Text == FNative::WireProofEntry_Label_DefaultValue);
+	const auto PathKey = FNodes::GetWireProofRead_Path_KeyRules();
+	TestTrue(TEXT("Plain route value exposes required independently of format and range"),
+		PathKey.Name == TEXT("key") && PathKey.bRequired && !PathKey.bNullable && !PathKey.bHasDefault &&
+		!PathKey.bHasMinLength && !PathKey.bHasMaxLength);
+	const auto Tags = FNodes::GetWireProofRead_Query_TagRules();
+	TestTrue(TEXT("Required collection needs no synthetic item limit"),
+		Tags.bRequired && !Tags.bNullable && !Tags.bHasMinItems && !Tags.bHasMaxItems);
 	const auto Proof = FNodes::GetWireProofRead_Header_ProofRules();
 	TestTrue(TEXT("Blueprint required header"), Proof.Name.Equals(TEXT("Proof"), ESearchCase::CaseSensitive) &&
 		Proof.bRequired && !Proof.bHasDefault && Proof.bHasPattern && Proof.Pattern == FNative::WireProofRead_Header_Proof_Pattern);
