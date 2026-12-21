@@ -125,10 +125,11 @@ func _test_responses() -> void:
 			and response.error_data == null, "typed error conversion is reserved for the generated client")
 	response = await _client.request(HTTPClient.METHOD_GET, "/no-detail")
 	_check(response.status == 404 and response.error == "HTTP_ERROR" and response.can_decode()
-			and response.raw.is_empty() and response.data == null, "no error body retains HTTP outcome")
+			and not response.has_body() and response.data == null, "no error body retains HTTP outcome")
 	response = await _client.request(HTTPClient.METHOD_GET, "/null-detail")
 	_check(response.status == 404 and response.error == "HTTP_ERROR" and response.can_decode()
-			and response.raw == "null".to_utf8_buffer() and response.data == null, "declared JSON null remains distinguishable")
+			and response.has_body() and response.raw == "null".to_utf8_buffer()
+			and response.data == null, "declared JSON null remains distinguishable")
 	response = await _client.request(HTTPClient.METHOD_GET, "/plain-error")
 	_check(response.status == 503 and response.error == "HTTP_ERROR" and response.validation.ok
 			and response.data == "{".to_utf8_buffer(), "plain error body is never guessed to be JSON")

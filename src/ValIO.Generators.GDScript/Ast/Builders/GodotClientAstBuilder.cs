@@ -154,6 +154,11 @@ internal sealed class GodotClientAstBuilder(
         var query = WireValues(arguments, "query");
         var headers = BuildHeaders(operation, arguments, statements);
         var method = Member(Id("HTTPClient"), "METHOD_" + operation.HttpMethod.ToUpperInvariant());
+        // A client retained across scene changes can outlive its transport node.
+        statements.Add(new IfStatementNode(
+            new UnaryExpressionNode(UnaryOperator.LogicalNot, Call("is_instance_valid", Id("_transport"))),
+            new BlockNode([GodotClientValidationAstBuilder.Report(
+                Invoke(Member(Id("Transport"), "Response"), "new", Str("CANCELLED")))])));
         var send = new AwaitExpressionNode(Invoke(Id("_transport"), "request", method, pathExpression,
             new GDScriptDictionaryExpressionNode(query), headers, body));
         statements.Add(new VariableDeclarationStatementNode(new("response"), TypeOf("Transport.Response"), send));

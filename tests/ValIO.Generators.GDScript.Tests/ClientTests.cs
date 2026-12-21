@@ -168,6 +168,30 @@ public sealed class ClientTests
             .Should().OnlyContain(line => !line.Contains(" and ") && !line.Contains(" or "));
     }
 
+    /// <summary>Ensures status dispatch selects the actual JSON representation and tracks empty errors.</summary>
+    /// <returns>A task that completes after rendering both response readers.</returns>
+    [Test]
+    public async Task MultipleJsonSchemasUseContentTypeAndPreserveEmptyErrors()
+    {
+        var context = Context(new IrOperation(Operation())
+        {
+            Responses = [
+                new() { StatusCode = "422", MediaTypes = [
+                    new() { Name = "Application/JSON; charset=utf-8", Type = Text },
+                    new() { Name = "application/problem+json", Type = Entry }
+                ] },
+                new() { StatusCode = "4XX", Type = new IrNullableType { InnerType = Text } }
+            ]
+        });
+        var code = await GenerateAsync(context);
+        code.Should().Contain("ResponseDecoder.decode_by_media_type(response)");
+        var decoder = context.GeneratedFiles.Single(file => file.RelativePath == "response_decoder.gd").Content;
+        decoder.Should().Contain("mime: String = response.media_type()")
+            .And.Contain("mime == \"application/json\"").And.Contain("return decode_string(response)")
+            .And.Contain("mime == \"application/problem+json\"").And.Contain("return decode_entry(response)")
+            .And.Contain("UNSUPPORTED_MEDIA_TYPE").And.Contain("if not response.has_body():");
+    }
+
     /// <summary>Validates parameter-local constraints and avoids collisions with client diagnostic locals.</summary>
     /// <returns>A task that completes after rendering checks for both HTTP parameter locations.</returns>
     [Test]

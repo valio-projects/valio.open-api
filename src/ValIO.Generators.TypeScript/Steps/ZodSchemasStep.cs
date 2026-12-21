@@ -48,10 +48,9 @@ public sealed class ZodSchemasStep : ICodeGenerationStep
 
         if (ZodJsonValue.Enabled(opts))
         {
-            using var resource = typeof(ZodSchemasStep).Assembly.GetManifestResourceStream("ValIO.TypeScript.json-value.ts")
-                ?? throw new InvalidOperationException("The TypeScript JSON value runtime is missing.");
-            using var reader = new StreamReader(resource);
-            TypeScriptModuleFiles.EmitSource(context, ZodJsonValue.Module + ".ts", await reader.ReadToEndAsync(ct),
+            var numberModule = opts?.ExactJsonNumbers == true ? "json-number-exact.ts" : "json-number.ts";
+            TypeScriptModuleFiles.EmitSource(context, "runtime/json-number.ts", await ReadRuntimeAsync(numberModule, ct), []);
+            TypeScriptModuleFiles.EmitSource(context, ZodJsonValue.Module + ".ts", await ReadRuntimeAsync("json-value.ts", ct),
                 [new("ValioJsonValue", true), new("isValioJsonValue", false)]);
         }
 
@@ -67,6 +66,20 @@ public sealed class ZodSchemasStep : ICodeGenerationStep
             AddEnumSchema(context, renderer, irEnum, modelsPath, schemasPath, fileOrg.SeparateModels);
         }
 
+    }
+
+    /// <summary>Reads a static runtime module for the selected JSON codec.</summary>
+    /// <param name="name">The TypeScript file name within the embedded runtime resources.</param>
+    /// <param name="ct">Cancellation token for reading the source.</param>
+    /// <returns>The complete TypeScript source for the module.</returns>
+    /// <exception cref="InvalidOperationException">The selected runtime module is missing.</exception>
+    /// <exception cref="OperationCanceledException">The operation was cancelled.</exception>
+    private static async Task<string> ReadRuntimeAsync(string name, CancellationToken ct)
+    {
+        using var resource = typeof(ZodSchemasStep).Assembly.GetManifestResourceStream($"ValIO.TypeScript.{name}")
+            ?? throw new InvalidOperationException($"The TypeScript runtime module '{name}' is missing.");
+        using var reader = new StreamReader(resource);
+        return await reader.ReadToEndAsync(ct);
     }
 
     private void AddModelSchema(

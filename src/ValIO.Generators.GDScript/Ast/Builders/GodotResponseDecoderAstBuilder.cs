@@ -32,6 +32,9 @@ internal sealed class GodotResponseDecoderAstBuilder(
     /// <summary>Schema-specific decoders in order of first use.</summary>
     private readonly List<Reader> _readers = [];
 
+    /// <summary>Selectors for statuses with different JSON schemas per media type.</summary>
+    private readonly List<MethodDeclarationNode> _selectors = [];
+
     /// <summary>Method names already allocated to distinct schema and media combinations.</summary>
     private readonly HashSet<string> _names = new(StringComparer.Ordinal);
 
@@ -84,6 +87,49 @@ internal sealed class GodotResponseDecoderAstBuilder(
         if (type is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Void }) type = null;
         if (type == null && media.Count == 0)
             return GodotClientValidationAstBuilder.Report(response);
+        var method = contract.MediaTypes.Any(item => GodotResponseSelection.IsJson(item.Name) &&
+            !IrTypeComparer.AreSemanticallyEqual(item.Type, type, ignorePresence: false))
+            ? SelectMedia(contract, bytes)
+            : ReaderMethod(type, json, bytes);
+        return GodotClientValidationAstBuilder.Report(Invoke(Id("ResponseDecoder"), method, response));
+    }
+
+    /// <summary>Chooses a schema by the HTTP Content-Type before decoding any fields.</summary>
+    /// <param name="contract">The selected status and its available representations.</param>
+    /// <param name="bytes">Whether the operation also accepts non-JSON bytes.</param>
+    /// <returns>The generated dispatch method name.</returns>
+    private string SelectMedia(IrResponse contract, bool bytes)
+    {
+        var response = Id("response");
+        var mime = Id("mime");
+        var body = new List<StatementNode>();
+        if (bytes)
+            body.Add(new IfStatementNode(Is(Member(response, "data"), "PackedByteArray"),
+                new BlockNode([new ReturnStatementNode(Call(ReaderMethod(null, false, true), response))])));
+        body.Add(new VariableDeclarationStatementNode(mime.Identifier, TypeOf("String"), Invoke(response, "media_type")));
+        foreach (var item in contract.MediaTypes.Where(item => GodotResponseSelection.IsJson(item.Name)))
+        {
+            var name = item.Name.Split(';', 2)[0].Trim().ToLowerInvariant();
+            body.Add(new IfStatementNode(new BinaryExpressionNode(mime, BinaryOperator.Equal, Str(name)),
+                new BlockNode([new ReturnStatementNode(Call(ReaderMethod(item.Type, true, false), response))])));
+        }
+        body.Add(Expr(Invoke(Member(response, "validation"), "add", Str("response.headers.content-type"),
+            Str("UNSUPPORTED_MEDIA_TYPE"), Str("declared JSON media type"))));
+        body.Add(new ReturnStatementNode(Call("_invalid_response", response)));
+        var method = GDScriptNames.Unique("decode_by_media_type", _names);
+        _selectors.Add(new MethodDeclarationNode(new(method), TypeOf("Transport.Response"),
+            [new(new("response"), TypeOf("Transport.Response"))], new BlockNode(body), isStatic: true,
+            documentation: new CommentNode("Selects the declared schema matching the response Content-Type.")));
+        return method;
+    }
+
+    /// <summary>Registers a decoder once per schema and representation policy.</summary>
+    /// <param name="type">The JSON type, if declared.</param>
+    /// <param name="json">Whether the decoder accepts JSON values.</param>
+    /// <param name="bytes">Whether the decoder accepts raw bytes.</param>
+    /// <returns>The shared decoder method name.</returns>
+    private string ReaderMethod(IrType? type, bool json, bool bytes)
+    {
         if (!generateModels && type != null && typeMapper.GetImportTarget(type) != null)
             type = null;
 
@@ -104,7 +150,7 @@ internal sealed class GodotResponseDecoderAstBuilder(
                 GDScriptNames.Unique("decode_" + GDScriptNames.Identifier(naming, name), _names));
             _readers.Add(reader);
         }
-        return GodotClientValidationAstBuilder.Report(Invoke(Id("ResponseDecoder"), reader.Method, response));
+        return reader.Method;
     }
 
     /// <summary>Emits model references and pure status-specific decoders outside the transport client.</summary>
@@ -118,7 +164,7 @@ internal sealed class GodotResponseDecoderAstBuilder(
         return new GDScriptFileNode([
             Preload("Transport", transportPath),
             new GDScriptConstantNode(new("Validation"), Member(Id("Transport"), "Validation")),
-            .. _imports.Values, .. methods, GodotClientValidationAstBuilder.InvalidResponse()
+            .. _imports.Values, .. _selectors, .. methods, GodotClientValidationAstBuilder.InvalidResponse()
         ], documentation: new CommentNode("Validates one declared representation per HTTP call. Failed reads retain the wire payload."));
     }
 
@@ -157,6 +203,8 @@ internal sealed class GodotResponseDecoderAstBuilder(
             body.AddRange(checks);
         }
         body.Add(new IfStatementNode(Member(response, "ok"), new BlockNode([Assign(data, value)]), new BlockNode([
+            new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot, Invoke(response, "has_body")),
+                new BlockNode([new ReturnStatementNode(response)])),
             Assign(Member(response, "error_data"), value),
             Assign(Member(response, "has_error_data"), Bool(true))
         ])));

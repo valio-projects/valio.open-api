@@ -67,7 +67,9 @@ issue. Direct use of generated schemas retains the native validator's API.
 
 With detailed Zod 3 or 4 validation, a named empty schema (`{}`) becomes a
 `ValioJsonValue` alias. It preserves nested objects, arrays, finite numbers,
-strings, booleans and explicit `null`. Required untyped fields reject absence
+strings, booleans and explicit `null`. With Zod 4 and `exactJsonNumbers` enabled,
+free-form fields also accept and preserve `LosslessNumber` tokens, including
+numbers in arrays and additional properties. Required untyped fields reject absence
 and `undefined`. Functions, cyclic values and non-finite numbers fail the
 free-form JSON check. Object models that allow additional properties retain
 their extra JSON fields on both requests and responses. The generated

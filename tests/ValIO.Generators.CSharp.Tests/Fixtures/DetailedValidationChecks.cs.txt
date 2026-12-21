@@ -95,6 +95,13 @@ Issue(await Reject(() => client.Submit("x", 1, "private-auth", "private-cookie",
 handler.Status = HttpStatusCode.OK;
 if (await client.ReadOptional() != null)
     throw new Exception("An optional empty result was replaced by a value.");
+var empty = await client.ReadOptionalWithResponse();
+if (empty.HasBody || empty.TryGetBody<int>(out _))
+    throw new Exception("An empty optional response was reported as a confirmed integer.");
+handler.Payload = "0";
+var zero = await client.ReadOptionalWithResponse();
+if (!zero.HasBody || !zero.TryGetBody<int>(out var value) || value != 0)
+    throw new Exception("An explicit JSON zero was lost.");
 handler.Status = HttpStatusCode.Created;
 handler.Payload = JsonSerializer.Serialize(batch);
 handler.IncludeReceipt = false;
@@ -107,6 +114,15 @@ var valid = await client.Submit("x", 1, "private-auth", "private-cookie", 1, bat
 var metadata = await client.SubmitWithResponse("x", 1, "private-auth", "private-cookie", 1, batch);
 if (valid.Items.Single().Route != "ok" || metadata.Body?.Items.Single().Quantity != 10)
     throw new Exception("Valid payload was lost.");
+if (valid.Items.Single().PreviousState != null || valid.Items.Single().Memo != null)
+    throw new Exception("An optional enum or required nullable member lost its null value.");
+handler.Payload = """
+    {"items":[{"route.name":"ok","quantity":10,"state":null,"previousState":"private-enum","memo":null}],
+     "map":{},"apiKey":2}
+    """;
+var invalidStates = await Reject(() => client.Submit("x", 1, "private-auth", "private-cookie", 1, batch));
+Issue(invalidStates, "response.body.items[0].state", "REQUIRED");
+Issue(invalidStates, "response.body.items[0].previousState", "ENUM");
 batch.Items = new Line[80];
 if ((await Reject(() => client.Submit("x", 1, "private-auth", "private-cookie", 1, batch))).Issues.Count != 64)
     throw new Exception("The issue bound was not enforced.");
