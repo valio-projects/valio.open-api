@@ -1,3 +1,5 @@
+using ValIO.Core.IR.Constraints;
+
 namespace ValIO.Core.IR;
 
 /// <summary>
@@ -20,6 +22,7 @@ public sealed class IrEnum : IEquatable<IrEnum>
         Description = source.Description;
         Values = source.Values;
         BaseType = source.BaseType;
+        Constraints = source.Constraints;
         OriginalSchema = source.OriginalSchema;
     }
 
@@ -56,6 +59,10 @@ public sealed class IrEnum : IEquatable<IrEnum>
     /// Базовый тип enum (string, integer)
     /// </summary>
     public required IrEnumBaseType BaseType { get; init; }
+
+    /// <summary>Gets the additional assertions and initialization value declared by the enum schema.</summary>
+    /// <value>Constraints on the enum's underlying wire value, or null when none were specified.</value>
+    public IrPropertyConstraints? Constraints { get; init; }
     
     /// <summary>
     /// Оригинальная OpenAPI схема (для отладки)
@@ -71,13 +78,14 @@ public sealed class IrEnum : IEquatable<IrEnum>
         && EqualityComparer<string?>.Default.Equals(Description, other.Description)
         && EqualityComparer<IReadOnlyList<IrEnumValue>>.Default.Equals(Values, other.Values)
         && EqualityComparer<IrEnumBaseType>.Default.Equals(BaseType, other.BaseType)
+        && EqualityComparer<IrPropertyConstraints?>.Default.Equals(Constraints, other.Constraints)
         && EqualityComparer<IOpenApiSchema?>.Default.Equals(OriginalSchema, other.OriginalSchema);
 
     /// <inheritdoc />
     public override bool Equals(object? obj) => obj is IrEnum other && Equals(other);
 
     /// <inheritdoc />
-    public override int GetHashCode() => HashCode.Combine(Name, _originalName, Description, Values, BaseType, OriginalSchema);
+    public override int GetHashCode() => HashCode.Combine(Name, _originalName, Description, Values, BaseType, Constraints, OriginalSchema);
 
     /// <summary>Compares two values for equality.</summary>
     /// <param name="left">The first value.</param>

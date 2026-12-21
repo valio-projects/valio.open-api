@@ -1,0 +1,149 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Schema metadata", "version": "1.0" },
+  "components": {
+    "schemas": {
+      "Priority": { "type": "integer", "enum": [0, 2, 4], "default": 0, "multipleOf": 2 },
+      "Prices": {
+        "type": "array", "minItems": 1, "uniqueItems": true,
+        "items": { "$ref": "#/components/schemas/Amount" }
+      },
+      "PriceBook": {
+        "type": ["object", "null"], "maxProperties": 5,
+        "additionalProperties": { "$ref": "#/components/schemas/Prices" }
+      },
+      "Tree": { "type": "object", "properties": { "children": { "$ref": "#/components/schemas/Children" } } },
+      "Children": { "type": "array", "items": { "$ref": "#/components/schemas/Tree" } },
+      "Extensible": {
+        "type": "object", "properties": { "name": { "type": "string" } },
+        "additionalProperties": { "type": "integer" }
+      },
+      "Amount": {
+        "type": "number", "format": "decimal", "multipleOf": 0.25, "default": 0,
+        "exclusiveMinimum": -1, "minimum": 0, "maximum": 100, "exclusiveMaximum": 100
+      },
+      "Order": {
+        "type": "object", "minProperties": 0, "maxProperties": 10,
+        "properties": {
+          "subtotal": { "$ref": "#/components/schemas/Amount", "maximum": 12.5, "default": 2.5 },
+          "charge": { "allOf": [{ "$ref": "#/components/schemas/Amount" }] },
+          "note": { "type": ["string", "null"], "default": null },
+          "comment": { "type": "string", "minLength": 0 },
+          "metadata": {
+            "type": "object",
+            "properties": { "key": { "type": "string", "default": "", "maxLength": 15 } },
+            "additionalProperties": { "type": "integer" }
+          },
+          "codes": {
+            "type": "array", "minItems": 0, "maxItems": 3, "uniqueItems": false, "default": [],
+            "items": { "type": "integer", "minimum": 0, "multipleOf": 5, "default": 0 }
+          },
+          "counts": {
+            "type": "object", "minProperties": 0, "maxProperties": 4, "default": {},
+            "additionalProperties": { "type": "integer", "maximum": 20, "default": 0 }
+          },
+          "wrapped": {
+            "anyOf": [
+              { "type": "array", "uniqueItems": true, "minItems": 2, "items": { "type": "integer" }, "default": [1, 2] },
+              { "type": "null" }
+            ],
+            "minItems": 1, "maxItems": 4
+          },
+          "alternatives": {
+            "anyOf": [
+              { "type": "number", "multipleOf": 2, "default": 2 },
+              { "type": "number", "multipleOf": 3, "default": 3 }
+            ]
+          }
+        }
+      }
+    },
+    "parameters": {
+      "OrderId": { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1, "multipleOf": 2 } }
+    },
+    "headers": {
+      "Quota": { "required": true, "schema": { "$ref": "#/components/schemas/Amount" } }
+    }
+  },
+  "paths": {
+    "/orders/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/OrderId" }],
+      "post": {
+        "operationId": "submitOrder",
+        "parameters": [
+          { "name": "price", "in": "query", "schema": { "allOf": [{ "$ref": "#/components/schemas/Amount" }] } },
+          { "name": "X-Tag", "in": "header", "content": { "text/plain": { "schema": { "type": "string", "maxLength": 16, "default": "" } } } }
+        ],
+        "requestBody": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Order" } } } },
+        "responses": {
+          "200": {
+            "description": "Order total",
+            "headers": {
+              "X-Quota": { "$ref": "#/components/headers/Quota" },
+              "X-Enabled": { "content": { "application/json": { "schema": { "type": "boolean", "default": false } } } },
+              "X-Details": { "style": "simple", "explode": true, "schema": {
+                "type": "object", "maxProperties": 2, "properties": { "name": { "type": "string" } }
+              } },
+              "Content-Type": { "schema": { "type": "string" } }
+            },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Amount" } },
+              "text/plain": { "schema": { "type": "string", "minLength": 0, "default": "" } }
+            }
+          }
+        }
+      }
+    },
+    "/raw": {
+      "post": {
+        "operationId": "sendBytes",
+        "requestBody": { "content": { "application/octet-stream": {} } },
+        "responses": {
+          "200": {
+            "description": "Binary data",
+            "content": {
+              "application/octet-stream": { "schema": { "type": ["string", "null"], "maxLength": 1024 } },
+              "text/plain": {}
+            }
+          },
+          "201": {
+            "description": "Raw alternatives",
+            "content": { "text/plain": {}, "application/octet-stream": {} }
+          }
+        }
+      }
+    },
+    "/form": {
+      "post": {
+        "operationId": "submitForm",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": { "type": "object", "maxProperties": 2, "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "label": { "type": "string", "default": "", "minLength": 0 }
+              } }
+            }
+          }
+        },
+        "responses": { "204": { "description": "Accepted" } }
+      }
+    },
+    "/upload": {
+      "post": {
+        "operationId": "upload",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": { "type": "object", "maxProperties": 2, "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "files": { "type": "array", "minItems": 1, "maxItems": 5, "items": { "type": "string", "format": "binary" } }
+              } }
+            }
+          }
+        },
+        "responses": { "204": { "description": "Accepted" } }
+      }
+    }
+  }
+}

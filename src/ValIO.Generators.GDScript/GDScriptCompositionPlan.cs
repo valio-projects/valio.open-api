@@ -32,15 +32,28 @@ internal sealed class GDScriptCompositionPlan(IrDocumentContext source, INamingC
     /// <exception cref="InvalidOperationException">The document has duplicate names or a direct composition cycle.</exception>
     internal static IrDocumentContext For(GenerationContext context, INamingConverter naming)
     {
-        if (!context.Configuration.GenerateModels)
-            return context.DocumentContext;
         if (!context.StepData.TryGetValue(nameof(GDScriptCompositionPlan), out var cached))
         {
-            cached = new GDScriptCompositionPlan(context.DocumentContext, naming).Build();
+            var input = context.DocumentContext;
+            // Named collections keep their existing model contract. The scalar reader does not
+            // import scripts for collection elements and would resolve them to its local instance.
+            if (input.Document.Models.Any(IsCollectionAlias))
+                input = new IrDocumentContext(new IrDocument(input.Document)
+                {
+                    Models = input.Document.Models.Select(model =>
+                        IsCollectionAlias(model) ? new IrModel(model) { ScalarType = null } : model).ToArray()
+                });
+            cached = context.Configuration.GenerateModels ? new GDScriptCompositionPlan(input, naming).Build() : input;
             context.StepData.Add(nameof(GDScriptCompositionPlan), cached);
         }
         return (IrDocumentContext)cached;
     }
+
+    /// <summary>Identifies named collections independently of their nullability and optionality.</summary>
+    /// <param name="model">The shared IR declaration before Godot specialization.</param>
+    /// <returns>Whether the value requires the existing model contract instead of scalar decoding.</returns>
+    private static bool IsCollectionAlias(IrModel model) => model.ScalarType is { } type &&
+        IrTypeQueries.UnwrapNullableOptional(type) is IrArrayType or IrDictionaryType;
 
     /// <summary>Rebuilds dependencies after naming inline types so acyclic script imports remain statically typed.</summary>
     /// <returns>The private view of the document shared by the client and model steps.</returns>

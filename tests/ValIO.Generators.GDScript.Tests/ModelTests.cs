@@ -68,6 +68,37 @@ public sealed class ModelTests
             .And.NotContain("preload(\"tree.gd\")");
     }
 
+    /// <summary>Preserves the generated model API when shared IR supplies a collection on a named component.</summary>
+    /// <returns>A task completed after comparing both projections of the same model declarations.</returns>
+    [Test]
+    public async Task NamedCollectionMetadataKeepsTheExistingGodotModelContract()
+    {
+        var text = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
+        var entry = new IrModel { Name = "Entry", Properties = [Property("label", text)] };
+        var reference = new IrModelReference { ModelName = entry.Name };
+        var rows = new IrModel { Name = "Rows", Properties = [] };
+        var lookup = new IrModel { Name = "Lookup", Properties = [] };
+        var owner = new IrModel
+        {
+            Name = "Report",
+            Properties = [Property("rows", new IrModelReference { ModelName = rows.Name }),
+                Property("lookup", new IrModelReference { ModelName = lookup.Name })]
+        };
+        var legacy = Context([entry, rows, lookup, owner], []);
+        var list = new IrArrayType { ElementType = reference };
+        var map = new IrNullableType { InnerType = new IrDictionaryType { KeyType = text, ValueType = reference } };
+        var current = Context([entry, new IrModel(rows) { ScalarType = list }, new IrModel(lookup) { ScalarType = map }, owner], []);
+        var step = new GDScriptModelsStep(new NamingConverter(), new GDScriptAstRenderer(), new GDScriptIrTypeMapper());
+
+        await step.ExecuteAsync(legacy);
+        await step.ExecuteAsync(current);
+
+        current.GeneratedFiles.Select(file => (file.RelativePath, file.Content)).Should()
+            .Equal(legacy.GeneratedFiles.Select(file => (file.RelativePath, file.Content)));
+        current.DocumentContext.ModelsByName[rows.Name].ScalarType.Should().BeSameAs(list);
+        current.DocumentContext.ModelsByName[lookup.Name].ScalarType.Should().BeSameAs(map);
+    }
+
     /// <summary>Rejects defaults that would recursively create new instances before parsing the first field.</summary>
     /// <returns>A task completed after checking the field-specific diagnostic.</returns>
     [Test]

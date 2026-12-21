@@ -60,6 +60,7 @@ public static class IrNameAffixer
                     .Select(p => new IrProperty(p) { Type = RewriteType(p.Type, rename) })
                     .ToList(),
                 Composition = RewriteComposition(m.Composition, rename),
+                ScalarType = m.ScalarType is null ? null : RewriteType(m.ScalarType, rename),
             });
         }
 
@@ -117,6 +118,9 @@ public static class IrNameAffixer
                     MediaTypes = r.MediaTypes.Select(media => media.Type is null
                         ? media
                         : new IrResponseMediaType(media) { Type = RewriteType(media.Type, rename) }).ToArray(),
+                    Headers = r.Headers.Select(header => header.Type is null
+                        ? header
+                        : new IrResponseHeader(header) { Type = RewriteType(header.Type, rename) }).ToArray(),
                 })
                 .ToList(),
         };
