@@ -71,13 +71,20 @@ public class HttpAstBuilder
         return new HeaderParameterNode(name, type, param.IsRequired);
     }
     
-    /// <summary>
-    /// Строит RequestBodyNode из IrRequestBody
-    /// </summary>
+    /// <summary>Builds a request node using the same media classification as the IR consumers.</summary>
+    /// <param name="requestBody">The selected request representation.</param>
+    /// <param name="buildType">The language's mapping from IR to AST types.</param>
+    /// <returns>The request node with the original content type and normalized encoding.</returns>
     public RequestBodyNode BuildRequestBody(IrRequestBody requestBody, Func<IrType, TypeNode> buildType)
     {
         var type = buildType(requestBody.Type);
-        var kind = DetermineRequestBodyKind(requestBody.ContentType);
+        var kind = requestBody switch
+        {
+            { IsJson: true } => RequestBodyKind.Json,
+            { IsMultipartFormData: true } => RequestBodyKind.MultipartFormData,
+            { IsFormUrlEncoded: true } => RequestBodyKind.FormData,
+            _ => RequestBodyKind.Raw
+        };
         
         return new RequestBodyNode(type, kind, requestBody.ContentType, requestBody.IsRequired);
     }
@@ -95,21 +102,5 @@ public class HttpAstBuilder
         var isSuccess = statusCode >= 200 && statusCode < 300;
         
         return new ResponseTypeNode(type, statusCode, isSuccess);
-    }
-    
-    // Приватные вспомогательные методы
-    
-    private static RequestBodyKind DetermineRequestBodyKind(string? contentType)
-    {
-        if (string.IsNullOrEmpty(contentType))
-            return RequestBodyKind.Json;
-        
-        return contentType.ToLowerInvariant() switch
-        {
-            var ct when ct.Contains("application/json") => RequestBodyKind.Json,
-            var ct when ct.Contains("multipart/form-data") => RequestBodyKind.MultipartFormData,
-            var ct when ct.Contains("application/x-www-form-urlencoded") => RequestBodyKind.FormData,
-            _ => RequestBodyKind.Raw
-        };
     }
 }

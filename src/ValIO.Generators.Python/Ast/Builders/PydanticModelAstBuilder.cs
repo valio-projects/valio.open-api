@@ -38,7 +38,7 @@ public sealed class PydanticModelAstBuilder(IrDocumentContext documentContext, I
         members.Add(new PythonAttributeAssignmentNode(
             new IdentifierNode("model_config"),
             annotation: null,
-            defaultValueLiteral: "ConfigDict(populate_by_name=True)"));
+            defaultValueLiteral: "ConfigDict(populate_by_name=True, hide_input_in_errors=True)"));
 
         foreach (var property in model.Properties)
         {

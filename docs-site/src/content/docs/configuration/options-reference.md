@@ -15,8 +15,8 @@ Two conventions apply across all plugins:
 
 - **Option keys are camelCase**, e.g. `transports`, `useTanStackQuery`.
   Keys are case-sensitive at parse time.
-- **Unknown keys are ignored** with a warning. This keeps configs
-  forward-compatible when plugins add new options.
+- Each plugin validates its own keys. Check the descriptor before adding
+  options. A plugin can reject an unknown key during generation.
 
 The "Kind" column matches the `OptionKind` enum in
 `ValIO.Core/Plugins/OptionDescription.cs`:
@@ -35,7 +35,8 @@ Source: `src/ValIO.Generators.TypeScript/Options/TypeScriptOptionsDescriptor.cs`
 |----------------|-------------|---------|------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------|
 | `transports`   | EnumMulti   | `fetch` | `fetch`, `axios`, `ky`, `undici`, `ofetch`, `got`, `angular-rxjs`, `angular-promise`, `solid`        | HTTP client library/libraries to generate. At least one required.          |
 | `enumFormat`   | EnumSingle  | `union` | `union`, `enum`, `constObject`                                                                       | How OpenAPI enums are represented in TS.                                   |
-| `validation`   | EnumSingle  | _none_  | `zod3`, `zod4`, `valibot`, `typebox`                                                                 | Validation library to emit runtime schemas for. Omit to skip schemas.      |
+| `validation` | EnumSingle | _none_ | `zod3`, `zod4`, `valibot`, `typebox` | Validator for generated runtime schemas. |
+| `detailedValidation` | Bool | `false` | `true`, `false` | Report structured request and response issues. Defaults to Zod 4 if enabled without an explicit validator. |
 | `queryWrapper` | EnumSingle  | _none_  | `tanstack-react`, `tanstack-vue`, `tanstack-angular`, `tanstack-solid`, `tanstack-svelte`, `swr`     | Client wrapper integration. Depends on `transports`.                       |
 | `mocks`        | EnumSingle  | _none_  | `msw`                                                                                                | Generate mock handlers alongside clients. Aliased as `mockLibrary`.        |
 | `resultTypeSuffix` | EnumSingle | `Results` | `Result`, `Results`, `Response`, `Responses`                                                      | Suffix for the per-operation result-union type name (`{Operation}Results`). Custom strings also accepted. Aliased as `resultSuffix`. |
@@ -118,88 +119,134 @@ Both `customInstancePath` and `customInstanceName` are required together —
 supplying only one is a configuration error. When the `axios` object is omitted,
 clients fall back to `import axios from "axios"`.
 
-When using the **nested** form under `options.typescript` you also have
-access to a richer set of fields parsed by `ConfigTypeScriptOptions`:
+#### Unwrapping results in TanStack Query hooks
+
+Generated clients never throw on a non-2xx response: they resolve to the
+`{Operation}Results` union (`{ status, body, isSuccessful, isFailed }`), and by
+default the `tanstack-react` hooks pass that union through — TanStack Query then
+treats an HTTP 4xx/5xx as successful data. The optional `tanstack` object names
+a function that turns the union into the success body or throws:
 
 ```json
 {
   "options": {
-    "typescript": {
-      "modelFormat":           "ValidationSchemas",
-      "validationLibrary":     "Zod",
-      "httpTransports":        "axios",
-      "useTanStackQuery":      true,
-      "tanStackFramework":     "react",
-      "serializeWithSchemas":  true,
-      "deserializeWithSchemas": true,
-      "enumFormat":            "Enum",
-      "useStrictNullChecks":   true,
-      "useBigInt":             false,
-      "queryParametersStyle":  "ModelClass",
-      "axios": {
-        "customInstancePath": "@app/valioAxios.ts",
-        "customInstanceName": "MyAxiosClient"
-      },
-      "fetch": {
-        "customFetcherPath": "@app/fetcher.ts",
-        "customFetcherName": "myFetcher"
-      }
+    "transports": ["axios"],
+    "queryWrapper": "tanstack-react",
+    "tanstack": {
+      "resultUnwrapPath": "@shared/api/valio.ts",
+      "resultUnwrapName": "unwrapValioResult"
     }
   }
 }
 ```
+
+Each generated `*.query.ts` then imports the function as a **named** export
+(the `.ts`/`.tsx` extension is stripped) and finishes every `queryFn` (plain and
+infinite) and `mutationFn` with it; `get…QueryOptions` and the prefetch helpers
+inherit it:
+
+```ts
+import { unwrapValioResult } from "@shared/api/valio";
+// ...
+queryFn: (context) => GetUser(params, options?.request, context.signal).then(unwrapValioResult),
+// ...
+export type GetUserQueryResult = Extract<GetUserResults, { isSuccessful: true }>["body"];
+```
+
+The hook data (`TData`) becomes `{Hook}QueryResult` / `{Hook}MutationResult`:
+the union of the bodies of the successful variants (a documented body-less 2xx
+such as `204` contributes `undefined`). The error type stays `Error`. The function
+must accept the result union and return the success body or throw, e.g.
+`<T extends { isSuccessful: boolean; body: unknown }>(result: T) => Extract<T, { isSuccessful: true }>["body"]`.
+
+- Both keys are required together; supplying only one is a configuration error
+  and leaves the output unchanged.
+- Only `tanstack-react` implements it; configuring it with another (or no)
+  `queryWrapper` is a configuration error.
+- Operations without any response body have no result union (their client
+  resolves to `void`), so their hooks are generated as before.
+- Without the `tanstack` object the hook files are byte-for-byte unchanged.
+
+### Detailed validation for HTTP and query hooks
+
+Set `detailedValidation` in the project’s flat `options` object. With this flag
+enabled, the generator defaults to Zod 4. Install the selected library alongside
+your transports. A single query wrapper uses one transport.
+
+```json
+{
+  "language": "typescript",
+  "schema": "./openapi.json",
+  "outputPath": "./client",
+  "generateModels": true,
+  "generateClients": true,
+  "options": {
+    "detailedValidation": true,
+    "validation": "zod4",
+    "transports": ["axios", "fetch"],
+    "queryWrapper": "tanstack-react",
+    "queryTransport": "fetch"
+  }
+}
+```
+
+A `ValioValidationError` carries a bounded list of issues. Each issue records
+the operation ID, stage, status, absolute path, normalized code, expected and
+actual type. Recognized native codes are available as `validatorCode`. Use the
+path for form mapping and the code for localization. For example, an invalid
+element can produce `TYPE_MISMATCH` at `response.body.items[1].quantity`.
+A query or mutation can catch this error without parsing the message.
+For local checks, import `validate<Operation>Request` from the generated
+index and call it with the same parameters before triggering a query or mutation.
+It returns without sending traffic or throws the same structured error.
+Detailed prefetch helpers also surface validation failures. The validator
+stops at the first failing parameter group. Individual validators can report
+different numbers of issues.
 
 ## C#
 
 Source: `src/ValIO.Generators.CSharp/Options/CSharpOptionsDescriptor.cs`
 
-The flat C# descriptor accepts two keys directly:
+Pass these options directly in the project's `options` object.
 
-| Name                     | Kind   | Default       | Description                                                |
-|--------------------------|--------|---------------|------------------------------------------------------------|
-| `namespace`              | String | `Generated`   | Root namespace for generated C# code.                      |
-| `nullableReferenceTypes` | Bool   | `false`       | Emit nullable-reference annotations on generated types.    |
-
-The nested `options.csharp` form (parsed by `ConfigCSharpOptions`)
-unlocks the full C# feature set:
-
-| Name                            | Kind        | Default | Choices                                            | Description                                                             |
-|---------------------------------|-------------|---------|----------------------------------------------------|-------------------------------------------------------------------------|
-| `propertyAccessor`              | EnumSingle  | `Init`  | `Set`, `Init`                                      | Property setter style.                                                  |
-| `useRequired`                   | Bool        | `true`  | —                                                  | Use the `required` modifier for required properties.                    |
-| `useSealed`                     | Bool        | `false` | —                                                  | Mark generated classes as `sealed`.                                     |
-| `modelType`                     | EnumSingle  | `Class` | `Class`, `Record`, `Struct`, `RecordStruct`        | Generated model declaration kind.                                       |
-| `generateEqualityMembers`       | Bool        | `false` | —                                                  | Emit `Equals`/`GetHashCode` overrides for records.                      |
-| `useNullable`                   | Bool        | `true`  | —                                                  | Emit `?` on nullable reference types.                                   |
-| `generateValidationConstants`   | Bool        | `false` | —                                                  | Emit static classes with validation constants (lengths, ranges).        |
-| `generateValidationAttributes`  | Bool        | `false` | —                                                  | Emit `[Required]`, `[MinLength]`, `[Range]`, `[RegularExpression]`.     |
-| `queryParametersStyle`          | EnumSingle  | `IndividualParameters` | `IndividualParameters`, `ModelClass`    | How query params are passed to client methods.                          |
-| `generateInterfaces`            | Bool        | `false` | —                                                  | Emit `IXxxClient` interfaces for clients.                               |
-| `interfaceFileStrategy`         | EnumSingle  | `SeparateFile` | `SameFile`, `SeparateFile`                  | Where to put interface declarations.                                    |
-| `clientAccessModifier`          | EnumSingle  | `Public`| `Public`, `Internal`                               | Access modifier for client classes.                                     |
-| `generateTraces`                | Bool        | `false` | —                                                  | Emit OpenTelemetry traces (`Activity` spans) in clients.                |
-| `generateMetrics`               | Bool        | `false` | —                                                  | Emit OpenTelemetry metrics in clients.                                  |
+| Name | Kind | Default | Description |
+| --- | --- | --- | --- |
+| `namespace` | String | `Generated` | Overrides the shared namespace. |
+| `nullableReferenceTypes` | Bool | `true` | Emit nullable annotations. |
+| `propertyAccessor` | EnumSingle | `Set` | Choose `Set` or `Init`. |
+| `useRequired` | Bool | `false` | Require properties at initialization. |
+| `useSealed` | Bool | `false` | Seal generated model classes. |
+| `modelType` | EnumSingle | `Class` | Only classes are currently supported. |
+| `generateEqualityMembers` | Bool | `true` | Generate value comparisons. |
+| `generateValidationAttributes` | Bool | `false` | Add validation attributes. |
+| `detailedValidation` | Bool | `false` | Check arguments before dispatch and declared headers and typed JSON responses before conversion. |
 
 ```json
 {
-  "language":   "csharp",
-  "schema":     "./openapi.json",
+  "language": "csharp",
+  "schema": "./openapi.json",
   "outputPath": "./MyOrg.Api.Client/Generated",
-  "namespace":  "MyOrg.Api.Client",
+  "generateModels": true,
+  "generateClients": true,
   "options": {
-    "csharp": {
-      "propertyAccessor":             "Init",
-      "useRequired":                  true,
-      "useSealed":                    true,
-      "modelType":                    "Record",
-      "generateValidationAttributes": true,
-      "queryParametersStyle":         "ModelClass",
-      "generateTraces":               true,
-      "generateMetrics":              true
-    }
+    "namespace": "MyOrg.Api.Client",
+    "detailedValidation": true,
+    "nullableReferenceTypes": true
   }
 }
 ```
+
+Catch `ApiValidationException` and log the individual properties of each
+entry in `Issues`. Use `Operation`, `Stage`, `StatusCode`, `Path`, `Code`,
+`Expected` and `Actual`. The stage is `request` or `response`. Zero status
+means no HTTP response was received. `ValidationOptions` can allow exact
+paths for local inspection of numbers and booleans through `GetValue()`.
+External DTOs keep their own serialization contracts. Streaming bodies are
+left for the caller to consume.
+
+For both languages, keep raw input out of logs. Prefer a small set of labels
+such as operation, stage and code for metrics. Reserve field paths and
+correlation IDs for individual log or trace records.
 
 ## Java
 
@@ -349,6 +396,27 @@ Source: `src/ValIO.Generators.Dart/Options/DartOptionsDescriptor.cs`
   }
 }
 ```
+
+## GDScript
+
+Select `gdscript` for Godot 4.5 or newer. Copy the full `godot/addons/valio` directory into your project alongside the generated files. The generated API accepts a transport instance in its constructor.
+
+| Key | Kind | Default | Description |
+| --- | --- | --- | --- |
+| `stack` | EnumSingle | `godot` | Use the Godot scripting API. |
+| `transport` | EnumSingle | `httprequest` | Use the supplied HTTP adapter. |
+| `transportPath` | String | `res://addons/valio/valio_transport.gd` | Preload a project-local transport contract. |
+| `validationPath` | String | `res://addons/valio/valio_validation.gd` | Load the validation result shared by generated models and the HTTP runtime. |
+| `generateContracts` | Bool | `true` | Generate separate request, response and parameter types alongside direct methods. |
+
+Use `Model.parse(input)` and `model.serialize()` to inspect issues in the
+editor or in the game. Pure data models are marked `@tool`. The client emits
+`validation_failed(operation, error, status, issues)` for a contract violation
+and `operation_completed(operation, status, error, duration_ms, issue_count)`
+once for every call. Direct and grouped methods decode declared HTTP errors
+into `error_data` before returning. Grouped responses also expose `status_case`
+and typed readers for the matching status, range or default.
+The HTTP transport is a runtime dependency only.
 
 ## F#
 

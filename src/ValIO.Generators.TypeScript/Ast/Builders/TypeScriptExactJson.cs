@@ -17,7 +17,7 @@ namespace ValIO.Generators.TypeScript.Ast.Builders;
 internal static class TypeScriptExactJson
 {
     /// <summary>The local namespace used by the generated runtime calls.</summary>
-    private const string RuntimeName = "valioLosslessJson";
+    internal const string RuntimeName = "valioLosslessJson";
 
     /// <summary>The npm package implementing the numeric token parser and writer.</summary>
     public const string PackageName = "lossless-json";
@@ -101,6 +101,17 @@ internal static class TypeScriptExactJson
         {
             if (operation.RequestBody is { IsJson: false } body && HasExact(body.Type, document, []))
                 throw Unsupported(operation, "exact numeric request body fields require application/json");
+
+            foreach (var response in operation.Responses)
+            {
+                var exactText = response.MediaTypes.Count > 0
+                    ? response.MediaTypes.Any(media => TypeScriptRawBody.Media(media.Name) == "text/plain"
+                        && media.Type is { } type && HasExact(type, document, []))
+                    : response.ContentTypes.Any(name => TypeScriptRawBody.Media(name) == "text/plain")
+                        && response.Type is { } primary && HasExact(primary, document, []);
+                if (exactText)
+                    throw Unsupported(operation, $"exact numeric response {response.StatusCode} cannot be decoded from text/plain");
+            }
 
             foreach (var parameter in operation.PathParameters.Concat(operation.QueryParameters).Concat(operation.HeaderParameters))
             {

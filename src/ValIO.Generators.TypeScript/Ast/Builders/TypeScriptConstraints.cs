@@ -1,10 +1,16 @@
 using System.Collections.Immutable;
+using System.Globalization;
+using System.Text.Json;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
+using ValIO.Core.IR;
 using ValIO.Core.IR.Constraints;
+using ValIO.Core.IR.Types;
+using ValIO.Generators.TypeScript.Ast.JsDoc;
 using ValIO.Generators.TypeScript.Ast.Nodes;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
+using ValIO.Generators.TypeScript.Validation;
 
 namespace ValIO.Generators.TypeScript.Ast.Builders;
 
@@ -22,14 +28,76 @@ namespace ValIO.Generators.TypeScript.Ast.Builders;
 /// </remarks>
 public static class TypeScriptConstraints
 {
+    /// <summary>Collects the type, schema keywords and explicit default at one position.</summary>
+    /// <param name="Name">The generated member name or original response header name.</param>
+    /// <param name="Type">The field's wire type, when known.</param>
+    /// <param name="Rules">The declaration's own constraints, before falling back to the type.</param>
+    /// <param name="Default">The parameter's explicit default, including false, zero or an empty string.</param>
+    internal readonly record struct Field(string Name, IrType? Type, IrPropertyConstraints? Rules = null, object? Default = null);
+
+    /// <summary>Exports the same rule and default shapes for all schema positions.</summary>
+    /// <param name="declarations">The containing module's declarations.</param>
+    /// <param name="prefix">The generated name without the Constraints or DefaultValues suffix.</param>
+    /// <param name="entries">Fields in their declaration order.</param>
+    /// <param name="defaults">Whether the caller requested exported initialization values.</param>
+    /// <param name="exactDocument">The type index for exact default tokens, or null for native numbers.</param>
+    internal static void AddMetadata(List<DeclarationNode> declarations, string prefix, IEnumerable<Field> entries,
+        bool defaults, IrDocumentContext? exactDocument)
+    {
+        var fields = entries.ToArray();
+        var rules = fields.Select(BuildField).OfType<PropertyAssignmentNode>().ToImmutableList();
+        if (rules.Count != 0)
+            declarations.Add(new VariableDeclarationNode(new IdentifierNode(prefix + "Constraints"),
+                VariableDeclarationKind.Const, initializer: new ObjectLiteralExpressionNode(rules, preferMultilineFormat: true),
+                documentation: TypeScriptDoc.Block($"Validation constraints for {prefix}.", ("constant", "")),
+                isExported: true, asConstAssertion: true));
+        if (defaults)
+        {
+            var values = TypeScriptDefaultValues.Build(prefix + "DefaultValues", fields
+                .Where(field => field.Default is not null || field.Rules?.HasDefault == true || field.Type?.Constraints?.HasDefault == true)
+                .Select(field => (field.Name, field.Type,
+                    JsonSerializer.SerializeToElement(field.Default ?? field.Rules?.DefaultValue ?? field.Type?.Constraints?.DefaultValue))),
+                exactDocument);
+            if (values is not null)
+                declarations.Add(values);
+        }
+    }
+
+    /// <summary>Preserves nested item and map rules without leaking them onto their containing schema.</summary>
+    /// <param name="field">The current wire value.</param>
+    /// <returns>The metadata property or null for a value with no explicit rules.</returns>
+    private static PropertyAssignmentNode? BuildField(Field field)
+    {
+        var type = field.Type;
+        var rules = field.Rules ?? type?.Constraints;
+        while (type is IrNullableType or IrOptionalType)
+        {
+            type = type is IrNullableType nullable ? nullable.InnerType : ((IrOptionalType)type).InnerType;
+            rules ??= type.Constraints;
+        }
+        var nested = type switch
+        {
+            IrArrayType array => BuildField(new("items", array.ElementType)),
+            IrDictionaryType dictionary => BuildField(new("additionalProperties", dictionary.ValueType)),
+            _ => null
+        };
+        var format = (type as IrPrimitiveType)?.Format;
+        return nested is null && string.IsNullOrEmpty(format) && (rules is null || !HasAnyConstraint(rules))
+            ? null : BuildEntry(field.Name, rules ?? new IrPropertyConstraints(), format, nested);
+    }
+
     /// <summary>Whether <paramref name="constraints"/> carries any emittable validation rule.</summary>
     /// <param name="constraints">The constraints to test.</param>
     /// <returns><see langword="true"/> when at least one range/length/pattern rule is present.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="constraints"/> is null.</exception>
     public static bool HasAnyConstraint(IrPropertyConstraints constraints)
     {
         ArgumentNullException.ThrowIfNull(constraints);
         return constraints.Min.HasValue || constraints.Max.HasValue
             || constraints.ExclusiveMin.HasValue || constraints.ExclusiveMax.HasValue
+            || constraints.MultipleOf.HasValue
+            || constraints.MinItems.HasValue || constraints.MaxItems.HasValue || constraints.UniqueItems.HasValue
+            || constraints.MinProperties.HasValue || constraints.MaxProperties.HasValue
             || constraints.MinLength.HasValue || constraints.MaxLength.HasValue
             || !string.IsNullOrEmpty(constraints.Pattern);
     }
@@ -71,24 +139,39 @@ public static class TypeScriptConstraints
     /// <summary>Builds one <c>field: { … } as const</c> entry from its constraints.</summary>
     /// <param name="name">The field (property/parameter) name.</param>
     /// <param name="c">The field's constraints.</param>
+    /// <param name="format">The original or normalized wire format.</param>
+    /// <param name="nested">The optional item or map schema.</param>
     /// <returns>The property-assignment node for the entry.</returns>
-    private static PropertyAssignmentNode BuildEntry(string name, IrPropertyConstraints c)
+    private static PropertyAssignmentNode BuildEntry(string name, IrPropertyConstraints c, string? format = null,
+        PropertyAssignmentNode? nested = null)
     {
         var props = new List<PropertyAssignmentNode>();
-        if (c.Min.HasValue)
-            props.Add(new PropertyAssignmentNode(new IdentifierNode("min"), new LiteralExpressionNode(c.Min.Value, LiteralKind.Number)));
-        if (c.Max.HasValue)
-            props.Add(new PropertyAssignmentNode(new IdentifierNode("max"), new LiteralExpressionNode(c.Max.Value, LiteralKind.Number)));
-        if (c.ExclusiveMin.HasValue)
-            props.Add(new PropertyAssignmentNode(new IdentifierNode("exclusiveMin"), new LiteralExpressionNode(c.ExclusiveMin.Value, LiteralKind.Number)));
-        if (c.ExclusiveMax.HasValue)
-            props.Add(new PropertyAssignmentNode(new IdentifierNode("exclusiveMax"), new LiteralExpressionNode(c.ExclusiveMax.Value, LiteralKind.Number)));
+        if (!string.IsNullOrEmpty(format))
+            props.Add(new PropertyAssignmentNode(new IdentifierNode("format"), new LiteralExpressionNode(format, LiteralKind.String)));
+        if (nested is not null)
+            props.Add(nested);
+        foreach (var (key, value) in new[] { ("min", c.Min), ("max", c.Max), ("exclusiveMin", c.ExclusiveMin),
+                     ("exclusiveMax", c.ExclusiveMax), ("multipleOf", c.MultipleOf) })
+        {
+            if (value is not { } number)
+                continue;
+            props.Add(new PropertyAssignmentNode(new IdentifierNode(key), new LiteralExpressionNode(number, LiteralKind.Number)));
+            if (key == "multipleOf" || ConstraintPredicates.NeedsExactBound(number))
+                props.Add(new PropertyAssignmentNode(new IdentifierNode(key + "Exact"),
+                    new LiteralExpressionNode(number.ToString(CultureInfo.InvariantCulture), LiteralKind.String)));
+        }
         if (c.MinLength.HasValue)
             props.Add(new PropertyAssignmentNode(new IdentifierNode("minLength"), new LiteralExpressionNode(c.MinLength.Value, LiteralKind.Number)));
         if (c.MaxLength.HasValue)
             props.Add(new PropertyAssignmentNode(new IdentifierNode("maxLength"), new LiteralExpressionNode(c.MaxLength.Value, LiteralKind.Number)));
         if (!string.IsNullOrEmpty(c.Pattern))
             props.Add(new PropertyAssignmentNode(new IdentifierNode("pattern"), new LiteralExpressionNode(c.Pattern, LiteralKind.String)));
+        foreach (var (key, value) in new[] { ("minItems", c.MinItems), ("maxItems", c.MaxItems),
+                     ("minProperties", c.MinProperties), ("maxProperties", c.MaxProperties) })
+            if (value.HasValue)
+                props.Add(new PropertyAssignmentNode(new IdentifierNode(key), new LiteralExpressionNode(value.Value, LiteralKind.Number)));
+        if (c.UniqueItems.HasValue)
+            props.Add(new PropertyAssignmentNode(new IdentifierNode("uniqueItems"), new LiteralExpressionNode(c.UniqueItems.Value, LiteralKind.Boolean)));
 
         return new PropertyAssignmentNode(
             new IdentifierNode(name),

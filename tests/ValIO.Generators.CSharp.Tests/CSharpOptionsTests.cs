@@ -76,6 +76,21 @@ public sealed class CSharpOptionsTests
         }
     }
 
+    /// <summary>Exposes detailed diagnostics as a strictly typed opt-in.</summary>
+    [Test]
+    public void DetailedValidation_RequiresExplicitBoolean()
+    {
+        var descriptor = new CSharpOptionsDescriptor();
+        var defaults = descriptor.ParseOptions([], out var errors);
+        errors.Should().BeEmpty();
+        defaults.Should().BeOfType<CSharpGenerationOptions>().Subject.DetailedValidation.Should().BeFalse();
+        descriptor.GetOptionDescriptions().Should().ContainSingle(option => option.Name == "detailedValidation"
+            && option.Kind == OptionKind.Bool && option.DefaultValue == "false");
+        var invalid = descriptor.ParseOptions(new() { ["detailedValidation"] = JsonSerializer.SerializeToElement("yes") }, out errors);
+        invalid.Should().BeNull();
+        errors.Should().NotBeEmpty();
+    }
+
     /// <summary>Preserves advanced options from JSON parsing through the generation step.</summary>
     [Test]
     public async Task ParsedOptions_AreConsumedByModelsStep()

@@ -5,6 +5,7 @@ using ValIO.Generators.Java.Tests.TestHelpers;
 
 namespace ValIO.Generators.Java.Tests.Steps;
 
+/// <summary>Checks request preparation and response handling in generated OkHttp operations.</summary>
 [TestFixture]
 public class OkHttpClientStepTests
 {
@@ -15,6 +16,27 @@ public class OkHttpClientStepTests
 
     [OneTimeTearDown]
     public void Teardown() => _harness.Dispose();
+
+    /// <summary>Checks that both overloads validate references and isolate optional arguments and parser failures.</summary>
+    /// <returns>The generated client assertions.</returns>
+    [Test]
+    public async Task RequiredArgumentsAndJsonFailuresIdentifyTheirOperation()
+    {
+        var doc = await OpenApiFixture.LoadAsync("NativeClients/requests-3.1.json");
+        var context = await _harness.RunAsync(doc);
+        var client = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("EntriesApi.java", StringComparison.Ordinal));
+        client.Content.Should().Contain("getEntry: Required path parameter 'entry-id' is null.", Exactly.Times(2))
+            .And.Contain("addQueryParameter(\"query.value\"", Exactly.Times(2))
+            .And.Contain("header(\"X-Request-ID\"", Exactly.Times(2))
+            .And.Contain("getEntry: Invalid header 'X-Request-ID'.")
+            .And.Contain("getEntry: Missing response body.")
+            .And.Contain("getEntry: Empty JSON response body.")
+            .And.Contain("getEntry: JSON response body is null.")
+            .And.Contain("catch (com.fasterxml.jackson.core.JsonProcessingException _invalidJson)")
+            .And.Contain("getEntry: Invalid JSON response body.")
+            .And.NotContain("_invalidJson.getMessage()")
+            .And.NotContain("_invalidHeader.getMessage()");
+    }
 
     [Test]
     public async Task EmitsClientWithConstructorInjection()

@@ -1,3 +1,5 @@
+using Microsoft.CodeAnalysis.CSharp;
+using System.Text.RegularExpressions;
 using ValIO.Core.Ast.Enums;
 using ValIO.Generators.CSharp.Models;
 
@@ -13,6 +15,18 @@ public sealed class CSharpGenerationOptions
     /// <summary>Gets or sets whether generated reference types use nullable annotations.</summary>
     /// <value>True for the supported nullable-aware generation mode.</value>
     public bool NullableReferenceTypes { get; set; } = true;
+
+    /// <summary>Maps OpenAPI date-time values to a type that preserves the source UTC offset.</summary>
+    /// <value>True to generate DateTimeOffset for date-time values.</value>
+    public bool UseDateTimeOffset { get; set; }
+
+    /// <summary>Names optional HTTP headers supplied by the application's transport.</summary>
+    /// <value>Case-insensitive wire names of headers omitted from generated operation parameters.</value>
+    public IReadOnlyCollection<string> TransportManagedHeaders { get; set; } = [];
+
+    /// <summary>Reuses contract types from assemblies already referenced by the generated client.</summary>
+    /// <value>Generated schema identifiers mapped to fully qualified CLR type names.</value>
+    public IReadOnlyDictionary<string, string> ExternalTypes { get; set; } = new Dictionary<string, string>();
 
     /// <summary>Enables typed ASP.NET Core hub bases for declared SignalR contracts.</summary>
     /// <value>False when only models or clients are required.</value>
@@ -62,6 +76,10 @@ public sealed class CSharpGenerationOptions
     /// <value>Whether to emit validation attributes.</value>
     public bool GenerateValidationAttributes { get; set; }
 
+    /// <summary>Enables structured validation of HTTP arguments and typed JSON responses.</summary>
+    /// <value>False by default to preserve the existing client guards and exceptions.</value>
+    public bool DetailedValidation { get; set; }
+
     /// <summary>Gets or sets whether response numbers may also use JSON string tokens.</summary>
     /// <value>True to enable exact numeric-string parsing; false preserves strict default parsing.</value>
     public bool AllowReadingNumbersFromString { get; set; }
@@ -89,6 +107,14 @@ public sealed class CSharpGenerationOptions
     /// <summary>Gets or sets the operation map for profiles that expose a subset of response metadata methods.</summary>
     /// <value>Exact operation names and per-operation byte limits, or null to use the profile-wide limit for all operations.</value>
     public IReadOnlyDictionary<string, int>? ResponseMetadataOperations { get; set; }
+
+    /// <summary>Gets or sets whether typed HTTP client registrations are generated.</summary>
+    /// <value>Whether to emit a shared IServiceCollection extension; disabled by default.</value>
+    public bool GenerateDependencyInjection { get; set; }
+
+    /// <summary>Gets or sets the identifier used to distinguish generated client registrations.</summary>
+    /// <value>The suffix in AddName and NameServiceCollectionExtensions when DI generation is enabled.</value>
+    public string? DependencyInjectionName { get; set; }
 
     /// <summary>Gets or sets where generated client interfaces are placed.</summary>
     /// <value>The interface file placement strategy.</value>
@@ -133,6 +159,18 @@ public sealed class CSharpGenerationOptions
             errors.Add("C# responseMetadataMaxBodyBytes must be positive and leave room for one overflow byte.");
         if (GenerateResponseMetadata && ResponseMetadataOperations?.Values.Any(limit => limit is <= 0 or int.MaxValue) == true)
             errors.Add("C# responseMetadataOperations values must be positive byte limits and leave room for one overflow byte.");
+        if (ExternalTypes is null || ExternalTypes.Any(binding => string.IsNullOrWhiteSpace(binding.Key) ||
+            string.IsNullOrWhiteSpace(binding.Value) || SyntaxFactory.ParseTypeName(binding.Value).ContainsDiagnostics))
+            errors.Add("C# externalTypes values must be valid CLR type expressions keyed by schema identifiers.");
+
+        if (GenerateDependencyInjection)
+        {
+            if (!GenerateInterfaces)
+                errors.Add("C# generateDependencyInjection=true requires generateInterfaces=true.");
+            if (string.IsNullOrWhiteSpace(DependencyInjectionName) ||
+                !Regex.IsMatch(DependencyInjectionName, @"\A[_\p{L}\p{Nl}][_\p{L}\p{Nl}\p{Nd}\p{Pc}\p{Mn}\p{Mc}\p{Cf}]*\z", RegexOptions.CultureInvariant))
+                errors.Add("C# generateDependencyInjection=true requires dependencyInjectionName to be a valid unescaped C# identifier.");
+        }
         return errors;
     }
 }

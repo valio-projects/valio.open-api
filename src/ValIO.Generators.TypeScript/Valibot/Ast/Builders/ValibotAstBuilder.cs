@@ -1,5 +1,4 @@
 using System.Collections.Immutable;
-using System.Globalization;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
@@ -18,8 +17,10 @@ namespace ValIO.Generators.TypeScript.Valibot.Ast.Builders;
 /// <summary>
 /// Builds Valibot schema expression AST from IR types.
 /// </summary>
-public sealed class ValibotAstBuilder(string? uuidFormat = null)
+/// <param name="uuidFormat">The UUID validation mode selected for this client.</param>
+public sealed partial class ValibotAstBuilder(string? uuidFormat = null)
 {
+    /// <summary>Normalized UUID mode shared by models, parameters and inline schemas.</summary>
     private readonly string _uuidFormat = TypeScriptOptionIds.UuidFormat.Resolve(uuidFormat);
 
     /// <summary>Builds a named scalar or model schema with its complete composition.</summary>
@@ -28,19 +29,16 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
     public ExpressionNode BuildSchemaFromIrModel(IrModel model)
     {
         if (model.ScalarType is { } scalar)
-            return BuildSchemaFromIrType(scalar, model.Name);
+            return BuildSchemaFromIrType(scalar, model.Name, model.Constraints);
 
-        if (model.Composition != null && model.Composition.Types.Count > 0)
-        {
-            return model.Composition.Kind switch
+        return model.Composition is { Types.Count: > 0 } composition
+            ? composition.Kind switch
             {
                 IrCompositionKind.OneOf or IrCompositionKind.AnyOf => BuildModelUnion(model),
                 IrCompositionKind.AllOf => BuildModelIntersection(model),
                 _ => BuildObject(model)
-            };
-        }
-
-        return BuildObject(model);
+            }
+            : BuildObject(model);
     }
 
     /// <summary>Intersects sibling object constraints with a model's alternatives.</summary>
@@ -48,11 +46,14 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
     /// <returns>A union schema, intersected with sibling properties when present.</returns>
     private ExpressionNode BuildModelUnion(IrModel model)
     {
-        var alternatives = BuildUnion(model.Composition!.Types, model.Name,
+        var alternatives = BuildUnion(model.Composition!.Types, model.Name, model.Constraints,
             exclusive: model.Composition.Kind == IrCompositionKind.OneOf);
         return model.Properties.Count == 0 ? alternatives : BuildIntersection([alternatives, BuildObject(model)]);
     }
 
+    /// <summary>Reuses the emitted enum values for exact membership checks.</summary>
+    /// <param name="enumModel">The enum declaration containing the values.</param>
+    /// <returns>A Valibot picklist referencing the existing enum export.</returns>
     public ExpressionNode BuildEnumSchema(IrEnum enumModel)
     {
         return Call("picklist", Id($"{enumModel.Name}Values"));
@@ -68,22 +69,21 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
         string? currentModelName = null,
         IrPropertyConstraints? constraints = null)
     {
-        constraints ??= irType.Constraints;
-        if (irType is IrPrimitiveType constrainedPrimitive && constrainedPrimitive.Constraints is { } local
-            && constraints is not null && !ValidationConstraints.Equivalent(local, constraints))
+        if (irType.Constraints is { } local && constraints is not null && !ValidationConstraints.Equivalent(local, constraints))
             return BuildIntersection([
-                BuildPrimitive(constrainedPrimitive.PrimitiveKind, local),
-                BuildPrimitive(constrainedPrimitive.PrimitiveKind, constraints)
+                BuildSchemaFromIrType(irType, currentModelName),
+                BuildSchemaFromIrType(irType.WithConstraints(null), currentModelName, constraints)
             ]);
+        constraints ??= irType.Constraints;
         return irType switch
         {
-            IrPrimitiveType primitive => BuildPrimitive(primitive.PrimitiveKind, constraints),
-            IrModelReference reference => BuildModelReference(reference, currentModelName),
-            IrArrayType array => Call("array", BuildSchemaFromIrType(array.ElementType, currentModelName)),
-            IrDictionaryType dictionary => Call(
+            IrPrimitiveType primitive => BuildPrimitive(primitive, constraints),
+            IrModelReference reference => CheckReference(BuildModelReference(reference, currentModelName), constraints),
+            IrArrayType array => CheckArray(Call("array", BuildSchemaFromIrType(array.ElementType, currentModelName)), constraints),
+            IrDictionaryType dictionary => CheckObjectSize(RequireObject(Call(
                 "record",
                 BuildSchemaFromIrType(dictionary.KeyType, currentModelName),
-                BuildSchemaFromIrType(dictionary.ValueType, currentModelName)),
+                BuildSchemaFromIrType(dictionary.ValueType, currentModelName))), constraints),
             IrUnionType union => BuildUnion(union.Types, currentModelName, constraints, exclusive: union.Kind == IrUnionKind.OneOf),
             IrIntersectionType intersection => BuildIntersection(intersection.Types, currentModelName, constraints),
             IrNullableType nullable => Call("nullable", BuildSchemaFromIrType(nullable.InnerType, currentModelName, constraints)),
@@ -92,6 +92,9 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
         };
     }
 
+    /// <summary>Checks an object before Valibot projects it to its declared properties.</summary>
+    /// <param name="model">The object declaration.</param>
+    /// <returns>A typed object schema rejecting arrays, even when every key is optional.</returns>
     private ExpressionNode BuildObject(IrModel model)
     {
         var properties = model.Properties
@@ -100,7 +103,8 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
                 BuildPropertySchema(property, model.Name)))
             .ToImmutableList();
 
-        return Call("object", new ObjectLiteralExpressionNode(properties, preferMultilineFormat: true));
+        var schema = RequireObject(Call("object", new ObjectLiteralExpressionNode(properties, preferMultilineFormat: true)));
+        return CheckObjectSize(schema, model.Constraints);
     }
 
     /// <summary>
@@ -113,14 +117,14 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
         var properties = parameters
             .Select(parameter =>
             {
-                var schema = BuildSchemaFromIrType(parameter.Type, constraints: parameter.Constraints);
+                var schema = Describe(BuildSchemaFromIrType(parameter.Type, constraints: parameter.Constraints), parameter.Description);
                 return new PropertyAssignmentNode(
                     new IdentifierNode(parameter.Name),
                     parameter.IsRequired ? schema : Call("optional", schema));
             })
             .ToImmutableList();
 
-        return Call("object", new ObjectLiteralExpressionNode(properties, preferMultilineFormat: true));
+        return RequireObject(Call("object", new ObjectLiteralExpressionNode(properties, preferMultilineFormat: true)));
     }
 
     /// <summary>Builds a property schema without conflating missing keys with explicit null values.</summary>
@@ -129,14 +133,17 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
     /// <returns>The schema with an optional wrapper only when the property is not required.</returns>
     private ExpressionNode BuildPropertySchema(IrProperty property, string currentModelName)
     {
-        var schema = BuildSchemaFromIrType(property.Type, currentModelName, property.Constraints);
+        var schema = Describe(BuildSchemaFromIrType(property.Type, currentModelName, property.Constraints), property.Description);
         return property.IsRequired ? schema : Call("optional", schema);
     }
 
+    /// <summary>Combines the declared allOf branches and sibling properties.</summary>
+    /// <param name="model">The composed model declaration.</param>
+    /// <returns>An intersection including every declared branch.</returns>
     private ExpressionNode BuildModelIntersection(IrModel model)
     {
         var schemas = model.Composition!.Types
-            .Select(type => BuildSchemaFromIrType(type, model.Name))
+            .Select(type => BuildSchemaFromIrType(type, model.Name, model.Constraints))
             .ToList();
 
         if (model.Properties.Count > 0)
@@ -181,6 +188,9 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
         return BuildIntersection(schemas);
     }
 
+    /// <summary>Elides unnecessary intersections for degenerate compositions.</summary>
+    /// <param name="schemas">The schemas to apply to the same input.</param>
+    /// <returns>An intersection or a single schema when possible.</returns>
     private static ExpressionNode BuildIntersection(IReadOnlyList<ExpressionNode> schemas)
     {
         return schemas.Count switch
@@ -191,6 +201,10 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
         };
     }
 
+    /// <summary>Delays self references until the surrounding schema has initialized.</summary>
+    /// <param name="reference">The named schema reference.</param>
+    /// <param name="currentModelName">The model currently being declared, if any.</param>
+    /// <returns>A schema identifier or a lazy reference to it.</returns>
     private static ExpressionNode BuildModelReference(IrModelReference reference, string? currentModelName)
     {
         var schemaName = $"{reference.ModelName}Schema";
@@ -203,22 +217,20 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
     }
 
     /// <summary>Builds a strict primitive schema matching the generated runtime representation.</summary>
-    /// <param name="kind">The primitive IR kind.</param>
+    /// <param name="primitive">The primitive and its wire format.</param>
     /// <param name="constraints">The primitive's value constraints.</param>
     /// <returns>The constrained primitive schema.</returns>
-    private ExpressionNode BuildPrimitive(IrPrimitiveKind kind, IrPropertyConstraints? constraints = null)
+    private ExpressionNode BuildPrimitive(IrPrimitiveType primitive, IrPropertyConstraints? constraints)
     {
-        var baseSchema = kind switch
+        var baseSchema = primitive.PrimitiveKind switch
         {
-            IrPrimitiveKind.String => Call("string"),
-            IrPrimitiveKind.Number => Call("number"),
-            IrPrimitiveKind.Integer => Pipe(Call("number"), Call("integer")),
-            IrPrimitiveKind.Long => Pipe(Call("number"), Call("integer")),
+            IrPrimitiveKind.String => StringSchema(primitive.Format),
+            IrPrimitiveKind.Number => Pipe(Call("number"), Call("finite")),
+            IrPrimitiveKind.Integer or IrPrimitiveKind.Long => IntegerSchema(primitive.Format),
             IrPrimitiveKind.Boolean => Call("boolean"),
-            IrPrimitiveKind.DateTime => Pipe(Call("string"),
-                Call("check", StandardStringFormatAst.Build("date-time"))),
-            IrPrimitiveKind.Date => Pipe(Call("string"), Call("check", StandardStringFormatAst.Build("date"))),
-            IrPrimitiveKind.Time => Pipe(Call("string"), Call("check", StandardStringFormatAst.Build("time"))),
+            IrPrimitiveKind.DateTime => StandardFormat("date-time"),
+            IrPrimitiveKind.Date => StandardFormat("date"),
+            IrPrimitiveKind.Time => StandardFormat("time"),
             IrPrimitiveKind.Uuid => BuildUuidSchema(),
             IrPrimitiveKind.Any => Call("unknown"),
             IrPrimitiveKind.Void => Call("undefined"),
@@ -229,7 +241,7 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
             _ => Call("unknown")
         };
 
-        return ApplyConstraints(baseSchema, kind, constraints);
+        return ApplyConstraints(baseSchema, primitive.PrimitiveKind, constraints);
     }
 
     /// <summary>
@@ -243,52 +255,13 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
         {
             TypeScriptOptionIds.UuidFormat.String => Call("string"),
             TypeScriptOptionIds.UuidFormat.Regex => Pipe(Call("string"), Call("regex", Id(TypeScriptOptionIds.UuidFormat.RegexConstName))),
-            _ => Pipe(Call("string"), Call("check", StandardStringFormatAst.Build("uuid"))),
+            _ => StandardFormat("uuid"),
         };
     }
 
-    private static ExpressionNode ApplyConstraints(ExpressionNode schema, IrPrimitiveKind kind, IrPropertyConstraints? constraints)
-    {
-        if (constraints == null)
-            return schema;
-
-        var actions = new List<ExpressionNode>();
-        var isNumeric = kind is IrPrimitiveKind.Number or IrPrimitiveKind.Integer or IrPrimitiveKind.Long;
-        var isString = kind is IrPrimitiveKind.String or IrPrimitiveKind.Uuid or IrPrimitiveKind.DateTime
-            or IrPrimitiveKind.Date or IrPrimitiveKind.Time;
-
-        if (isNumeric)
-        {
-            if (constraints.Min.HasValue)
-                actions.Add(Call("minValue", Number(constraints.Min.Value)));
-            if (constraints.Max.HasValue)
-                actions.Add(Call("maxValue", Number(constraints.Max.Value)));
-            if (constraints.ExclusiveMin.HasValue)
-                actions.Add(Call("gtValue", Number(constraints.ExclusiveMin.Value)));
-            if (constraints.ExclusiveMax.HasValue)
-                actions.Add(Call("ltValue", Number(constraints.ExclusiveMax.Value)));
-        }
-        else if (isString)
-        {
-            if (constraints.MinLength.HasValue)
-                actions.Add(Call("minLength", Number(constraints.MinLength.Value)));
-            if (constraints.MaxLength.HasValue)
-                actions.Add(Call("maxLength", Number(constraints.MaxLength.Value)));
-            if (!string.IsNullOrEmpty(constraints.Pattern))
-            {
-                var regex = new CallExpressionNode(
-                    Id("RegExp"),
-                    new[] { StringLiteral(constraints.Pattern) }.ToImmutableList(),
-                    isNewExpression: true);
-                actions.Add(Call("regex", regex));
-            }
-        }
-
-        return actions.Count == 0
-            ? schema
-            : Pipe([schema, .. actions]);
-    }
-
+    /// <summary>Chains the supplied actions only when there is a refinement to perform.</summary>
+    /// <param name="expressions">The base schema followed by its actions.</param>
+    /// <returns>The original schema or a typed Valibot pipeline.</returns>
     private static ExpressionNode Pipe(params ExpressionNode[] expressions)
     {
         return expressions.Length == 1
@@ -296,6 +269,10 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
             : Call("pipe", expressions);
     }
 
+    /// <summary>Builds a call in the imported Valibot namespace.</summary>
+    /// <param name="methodName">The exported function name.</param>
+    /// <param name="arguments">The ordered function arguments.</param>
+    /// <returns>A call expression for the TypeScript renderer.</returns>
     private static CallExpressionNode Call(string methodName, params ExpressionNode[] arguments)
     {
         return new CallExpressionNode(
@@ -303,15 +280,15 @@ public sealed class ValibotAstBuilder(string? uuidFormat = null)
             arguments.ToImmutableList());
     }
 
+    /// <summary>References an existing schema or library binding.</summary>
+    /// <param name="name">The binding's source name.</param>
+    /// <returns>An identifier expression.</returns>
     private static IdentifierExpressionNode Id(string name)
         => new(new IdentifierNode(name));
 
+    /// <summary>Preserves arbitrary schema text through the renderer's string escaping.</summary>
+    /// <param name="value">The unescaped source text.</param>
+    /// <returns>A string literal.</returns>
     private static LiteralExpressionNode StringLiteral(string value)
         => new(value, LiteralKind.String);
-
-    private static LiteralExpressionNode Number(int value)
-        => new(value, LiteralKind.Number);
-
-    private static LiteralExpressionNode Number(decimal value)
-        => new(value.ToString(CultureInfo.InvariantCulture), LiteralKind.Number);
 }

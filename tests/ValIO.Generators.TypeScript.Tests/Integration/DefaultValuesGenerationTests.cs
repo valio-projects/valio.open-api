@@ -66,7 +66,7 @@ public sealed class DefaultValuesGenerationTests
                 """);
             await File.WriteAllTextAsync(Path.Combine(dir, "check.mjs"), """
                 import { SettingsDefaultValues as m, GetItemsRouteParamsDefaultValues as r, GetItemsQueryParamsDefaultValues as q } from './index.ts';
-                if (m.MobileVisible !== true || m.disabled !== false || m.count !== 0 || m.text !== '' || JSON.stringify(m.items) !== '[0,1]' || 'missing' in m || 'nullable' in m || m.config['foo-bar'] !== 'x' || m.config['a b'] !== false || r.id !== 0 || q.active !== false || q.text !== '') { console.error(JSON.stringify({m,r,q})); process.exit(1); }
+                if (m.MobileVisible !== true || m.disabled !== false || m.count !== 0 || m.text !== '' || JSON.stringify(m.items) !== '[0,1]' || 'missing' in m || m.nullable !== null || m.config['foo-bar'] !== 'x' || m.config['a b'] !== false || r.id !== 0 || q.active !== false || q.text !== '') { console.error(JSON.stringify({m,r,q})); process.exit(1); }
                 """);
             await File.WriteAllTextAsync(Path.Combine(dir, "register.mjs"), "import { register } from 'node:module'; register('./loader.mjs', import.meta.url);");
             using var process = Process.Start(new ProcessStartInfo("node", "--import ./register.mjs ./check.mjs") { WorkingDirectory = dir, RedirectStandardError = true, UseShellExecute = false })!;
@@ -77,8 +77,8 @@ public sealed class DefaultValuesGenerationTests
         finally { Directory.Delete(dir, true); }
     }
 
-    /// <summary>Сохраняет явные значения по умолчанию и независимую обязательность свойств при добавлении аффиксов к именам моделей и операций.</summary>
-    /// <returns>Задача, завершающаяся после строгой компиляции и выполнения экспортов значений по умолчанию с аффиксами.</returns>
+    /// <summary>Checks presence and explicit null defaults after generated identifiers receive affixes.</summary>
+    /// <returns>The completion of strict compilation and runtime export checks.</returns>
     [Test]
     public async Task AffixedDefaultsPreserveOptionalNullableMembers()
     {
@@ -99,7 +99,7 @@ public sealed class DefaultValuesGenerationTests
             assert.equal(defaults.disabled, false);
             assert.equal(defaults.count, 0);
             assert.equal(defaults.text, '');
-            assert.equal(Object.hasOwn(defaults, 'nullable'), false);
+            assert.equal(defaults.nullable, null);
             assert.equal(Object.hasOwn(defaults, 'missing'), false);
             assert.equal(params.active, false);
             assert.equal(params.text, '');

@@ -12,26 +12,37 @@ namespace ValIO.Generators.TypeScript.Validation;
 /// <summary>Validates original values through TypeBox without cloning binary objects or coercing model values.</summary>
 internal sealed class TypeBoxValidationStrategy : IClientValidationStrategy
 {
+    /// <summary>The schema builder configured for this generation's UUID mode.</summary>
     private readonly TypeBoxAstBuilder _builder;
 
+    /// <summary>Uses the same schema generation policy for reusable and inline validation.</summary>
+    /// <param name="builder">The TypeBox expression builder.</param>
     public TypeBoxValidationStrategy(TypeBoxAstBuilder builder)
     {
         _builder = builder;
     }
 
+    /// <inheritdoc />
+    public bool DetailedValidation { get; init; }
+
+    /// <inheritdoc />
     public bool IsEnabled => true;
 
-    /// <summary>TypeBox inlines literal rule values (like its model schemas), so no constants object is imported.</summary>
+    /// <inheritdoc />
+    /// <remarks>TypeBox preserves literal keyword metadata on the generated schemas.</remarks>
     public bool UsesConstraintConstants => false;
 
+    /// <inheritdoc />
     public string? UuidConstName => Options.TypeScriptOptionIds.UuidFormat.PatternConstName;
 
     /// <inheritdoc/>
     public ExpressionNode Validate(IrType type, ExpressionNode input) =>
         Call(Member(Id("Value"), "Decode"), _builder.BuildSchemaFromIrType(type), input);
 
+    /// <inheritdoc />
     public ExpressionNode BuildSchema(IrType type) => _builder.BuildSchemaFromIrType(type);
 
+    /// <inheritdoc />
     public ExpressionNode BuildParamsSchema(IReadOnlyList<IrParameter> parameters, string? constraintsRefPrefix = null) =>
         _builder.BuildObjectFromParameters(parameters);
 
@@ -44,8 +55,7 @@ internal sealed class TypeBoxValidationStrategy : IClientValidationStrategy
     {
         var imports = ImmutableList.CreateBuilder<ImportNode>();
 
-        // `Type` нужен только для inline-построения схем тела (Type.Union/Array/...); схемы параметров
-        // вынесены в {op}.params.schema.ts, поэтому клиенту `Type` для них не нужен.
+        // Named parameter schemas own their imports. Only inline schemas need Type here.
         if (inlineConstructedTypes.Any(ValidationTypes.NeedsConstructedSchema))
             imports.Add(TypeImport());
         if (inlineConstructedTypes.Any(TypeBoxInstanceAst.RequiresRegistry))
@@ -77,13 +87,17 @@ internal sealed class TypeBoxValidationStrategy : IClientValidationStrategy
     /// <remarks>TypeBox derives the static type via <c>Static&lt;typeof Schema&gt;</c>, so the const is not annotated.</remarks>
     public TypeNode? SchemaTypeAnnotation(string validatedTypeName) => null;
 
+    /// <summary>Imports the TypeBox schema constructors.</summary>
+    /// <returns>The runtime Type binding.</returns>
     private static ImportNode TypeImport() =>
         new(ImmutableList.Create(new IdentifierNode("Type")), "@sinclair/typebox", ImportKind.Named);
 
+    /// <summary>Imports the non-coercing decoder.</summary>
+    /// <returns>The runtime Value binding.</returns>
     private static ImportNode ValueImport() =>
         new(ImmutableList.Create(new IdentifierNode("Value")), "@sinclair/typebox/value", ImportKind.Named);
 
-    /// <summary>Imports TypeBox's registered custom-kind support for Blob and File schemas.</summary>
+    /// <summary>Imports custom-kind support for binary schemas and exact rule predicates.</summary>
     /// <returns>The custom-kind registry import.</returns>
     private static ImportNode RegistryImport() => new([new IdentifierNode("Kind"), new IdentifierNode("TypeRegistry")],
         "@sinclair/typebox", ImportKind.Named);

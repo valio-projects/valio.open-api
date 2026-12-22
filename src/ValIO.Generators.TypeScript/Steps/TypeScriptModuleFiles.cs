@@ -1,7 +1,10 @@
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Plugins;
 using ValIO.Generators.TypeScript.Ast.Nodes;
+using ValIO.Generators.TypeScript.Ast.Builders;
 using ValIO.Generators.TypeScript.Angular.Ast.Nodes;
+using ValIO.Generators.TypeScript.Options;
+using ValIO.Generators.TypeScript.Validation;
 
 namespace ValIO.Generators.TypeScript.Steps;
 
@@ -23,6 +26,14 @@ internal static class TypeScriptModuleFiles
     /// <param name="renderer">The printer configured for the module's syntax.</param>
     internal static void Emit(GenerationContext context, string path, SourceFileNode module, Func<SourceFileNode, string> renderer)
     {
+        if (ZodJsonValue.Enabled(context.PluginOptions as TypeScriptGenerationOptions))
+            module = ZodJsonValue.Bind(module, path);
+        module = ConstraintPredicates.Bind(context, module, path);
+        if (context.PluginOptions is TypeScriptGenerationOptions { ExactJsonNumbers: true, GenerateDefaultValues: true }
+            && !module.Imports.Any(import => import.From == TypeScriptExactJson.PackageName && !import.IsTypeOnly)
+            && TypeScriptIdentifierUsage.References(module, TypeScriptExactJson.RuntimeName))
+            module = new SourceFileNode([.. module.Imports, TypeScriptExactJson.Import()], module.Exports,
+                module.Declarations, module.Metadata, module.FileDocumentation);
         var exports = module.Declarations.Select(declaration => declaration switch
         {
             FunctionDeclarationNode { IsExported: true } or VariableDeclarationNode { IsExported: true } or EnumDeclarationNode

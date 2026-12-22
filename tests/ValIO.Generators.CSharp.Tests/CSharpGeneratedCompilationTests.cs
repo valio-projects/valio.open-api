@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 using Microsoft.OpenApi;
 using FluentAssertions;
 using NUnit.Framework;
@@ -25,6 +26,326 @@ namespace ValIO.Generators.CSharp.Tests;
 [NonParallelizable]
 public sealed class CSharpGeneratedCompilationTests
 {
+    /// <summary>Compiles the opt-in helpers with the full HTTP fixture and exercises failures before and after dispatch.</summary>
+    /// <param name="allowNumericStrings">Whether response validation and decoding accept quoted numbers.</param>
+    /// <returns>The isolated runtime verification, including metadata-mode decoding and redaction.</returns>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task DetailedValidation_CompilesAndReportsOnlySafeWireIssues(bool allowNumericStrings)
+    {
+        var options = new CSharpOptionsDescriptor().ParseOptions(new()
+        {
+            ["detailedValidation"] = JsonSerializer.SerializeToElement(true),
+            ["allowReadingNumbersFromString"] = JsonSerializer.SerializeToElement(allowNumericStrings),
+            ["generateValidationConstants"] = JsonSerializer.SerializeToElement(true),
+            ["generateValidationAttributes"] = JsonSerializer.SerializeToElement(true),
+            ["externalTypes"] = JsonSerializer.SerializeToElement(new { OpenContent = "global::System.Text.Json.JsonElement" }),
+            ["generateResponseMetadata"] = JsonSerializer.SerializeToElement(true),
+            ["responseMetadataMaxBodyBytes"] = JsonSerializer.SerializeToElement(512),
+            ["generateInterfaces"] = JsonSerializer.SerializeToElement(true)
+        }, out var errors);
+        errors.Should().BeEmpty();
+        var context = new GenerationContext
+        {
+            IrDocument = CreateValidationDocument(),
+            Configuration = new GenerationConfiguration { Namespace = "Generated.Contracts" },
+            PluginOptions = options
+        };
+        var naming = new CSharpNamingConverter();
+        var renderer = new CSharpAstRenderer();
+        await new CSharpModelsStep(naming, renderer).ExecuteAsync(context);
+        await new CSharpEnumsStep(naming, renderer).ExecuteAsync(context);
+        await new CSharpClientStep(naming, renderer).ExecuteAsync(context);
+        context.GeneratedFiles.Should().ContainSingle(file => file.RelativePath == "Api/ApiValidation.cs");
+        context.GeneratedFiles.Should().NotContain(file => file.RelativePath == "Models/OpenContent.cs");
+
+        var directory = Path.Combine(Path.GetTempPath(), "ValIO.CSharp.Validation", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            foreach (var file in context.GeneratedFiles)
+                await File.WriteAllTextAsync(Path.Combine(directory, Path.GetFileName(file.RelativePath)), file.Content);
+            await File.WriteAllTextAsync(Path.Combine(directory, "Smoke.csproj"), $$"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <OutputType>Exe</OutputType>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                    <Nullable>enable</Nullable>
+                    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+                    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+                    <DefineConstants>{{(allowNumericStrings ? "QUOTED_NUMBERS" : "STRICT_NUMBERS")}}</DefineConstants>
+                    <NoWarn>1591</NoWarn>
+                  </PropertyGroup>
+                </Project>
+                """);
+            await File.WriteAllTextAsync(Path.Combine(directory, "NuGet.Config"), "<configuration><packageSources><clear /></packageSources></configuration>");
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures", "DetailedValidationChecks.cs.txt"), Path.Combine(directory, "Program.cs"));
+            var result = await RunGeneratedProject(directory, "Payloads/CSharp/combined-model.json");
+            result.ExitCode.Should().Be(0, "the generated HTTP validator must preserve safe paths and statuses: {0}", result.Output);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>Exercises nested values and the WebProfile and JsonElement collisions found in an HTTP contract.</summary>
+    /// <returns>The fixture with original wire names distinct from generated declarations.</returns>
+    private static IrDocument CreateValidationDocument()
+    {
+        var original = CreateDocument();
+        var text = Primitive(IrPrimitiveKind.String);
+        var integer = Primitive(IrPrimitiveKind.Integer);
+        var batch = new IrModelReference { ModelName = "Batch" };
+        var line = new IrModelReference { ModelName = "Line" };
+        var limit = new IrPropertyConstraints { Min = 1, Max = 100 };
+        var models = new IrModel[]
+        {
+            CreateFormModel(),
+            new() { Name = "Nullable", Properties = [] },
+            new()
+            {
+                Name = "WebProfile",
+                Properties = [Property("id", "Id", integer), Property("snapshot", "Snapshot", new IrModelReference { ModelName = "OpenContent" })]
+            },
+            new() { Name = "OpenContent", Properties = [] },
+            new() { Name = "JsonElement", Properties = [] },
+            new()
+            {
+                Name = "Line",
+                Properties =
+                [
+                    new IrProperty(Property("route.name", "Route", text))
+                        { Constraints = new IrPropertyConstraints { MinLength = 2, MaxLength = 8, Pattern = "^[a-z]+$" } },
+                    new IrProperty(Property("quantity", "Quantity", integer)) { Constraints = limit },
+                    Property("state", "State", new IrModelReference { ModelName = "State" }),
+                    new IrProperty(Property("previousState", "PreviousState", new IrModelReference { ModelName = "State" }))
+                        { IsRequired = false },
+                    Property("memo", "Memo", new IrNullableType { InnerType = text })
+                ]
+            },
+            new()
+            {
+                Name = "Batch",
+                Properties =
+                [
+                    Property("items", "Items", new IrArrayType { ElementType = line }),
+                    Property("map", "Map", new IrDictionaryType { KeyType = text, ValueType = integer }),
+                    new IrProperty(Property("apiKey", "ApiKey", integer)) { Constraints = limit }
+                ]
+            }
+        };
+        var submit = new IrOperation
+        {
+            MethodName = "Submit", OriginalMethodName = "submitBatch", HttpMethod = "POST", Path = "/orders/{id}",
+            PathParameters = [new() { Name = "id", Type = text, IsRequired = true }],
+            QueryParameters = [new() { Name = "validation", OriginalName = "page", Type = integer, IsRequired = true, Constraints = limit }],
+            HeaderParameters =
+            [
+                new() { Name = "auth", OriginalName = "Authorization", Type = text, IsRequired = true },
+                new() { Name = "cookie", OriginalName = "Cookie", Type = text, IsRequired = true },
+                new() { Name = "trace", OriginalName = "X-Trace", Type = integer, IsRequired = true, Constraints = limit }
+            ],
+            RequestBody = new IrRequestBody { Type = batch, IsRequired = true },
+            Responses =
+            [
+                new()
+                {
+                    StatusCode = "201", Type = batch,
+                    Headers = [new IrResponseHeader { Name = "X-Receipt", IsRequired = true }]
+                },
+                new() { StatusCode = "409", Type = batch }
+            ]
+        };
+        var client = original.Clients.Single();
+        var profile = new IrClient
+        {
+            Name = "WebProfile",
+            Operations = [new IrOperation
+            {
+                MethodName = "Save", HttpMethod = "POST", Path = "/profile",
+                PathParameters = [], QueryParameters = [], HeaderParameters = [],
+                RequestBody = new IrRequestBody { Type = new IrModelReference { ModelName = "WebProfile" }, IsRequired = true },
+                Responses = [new() { StatusCode = "200", Type = new IrModelReference { ModelName = "WebProfile" } }]
+            }]
+        };
+        return new IrDocument(original)
+        {
+            Models = [..original.Models, ..models],
+            Clients = [new IrClient(client)
+            {
+                Operations = [..client.Operations, submit, CreateFormOperation(),
+                    ScalarOperation("EchoState", "text/plain", new IrModelReference { ModelName = "State" }),
+                    ScalarOperation("NullableRawText", "text/plain", new IrNullableType { InnerType = text })]
+            }, profile],
+            TypeDependencies = new IrTypeDependencyGraph
+            {
+                Dependencies = original.TypeDependencies.Dependencies,
+                TopologicalOrder = [..original.TypeDependencies.TopologicalOrder, "Line", "Batch", "WireForm", "Nullable"]
+            }
+        };
+    }
+
+    /// <summary>Exercises explicit falsy defaults, exact money and non-BMP text in form and JSON models.</summary>
+    /// <returns>A model with independent defaults and constraints on scalar and array values.</returns>
+    private static IrModel CreateFormModel() => new()
+    {
+        Name = "WireForm",
+        Properties =
+        [
+            new IrProperty(Property("memo", "Memo", new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String, Format = "local-code" }))
+                { Constraints = new() { MinLength = 1, MaxLength = 2, Pattern = "🛰" } },
+            new IrProperty(Property("cost", "Cost", new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Number, Format = "decimal" }))
+                { Constraints = new() { ExclusiveMin = 0m, Max = 9007199254740993.1m, MultipleOf = 0.1m } },
+            new IrProperty(Property("ids", "Ids", new IrArrayType
+            {
+                ElementType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer, Format = "uint32" }
+            })) { Constraints = new() { MinItems = 1, MaxItems = 2, UniqueItems = true } },
+            new IrProperty(Property("note", "Note", Primitive(IrPrimitiveKind.String)))
+                { IsRequired = false, Constraints = new() { DefaultValue = "", MaxLength = 0 } },
+            new IrProperty(Property("flag", "Flag", Primitive(IrPrimitiveKind.Boolean)))
+                { IsRequired = false, Constraints = new() { DefaultValue = false } },
+            new IrProperty(Property("page", "Page", Primitive(IrPrimitiveKind.Integer)))
+                { IsRequired = false, Constraints = new() { DefaultValue = 0 } }
+        ]
+    };
+
+    /// <summary>Shares a status-specific contract across form requests and typed response readers.</summary>
+    /// <returns>A fixture with numeric and collection constraints at several wire locations.</returns>
+    private static IrOperation CreateFormOperation()
+    {
+        var integer = Primitive(IrPrimitiveKind.Integer);
+        var quota = integer.WithConstraints(new() { Min = 0, ExclusiveMax = 4 });
+        return new IrOperation
+        {
+            MethodName = "PostForm", HttpMethod = "POST", Path = "/forms/{parts}",
+            PathParameters =
+            [
+                new() { Name = "parts", Type = new IrArrayType { ElementType = Primitive(IrPrimitiveKind.String) },
+                    IsRequired = true, Constraints = new() { MinItems = 1, UniqueItems = false } }
+            ],
+            QueryParameters =
+            [
+                new() { Name = "ratio", Type = Primitive(IrPrimitiveKind.Number), IsRequired = false,
+                    DefaultValue = 0, Constraints = new() { MultipleOf = 0.1m, Max = 1m } },
+                new() { Name = "bytes", Type = Primitive(IrPrimitiveKind.ByteArray), IsRequired = false,
+                    Constraints = new() { IsExplicitNullDefault = true } }
+            ],
+            HeaderParameters =
+            [
+                new() { Name = "trace", OriginalName = "X-Trace", Type = Primitive(IrPrimitiveKind.Boolean),
+                    IsRequired = false, DefaultValue = false }
+            ],
+            RequestBody = new IrRequestBody
+            {
+                ContentType = "application/x-www-form-urlencoded", IsRequired = true,
+                Type = new IrModelReference { ModelName = "WireForm",
+                    Constraints = new() { DefaultValue = JsonSerializer.SerializeToElement(new { memo = "🛰", cost = 1, ids = new[] { 1 } }) } }
+            },
+            Responses = [new()
+            {
+                StatusCode = "200",
+                Headers =
+                [
+                    new() { Name = "X-Quota", Type = quota, IsRequired = true },
+                    new() { Name = "X-Parts", Type = new IrArrayType
+                    {
+                        ElementType = quota, Constraints = new() { MinItems = 2, UniqueItems = true }
+                    } },
+                    new() { Name = "X-Json", ContentType = "application/json",
+                        Type = new IrArrayType { ElementType = quota } }
+                ],
+                Type = new IrDictionaryType
+                {
+                    KeyType = Primitive(IrPrimitiveKind.String),
+                    Constraints = new() { MinProperties = 1, MaxProperties = 1 },
+                    ValueType = new IrArrayType
+                    {
+                        Constraints = new() { UniqueItems = true, MinItems = 1 },
+                        ElementType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Number, Format = "decimal",
+                            Constraints = new() { MultipleOf = 0.1m } }
+                    }
+                }
+            }]
+        };
+    }
+
+    /// <summary>Compiles nested and direct allOf shapes and preserves every composed JSON member.</summary>
+    /// <returns>The isolated generated compilation and wire round-trip assertions.</returns>
+    [Test]
+    public async Task ObjectAllOf_UsesTypedPropertiesFromEveryMember()
+    {
+        await using var input = new MemoryStream(Encoding.UTF8.GetBytes(OpenApiFixture.Read("CSharp/chessboard-nested-allof.json")));
+        var parsed = await OpenApiDocument.LoadAsync(input, "json");
+        var namingConventions = new NamingConventions { Properties = NamingConvention.PascalCase, ModelSuffix = "Dto" };
+        var context = new GenerationContext
+        {
+            IrDocument = new IrBuilder(new SchemaResolver(parsed.Document!), new NamingConverter())
+                .BuildFromOpenApi(parsed.Document!, affixOptions: new NameAffixOptions { ModelSuffix = namingConventions.ModelSuffix }),
+            Configuration = new GenerationConfiguration { Namespace = "Generated.Contracts", NamingConvention = namingConventions },
+            PluginOptions = new CSharpGenerationOptions { UseRequired = true }
+        };
+        var naming = new CSharpNamingConverter();
+        var renderer = new CSharpAstRenderer();
+        await new CSharpModelsStep(naming, renderer).ExecuteAsync(context);
+        await new CSharpClientStep(naming, renderer).ExecuteAsync(context);
+
+        var directory = Path.Combine(Path.GetTempPath(), "ValIO.CSharp.ObjectAllOf", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            foreach (var file in context.GeneratedFiles)
+                await File.WriteAllTextAsync(Path.Combine(directory, Path.GetFileName(file.RelativePath)), file.Content);
+            await File.WriteAllTextAsync(Path.Combine(directory, "Smoke.csproj"), """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <OutputType>Exe</OutputType>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                    <Nullable>enable</Nullable>
+                    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+                  </PropertyGroup>
+                </Project>
+                """);
+            await File.WriteAllTextAsync(Path.Combine(directory, "NuGet.Config"), "<configuration><packageSources><clear /></packageSources></configuration>");
+            await File.WriteAllTextAsync(Path.Combine(directory, "Program.cs"), """"
+                using System.Text.Json;
+                using Generated.Contracts;
+
+                var response = JsonSerializer.Deserialize<SearchDevelopersResponseDto>(File.ReadAllText("payloads.json"))!;
+                if (response.Entries.Items.Single().DeveloperId != long.MaxValue || response.Entries.Meta.Total != 42)
+                    throw new Exception("The nested allOf lost an inherited or directly declared member.");
+                if (response.History?.Single().Label != "previous" || response.History.Single().Meta.Total != 44)
+                    throw new Exception("The array element lost a sibling of allOf or a referenced member.");
+                using var wire = JsonDocument.Parse(JsonSerializer.Serialize(response));
+                var entries = wire.RootElement.GetProperty("entries");
+                if (entries.GetProperty("meta").GetProperty("total").GetInt32() != 42 ||
+                    entries.GetProperty("items")[0].GetProperty("developerId").GetInt64() != long.MaxValue)
+                    throw new Exception("The generated serialization changed the composed JSON shape.");
+
+                var page = JsonSerializer.Deserialize<ChessboardGetPageResponse200AllOfDto>(entries.GetRawText())!;
+                if (page.Items.Single().DeveloperId != long.MaxValue || page.Meta.Total != 42)
+                    throw new Exception("The response allOf lost a declared member.");
+                try
+                {
+                    JsonSerializer.Deserialize<SearchDevelopersResponseDto>("""{ "entries": { "items": [] } }""");
+                    throw new Exception("The composed model accepted missing required metadata.");
+                }
+                catch (JsonException)
+                {
+                }
+                """");
+
+            var result = await RunGeneratedProject(directory, "Payloads/CSharp/chessboard-nested-allof.json");
+            result.ExitCode.Should().Be(0, "C# must retain every declared object member: {0}", result.Output);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     /// <summary>Accepts quoted numeric model values only where the OpenAPI type explicitly allows strings.</summary>
     /// <returns>The isolated compilation and JSON serialization assertions.</returns>
     [Test]
@@ -214,6 +535,7 @@ public sealed class CSharpGeneratedCompilationTests
                 UseRequired = true,
                 GenerateResponseMetadata = true,
                 ResponseMetadataOperations = new Dictionary<string, int> { ["FindReceipt"] = 256, ["ReadWins"] = 524_288 },
+                TransportManagedHeaders = ["x-request-id", "x-application-key"],
                 StrictStringEnums = true,
                 PascalCaseEnumMembers = true,
                 GenerateTraces = true,
@@ -266,6 +588,7 @@ public sealed class CSharpGeneratedCompilationTests
                 using var handler = new FixtureHandler(id, callerCancellation.Cancel);
                 using var http = new HttpClient(handler) { BaseAddress = new Uri("https://fixture.invalid/private-owner/") };
                 IReceipts client = new Receipts(http);
+                await client.ReadOrdinary("required");
 
                 var found = await client.FindReceiptWithResponse(id);
                 if (found.StatusCode != 200 || found.ContentType != "application/json" || !found.HasBody || found.IsBodyless ||
@@ -367,6 +690,14 @@ public sealed class CSharpGeneratedCompilationTests
                     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
+                        if (request.RequestUri?.AbsolutePath == "/private-owner/api/v1/receipts")
+                        {
+                            if (request.Headers.Contains("X-Request-ID") ||
+                                request.Headers.GetValues("X-Application-Key").Single() != "required")
+                                throw new InvalidOperationException("The generated signature did not distinguish optional transport headers from required headers.");
+                            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+                        }
+
                         if (request.RequestUri?.AbsolutePath == "/private-owner/api/v1/receipts/" + _id + "/wins")
                         {
                             Sends++;
@@ -468,6 +799,91 @@ public sealed class CSharpGeneratedCompilationTests
             Directory.Delete(directory, recursive: true);
         }
     }
+
+    /// <summary>Compiles both scalar HTTP profiles and checks the actual bytes and response ownership in a fake handler.</summary>
+    /// <param name="detailed">Whether to validate scalar contracts before sending and after reading.</param>
+    /// <returns>The isolated compilation and runtime assertions.</returns>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ScalarMedia_UsesTextAndBinaryWireRepresentations(bool detailed)
+    {
+        var binary = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Binary, Format = "binary" };
+        var text = Primitive(IrPrimitiveKind.String);
+        var client = new IrClient
+        {
+            Name = "ScalarApi",
+            Operations =
+            [
+                ScalarOperation("EchoText", "text/plain", text),
+                ScalarOperation("CheckText", "text/plain", text.WithConstraints(new() { MinLength = 2 })),
+                ScalarOperation("EchoNumber", "text/plain", new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Number, Format = "decimal" }),
+                ScalarOperation("EchoBytes", "application/octet-stream", binary)
+            ]
+        };
+        var context = new GenerationContext
+        {
+            IrDocument = new IrDocument
+            {
+                Metadata = new IrDocumentMetadata(), Models = [], Enums = [], Clients = [client],
+                TypeDependencies = new IrTypeDependencyGraph
+                {
+                    Dependencies = new Dictionary<string, IReadOnlyList<string>>(), TopologicalOrder = []
+                }
+            },
+            Configuration = new GenerationConfiguration { Namespace = "Generated.Contracts" },
+            PluginOptions = new CSharpGenerationOptions
+            {
+                DetailedValidation = detailed, GenerateInterfaces = true, InterfaceFileStrategy = InterfaceFileStrategy.SeparateFile,
+                GenerateResponseMetadata = true, ResponseMetadataMaxBodyBytes = 64
+            }
+        };
+        await new CSharpClientStep(new CSharpNamingConverter(), new CSharpAstRenderer()).ExecuteAsync(context);
+        context.GeneratedFiles.Single(file => file.RelativePath == "Api/IScalarApi.cs").Content.Should()
+            .Contain("Task<string> EchoText(").And.Contain("Task<ApiResponse<string>> EchoTextWithResponse(")
+            .And.Contain("Task<HttpResponseMessage> EchoBytes(").And.Contain("Task<ApiResponse<object>> EchoBytesWithResponse(");
+
+        var directory = Path.Combine(Path.GetTempPath(), "ValIO.CSharp.ScalarMedia", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            foreach (var file in context.GeneratedFiles)
+                await File.WriteAllTextAsync(Path.Combine(directory, Path.GetFileName(file.RelativePath)), file.Content);
+            await File.WriteAllTextAsync(Path.Combine(directory, "Smoke.csproj"), $$"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <OutputType>Exe</OutputType>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                    <Nullable>enable</Nullable>
+                    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+                    <DefineConstants>{{(detailed ? "DETAILED" : "BASIC")}}</DefineConstants>
+                  </PropertyGroup>
+                </Project>
+                """);
+            await File.WriteAllTextAsync(Path.Combine(directory, "NuGet.Config"), "<configuration><packageSources><clear /></packageSources></configuration>");
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures", "ScalarHttpChecks.cs.txt"), Path.Combine(directory, "Program.cs"));
+            var result = await RunGeneratedProject(directory);
+            result.ExitCode.Should().Be(0, "the generated scalar client must preserve wire bytes and media types: {0}", result.Output);
+            result.Output.Should().Contain("Scalar HTTP checks passed");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>Declares a required POST body and a typed response using the same raw representation.</summary>
+    /// <param name="method">The generated client method and route segment.</param>
+    /// <param name="media">The declared request and response media type.</param>
+    /// <param name="type">The scalar schema, including any format and constraints.</param>
+    /// <returns>A single typed operation for the runtime fixture.</returns>
+    private static IrOperation ScalarOperation(string method, string media, IrType type) => new()
+    {
+        MethodName = method, HttpMethod = "POST", Path = "/" + method,
+        PathParameters = [], QueryParameters = [], HeaderParameters = [],
+        RequestBody = new IrRequestBody { Type = type, ContentType = media, IsRequired = true },
+        Responses = [new() { StatusCode = "200", Type = type, MediaTypes = [new() { Name = media, Type = type }] }]
+    };
 
     /// <summary>Compiles a generated binary download client and checks streaming against a loopback HTTP server.</summary>
     /// <returns>The generated client, interface, decorator, and transport assertions.</returns>
@@ -764,6 +1180,8 @@ public sealed class CSharpGeneratedCompilationTests
     /// <remarks>
     /// The multipart scenario checks repeated fields, metadata, and deferred reads. Success, HTTP failure, cancellation,
     /// and invalid part metadata preserve caller ownership of the upload streams.
+    /// A required 202 receipt must decode or produce a sanitized error. An explicitly optional 200 body and a
+    /// declared bodyless 204 can both be absent.
     /// </remarks>
     /// <param name="traces">Whether emitted spans are collected while the same requests run.</param>
     /// <param name="metrics">Whether request outcomes and durations are collected while the same requests run.</param>
@@ -794,6 +1212,8 @@ public sealed class CSharpGeneratedCompilationTests
         await new CSharpModelsStep(naming, renderer).ExecuteAsync(context);
         await new CSharpEnumsStep(naming, renderer).ExecuteAsync(context);
         await new CSharpClientStep(naming, renderer).ExecuteAsync(context);
+
+        context.GeneratedFiles.Should().NotContain(file => file.Content.Contains("ApiValidation", StringComparison.Ordinal));
 
         var directory = Path.Combine(Path.GetTempPath(), "ValIO.CSharp.Generated", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -878,12 +1298,12 @@ public sealed class CSharpGeneratedCompilationTests
 
     /// <summary>Executes the isolated generated program and captures compiler or runtime diagnostics.</summary>
     /// <param name="directory">The temporary project directory owned by this test.</param>
-    /// <param name="payloadFixture">The fixture copied beside the generated program.</param>
+    /// <param name="payloadFixture">The optional fixture copied beside the generated program.</param>
     /// <returns>The process exit code and combined diagnostic output.</returns>
-    private static async Task<(int ExitCode, string Output)> RunGeneratedProject(string directory, string payloadFixture)
+    private static async Task<(int ExitCode, string Output)> RunGeneratedProject(string directory, string? payloadFixture = null)
     {
-        var payloads = FixtureFile.Read(payloadFixture);
-        await File.WriteAllTextAsync(Path.Combine(directory, "payloads.json"), payloads);
+        if (payloadFixture is not null)
+            await File.WriteAllTextAsync(Path.Combine(directory, "payloads.json"), FixtureFile.Read(payloadFixture));
 
         var start = new ProcessStartInfo("dotnet")
         {
@@ -926,6 +1346,11 @@ public sealed class CSharpGeneratedCompilationTests
         {
             new() { Name = "Named", Properties = [Property("name", "Name", nullableText)] },
             new() { Name = "Tagged", Properties = [Property("tag", "Tag", nullableText)] },
+            new()
+            {
+                Name = "Receipt",
+                Properties = [Property("displayName", "Name", text), Property("note", "Note", nullableText)]
+            },
             new()
             {
                 Name = "Combined",
@@ -1018,6 +1443,18 @@ public sealed class CSharpGeneratedCompilationTests
                 Responses = [new IrResponse { StatusCode = "204" }]
             }, new IrOperation
             {
+                MethodName = "ReadReceipt", HttpMethod = "GET", Path = "/receipt",
+                PathParameters = [], HeaderParameters = [],
+                QueryParameters = [new IrParameter { Name = "jsonError", Type = text, IsRequired = false }],
+                Responses = [new IrResponse { StatusCode = "200", Type = new IrModelReference { ModelName = "Receipt" } }]
+            }, new IrOperation
+            {
+                MethodName = "InvalidHeader", HttpMethod = "GET", Path = "/invalid-header",
+                PathParameters = [], QueryParameters = [],
+                HeaderParameters = [new IrParameter { Name = "badHeader", OriginalName = "Bad Header", Type = text, IsRequired = true }],
+                Responses = [new IrResponse { StatusCode = "204" }]
+            }, new IrOperation
+            {
                 MethodName = "SendJson", HttpMethod = "POST", Path = "/json",
                 PathParameters = [], QueryParameters = [], HeaderParameters = [],
                 RequestBody = new IrRequestBody
@@ -1033,6 +1470,18 @@ public sealed class CSharpGeneratedCompilationTests
                 [
                     new IrResponse { StatusCode = "202", Type = Primitive(IrPrimitiveKind.Integer) },
                     new IrResponse { StatusCode = "204" }
+                ]
+            }, new IrOperation
+            {
+                MethodName = "ReadOptional", HttpMethod = "GET", Path = "/optional",
+                PathParameters = [], QueryParameters = [], HeaderParameters = [],
+                Responses =
+                [
+                    new IrResponse
+                    {
+                        StatusCode = "200",
+                        Type = new IrOptionalType { InnerType = Primitive(IrPrimitiveKind.Integer) }
+                    }
                 ]
             }, new IrOperation
             {
@@ -1126,6 +1575,44 @@ public sealed class CSharpGeneratedCompilationTests
         using var handler = new CaptureHandler();
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.invalid") };
         var client = new TransportApi(http);
+        await RejectInput("path_id2", () => client.Send(null!, null, null, true, null, null, null, null, null, null, null, null, null));
+        await RejectInput("ratio", () => client.Send("x", double.NaN, null, true, null, null, null, null, null, null, null, null, null));
+        await RejectInput("state", () => client.Send("x", null, (State)86543, true, null, null, null, null, null, null, null, null, null));
+        await RejectInput("names", () => client.SendExactMoney(null!, [], 1m));
+        await RejectInput("kinds", () => client.SendExactMoney([], null!, 1m));
+        await RejectInput("badHeader", () => client.InvalidHeader("86543"));
+        await RejectInput("request", () => client.SendJson(null!));
+        await RejectInput("request.Message", () => client.SendJson(new Combined { Message = null! }));
+        await RejectInput("request.State", () => client.SendJson(new Combined { State = (State)86543 }));
+        await RejectInput("request.Exclusive", () => client.SendJson(new Combined { Exclusive = double.PositiveInfinity }));
+        await RejectInput("request.Content", () => client.Send("x", null, null, true, null, null, null, null, null, null, null, null, new UploadForm()));
+        if (handler.Uri != null)
+            throw new InvalidOperationException("An invalid input reached HTTP.");
+
+        foreach (var (payload, expected) in new[]
+        {
+            ("{}", "Required response property 'displayName' is missing or null"),
+            ("""{"displayName":null}""", "Required response property 'displayName' is missing or null"),
+            ("""{"displayName":86543}""", "Invalid JSON for response property 'displayName'"),
+            ("""{"displayName":"ok","note":86543}""", "Invalid JSON for response property 'note'"),
+            ("""{"unknown86543":}""", "Successful response body is invalid JSON")
+        })
+        {
+            handler.AcceptedResponseContent = payload;
+            try
+            {
+                await client.ReadReceipt(null);
+                throw new InvalidOperationException("An invalid response was accepted.");
+            }
+            catch (ApiException error) when (error.Message == expected && error.StatusCode == HttpStatusCode.OK &&
+                                              error.Content is null && error.InnerException is null)
+            {
+            }
+        }
+        handler.AcceptedResponseContent = """{"displayName":"ok","note":null}""";
+        if ((await client.ReadReceipt(null)).Name != "ok")
+            throw new InvalidOperationException("A valid nullable field was rejected.");
+        handler.AcceptedResponseContent = null;
         var count = await client.Send("seg/one", 1.5, State.InProgress, true, ["x y", null],
             "url", "url2", "response", "parts", "item", "cancel", "trace", null);
         if (count != 7 || handler.HadContent || handler.Header != "trace")
@@ -1232,7 +1719,9 @@ public sealed class CSharpGeneratedCompilationTests
             await client.Accept();
             throw new InvalidOperationException("An empty typed 202 was treated as a receipt.");
         }
-        catch (ApiException error) when (error.StatusCode == HttpStatusCode.Accepted && error.Content == "")
+        catch (ApiException error) when (error.StatusCode == HttpStatusCode.Accepted &&
+                                         error.Content is null && error.InnerException is null &&
+                                         error.Message == "Successful response body is required")
         {
         }
         handler.AcceptedResponseContent = "{";
@@ -1241,11 +1730,15 @@ public sealed class CSharpGeneratedCompilationTests
             await client.Accept();
             throw new InvalidOperationException("A malformed typed 202 was treated as a receipt.");
         }
-        catch (JsonException)
+        catch (ApiException error) when (error.StatusCode == HttpStatusCode.Accepted &&
+                                         error.Content is null && error.InnerException is null &&
+                                         error.Message == "Successful response body is invalid JSON")
         {
         }
         handler.AcceptedResponseContent = null;
         await client.Accept();
+        if (await client.ReadOptional() is not null)
+            throw new InvalidOperationException("An omitted optional response body did not return null.");
         var money = await client.SendExactMoney(["a,b", "x y"], ["one", "two"], 999999999999999999.9999999999m);
         if (money != 999999999999999999.9999999999m || handler.Body != "999999999999999999.9999999999" ||
             handler.Uri?.Query != "?filter.names=a%2Cb,x%20y" || handler.ArrayHeader != "one,two" ||
@@ -1255,6 +1748,24 @@ public sealed class CSharpGeneratedCompilationTests
         // TELEMETRY_CHECKS
         await HttpPipelineChecks.Run();
         Console.WriteLine("CSharp generated runtime passed");
+
+        /// <summary>Checks an isolated argument failure without exposing the rejected value.</summary>
+        /// <param name="name">The generated parameter or member path.</param>
+        /// <param name="send">The call that must fail before HTTP dispatch.</param>
+        /// <returns>The asynchronous verification.</returns>
+        /// <exception cref="InvalidOperationException">The client accepted the invalid input.</exception>
+        static async Task RejectInput(string name, Func<Task> send)
+        {
+            try
+            {
+                await send();
+                throw new InvalidOperationException("The generated check did not run for " + name);
+            }
+            catch (ArgumentException error) when (error.ParamName == name && !error.Message.Contains("86543") &&
+                                                   error is not ArgumentOutOfRangeException { ActualValue: not null })
+            {
+            }
+        }
 
         /// <summary>Tracks HTTP serialization of a non-seekable caller-owned file.</summary>
         internal sealed class UploadProbeStream : MemoryStream
@@ -1337,6 +1848,10 @@ public sealed class CSharpGeneratedCompilationTests
                         Content = new StringContent("999999999999999999.9999999999", System.Text.Encoding.UTF8,
                             "application/vnd.winzone.money+json")
                     };
+                if (Uri?.AbsolutePath == "/optional")
+                    return new HttpResponseMessage(HttpStatusCode.OK);
+                if (Uri?.AbsolutePath == "/receipt")
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(AcceptedResponseContent!) };
                 if (Uri?.AbsolutePath == "/accept")
                     return AcceptedResponseContent is { } content
                         ? new HttpResponseMessage(HttpStatusCode.Accepted) { Content = new StringContent(content) }

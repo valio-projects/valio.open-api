@@ -1,14 +1,17 @@
-using ValIO.Generators.CSharp.Ast.Builders;
+using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
 using ValIO.Core.Plugins;
+using ValIO.Generators.CSharp.Ast.Builders;
 using ValIO.Generators.CSharp.Ast.Renderers;
 using ValIO.Generators.CSharp.Options;
+using ValIO.Generators.CSharp.Services;
 
 namespace ValIO.Generators.CSharp.Steps;
 
 /// <summary>Generates C# contracts and adapters around the official SignalR runtime.</summary>
+/// <param name="namingConverter">The naming policy shared with the model writer.</param>
 /// <param name="renderer">The pipeline-owned C# compilation unit renderer.</param>
-internal sealed class CSharpSignalRStep(ICSharpAstRenderer renderer) : ICodeGenerationStep
+internal sealed class CSharpSignalRStep(INamingConverter namingConverter, ICSharpAstRenderer renderer) : ICodeGenerationStep
 {
     /// <summary>Builds the complete C# tree from the resolved hub contract.</summary>
     private readonly CSharpSignalRAstBuilder _builder = new();
@@ -28,20 +31,21 @@ internal sealed class CSharpSignalRStep(ICSharpAstRenderer renderer) : ICodeGene
     {
         var options = context.PluginOptions as CSharpGenerationOptions;
         var ns = options?.Namespace ?? context.Configuration.Namespace ?? "Generated";
-        foreach (var hub in context.IrDocument.SignalRHubs)
+        var document = CSharpObjectIntersections.GetDocument(context, namingConverter);
+        foreach (var hub in document.Document.SignalRHubs)
         {
             ct.ThrowIfCancellationRequested();
             if (options?.GenerateSignalRHubs == true)
             {
                 var name = hub.Name + "HubBase";
-                EnsureDeclarationNames(context, hub, name, "I" + hub.Name + "ClientEvents");
+                EnsureDeclarationNames(document, hub, name, "I" + hub.Name + "ClientEvents");
                 context.GeneratedFiles.Add(new GeneratedFile($"SignalR/{name}.cs", renderer.Render(_builder.BuildHub(hub, ns, name))));
             }
 
             if (context.Configuration.GenerateClients)
             {
                 var name = hub.Name + "SignalRClient";
-                EnsureDeclarationNames(context, hub, name);
+                EnsureDeclarationNames(document, hub, name);
                 context.GeneratedFiles.Add(new GeneratedFile($"SignalR/{name}.cs", renderer.Render(_builder.BuildClient(hub, ns, name))));
             }
         }
@@ -50,15 +54,15 @@ internal sealed class CSharpSignalRStep(ICSharpAstRenderer renderer) : ICodeGene
     }
 
     /// <summary>Checks emitted names against models and generated members.</summary>
-    /// <param name="context">The generation request with its model declarations.</param>
+    /// <param name="document">The projected document and its model declarations.</param>
     /// <param name="hub">The hub being emitted.</param>
     /// <param name="names">The type names allocated to this hub artifact.</param>
     /// <exception cref="InvalidOperationException">A generated type or member name is already occupied.</exception>
-    private static void EnsureDeclarationNames(GenerationContext context, IrSignalRHub hub, params string[] names)
+    private static void EnsureDeclarationNames(IrDocumentContext document, IrSignalRHub hub, params string[] names)
     {
         foreach (var name in names)
         {
-            if (context.DocumentContext.KnownTypeNames.Contains(name))
+            if (document.KnownTypeNames.Contains(name))
                 throw new InvalidOperationException($"SignalR type '{name}' conflicts with a model or enum.");
         }
 

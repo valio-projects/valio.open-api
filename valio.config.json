@@ -9,6 +9,7 @@
       "namespace": "CubemapGeneratorMVP1",
       "options": {
         "moduleApiMacro": "CUBEMAPGENERATORMVP1_API",
+        "emitHttpTelemetry": false,
         "blueprintCategory": "CubemapGenerator",
         "copyright": "Copyright Epic Games, Inc. All Rights Reserved.",
         "baseAsyncActionClassName": "UValIOAsyncActionBase",

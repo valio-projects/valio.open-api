@@ -12,6 +12,7 @@ using ValIO.Generators.TypeScript.Ast.JsDoc;
 using ValIO.Generators.TypeScript.Ast.Nodes;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
 using ValIO.Generators.TypeScript.Options;
+using ValIO.Generators.TypeScript.Validation;
 
 namespace ValIO.Generators.TypeScript.Valibot.Ast.Builders;
 
@@ -20,9 +21,13 @@ namespace ValIO.Generators.TypeScript.Valibot.Ast.Builders;
 /// </summary>
 public sealed class ValibotSchemaSourceFileBuilder : AstBuilderBase
 {
+    /// <summary>Maps the original declaration names to stable file names.</summary>
     private readonly INamingConverter _namingConverter;
+    /// <summary>Constructs each expression with the configured format policy.</summary>
     private readonly ValibotAstBuilder _builder;
+    /// <summary>Root directory containing the model modules.</summary>
     private readonly string _modelsPath;
+    /// <summary>Controls whether the schema imports the shared UUID expression.</summary>
     private readonly string _uuidFormat;
 
     /// <summary>Creates a schema source builder bound to one finalized document context.</summary>
@@ -52,11 +57,8 @@ public sealed class ValibotSchemaSourceFileBuilder : AstBuilderBase
 
         var schemaName = GetSchemaName(model.Name);
         var isRecursive = IsSelfRecursive(model);
-        // Для рекурсивных схем TS не может вывести тип из v.lazy(...) без явной аннотации.
-        // Декларируем `: v.GenericSchema<{ModelName}>` и подтягиваем тип модели.
-        var schemaType = isRecursive
-            ? (TypeNode)new GenericTypeNode(new IdentifierNode("v.GenericSchema"), [new SimpleTypeNode(new IdentifierNode(model.Name))])
-            : null;
+        // Recursive schemas require an explicit output type to break inference through v.lazy.
+        var schemaType = isRecursive ? ValibotValidationStrategy.OutputSchema(model.Name) : null;
 
         return new SourceFileNode(
             imports: BuildImports(model, separateModels, includeOwnModelType: isRecursive),
@@ -72,6 +74,9 @@ public sealed class ValibotSchemaSourceFileBuilder : AstBuilderBase
             fileDocumentation: SchemaFileHeader(model.OriginalName, model.Name, "Valibot"));
     }
 
+    /// <summary>Detects references that would make inference of the model schema circular.</summary>
+    /// <param name="model">The declaration being inspected.</param>
+    /// <returns>Whether an explicit output annotation is required.</returns>
     private static bool IsSelfRecursive(IrModel model)
     {
         var seen = new HashSet<IrType>();
@@ -91,6 +96,11 @@ public sealed class ValibotSchemaSourceFileBuilder : AstBuilderBase
         return false;
     }
 
+    /// <summary>Walks nested type constructors without revisiting shared nodes.</summary>
+    /// <param name="type">The current nested type.</param>
+    /// <param name="ownName">The model name to detect.</param>
+    /// <param name="seen">Nodes visited in this declaration.</param>
+    /// <returns>Whether the type refers to its owning model.</returns>
     private static bool ReferencesSelf(IrType type, string ownName, HashSet<IrType> seen)
     {
         if (!seen.Add(type)) return false;
@@ -126,8 +136,7 @@ public sealed class ValibotSchemaSourceFileBuilder : AstBuilderBase
 
         var schemaName = GetSchemaName(enumModel.Name);
 
-        // Переиспользуем {Name}Values из модели enum (v.picklist принимает этот массив),
-        // не дублируя значения в файле схемы.
+        // The picklist consumes the enum's original values export.
         return new SourceFileNode(
             imports: BuildEnumImports(enumModel, separateModels),
             declarations: ImmutableList<DeclarationNode>.Empty
@@ -141,10 +150,13 @@ public sealed class ValibotSchemaSourceFileBuilder : AstBuilderBase
             fileDocumentation: SchemaFileHeader(enumModel.OriginalName, enumModel.Name, "Valibot"));
     }
 
+    /// <summary>Documents a stable path separately from the generated declaration name.</summary>
+    /// <param name="originalName">The source schema name used in the path.</param>
+    /// <param name="typeName">The final generated identifier.</param>
+    /// <param name="library">The schema library shown to consumers.</param>
+    /// <returns>The file header.</returns>
     private CommentNode SchemaFileHeader(string originalName, string typeName, string library)
     {
-        // Имя файла/модуля — от исходного (до affix) имени, чтобы путь не менялся.
-        // Текст описания ссылается на идентификатор и сохраняет affix-имя.
         var fileBase = _namingConverter.ToCamelCase(originalName);
         return TypeScriptDoc.FileHeader(
             $"{fileBase}.schema.ts",
@@ -152,6 +164,10 @@ public sealed class ValibotSchemaSourceFileBuilder : AstBuilderBase
             $"{library} validation schema for {typeName}.");
     }
 
+    /// <summary>Resolves the enum values module next to its schema.</summary>
+    /// <param name="enumModel">The enum owning the source values.</param>
+    /// <param name="separateModels">Whether declarations use separate directories.</param>
+    /// <returns>The Valibot and enum bindings.</returns>
     private IReadOnlyList<ImportNode> BuildEnumImports(IrEnum enumModel, bool separateModels)
     {
         var imports = ImmutableList.CreateBuilder<ImportNode>();
@@ -169,8 +185,13 @@ public sealed class ValibotSchemaSourceFileBuilder : AstBuilderBase
         return imports.ToImmutable();
     }
 
+    /// <summary>Chooses the public schema identifier for a declaration.</summary>
+    /// <param name="name">The final type identifier.</param>
+    /// <returns>The identifier exported by its schema file.</returns>
     private static string GetSchemaName(string name) => $"{name}Schema";
 
+    /// <summary>Declares the namespace used to construct schema expressions.</summary>
+    /// <returns>The Valibot runtime import.</returns>
     private static IReadOnlyList<ImportNode> BuildValibotImport()
     {
         return ImmutableList<ImportNode>.Empty.Add(new ImportNode(
@@ -189,7 +210,7 @@ public sealed class ValibotSchemaSourceFileBuilder : AstBuilderBase
         var imports = ImmutableList.CreateBuilder<ImportNode>();
         imports.AddRange(BuildValibotImport());
 
-        // Для рекурсивных схем — нужен тип самой модели (для аннотации v.GenericSchema<T>).
+        // Recursive schemas use their own model type in the output annotation.
         if (includeOwnModelType)
         {
             var ownFileName = _namingConverter.ToCamelCase(model.OriginalName);
@@ -234,6 +255,10 @@ public sealed class ValibotSchemaSourceFileBuilder : AstBuilderBase
         return imports.ToImmutable();
     }
 
+    /// <summary>Exposes the type of the validated value independently of the schema input.</summary>
+    /// <param name="name">The generated declaration identifier.</param>
+    /// <param name="schemaName">The schema whose output is inferred.</param>
+    /// <returns>The public output type alias.</returns>
     private static TypeAliasDeclarationNode BuildInferOutputTypeAlias(string name, string schemaName)
     {
         return new TypeAliasDeclarationNode(
@@ -245,6 +270,9 @@ public sealed class ValibotSchemaSourceFileBuilder : AstBuilderBase
                 ("typedef", $"{{v.InferOutput<typeof {schemaName}>}} {name}SchemaOutput")));
     }
 
+    /// <summary>Retains nonempty descriptions in the generated schema documentation.</summary>
+    /// <param name="description">The source description.</param>
+    /// <returns>The JSDoc node, or null when the description is blank.</returns>
     private static CommentNode? BuildDocumentation(string? description)
     {
         return string.IsNullOrWhiteSpace(description)
@@ -252,9 +280,14 @@ public sealed class ValibotSchemaSourceFileBuilder : AstBuilderBase
             : new CommentNode(description, CommentKind.JSDoc);
     }
 
+    /// <summary>Finds the named schemas required by the declaration's expressions.</summary>
+    /// <param name="model">The model whose dependencies are collected.</param>
+    /// <returns>Distinct referenced declaration names.</returns>
     private IReadOnlyList<string> ExtractDependencies(IrModel model)
     {
         var dependencies = new HashSet<string>(StringComparer.Ordinal);
+        if (model.ScalarType is { } scalar)
+            ExtractDependenciesFromIrType(scalar, dependencies);
 
         foreach (var property in model.Properties)
             ExtractDependenciesFromIrType(property.Type, dependencies);
@@ -268,6 +301,9 @@ public sealed class ValibotSchemaSourceFileBuilder : AstBuilderBase
         return dependencies.ToList();
     }
 
+    /// <summary>Collects references through collection, union and optional wrappers.</summary>
+    /// <param name="irType">The type being traversed.</param>
+    /// <param name="dependencies">The accumulating set of schema names.</param>
     private void ExtractDependenciesFromIrType(IrType irType, HashSet<string> dependencies)
     {
         switch (irType)

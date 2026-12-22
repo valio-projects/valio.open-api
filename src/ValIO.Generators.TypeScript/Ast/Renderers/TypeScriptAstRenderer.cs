@@ -368,6 +368,11 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
         return $"{prefix}{target}{generic}({args})";
     }
 
+    /// <inheritdoc/>
+    public override string VisitIndexAccessExpression(IndexAccessExpressionNode node) =>
+        $"{Visit(node.Object)}[{Visit(node.Index)}]";
+
+    /// <inheritdoc/>
     public override string VisitMemberAccessExpression(MemberAccessExpressionNode node)
     {
         var target = Visit(node.Object);
@@ -494,10 +499,14 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
         return sb.ToString();
     }
 
+    /// <inheritdoc />
+    /// <remarks>Arrow operands require their own parentheses before a binary operator can combine them.</remarks>
     public override string VisitBinaryExpression(BinaryExpressionNode node)
     {
         var left = Visit(node.Left);
         var right = Visit(node.Right);
+        if (node.Left is ArrowFunctionExpressionNode) left = $"({left})";
+        if (node.Right is ArrowFunctionExpressionNode) right = $"({right})";
         var op = GetBinaryOperator(node.Operator);
         return $"({left} {op} {right})";
     }
@@ -929,7 +938,7 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
             foreach (var line in jsDocLines)
             {
                 foreach (var part in line.Split(["\r\n", "\r", "\n"], StringSplitOptions.None))
-                    CodeFormatter.AppendLine(sb, indentLevel, $" * {part}");
+                    CodeFormatter.AppendLine(sb, indentLevel, $" * {part.Replace("*/", "* /", StringComparison.Ordinal)}");
             }
             CodeFormatter.AppendLine(sb, indentLevel, " */");
         }
@@ -1125,57 +1134,18 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
         if (node.IsDeprecated)
             jsDocLines.Add("@deprecated");
         
-        // Добавляем constraints из IrPropertyConstraints
-        if (constraints != null)
+        // Keep the established short bounds tags while sharing the canonical keyword values.
+        foreach (var (tag, value) in JsDoc.TypeScriptDoc.ConstraintTags(constraints))
         {
-            // Минимальная длина для строк
-            if (constraints.MinLength.HasValue)
+            var name = tag switch
             {
-                jsDocLines.Add($"@minLength {constraints.MinLength.Value}");
-            }
-            
-            // Максимальная длина для строк
-            if (constraints.MaxLength.HasValue)
-            {
-                jsDocLines.Add($"@maxLength {constraints.MaxLength.Value}");
-            }
-            
-            // Минимальное значение для чисел
-            if (constraints.Min.HasValue)
-            {
-                jsDocLines.Add($"@min {constraints.Min.Value}");
-            }
-            
-            // Максимальное значение для чисел
-            if (constraints.Max.HasValue)
-            {
-                jsDocLines.Add($"@max {constraints.Max.Value}");
-            }
-            
-            // Исключающее минимальное значение
-            if (constraints.ExclusiveMin.HasValue)
-            {
-                jsDocLines.Add($"@exclusiveMin {constraints.ExclusiveMin.Value}");
-            }
-            
-            // Исключающее максимальное значение
-            if (constraints.ExclusiveMax.HasValue)
-            {
-                jsDocLines.Add($"@exclusiveMax {constraints.ExclusiveMax.Value}");
-            }
-            
-            // Регулярное выражение
-            if (!string.IsNullOrWhiteSpace(constraints.Pattern))
-            {
-                jsDocLines.Add($"@pattern {constraints.Pattern}");
-            }
-            
-            // Значение по умолчанию
-            if (constraints.DefaultValue != null)
-            {
-                var defaultValueStr = RenderDefaultValue(constraints.DefaultValue);
-                jsDocLines.Add($"@default {defaultValueStr}");
-            }
+                "minimum" => "min",
+                "maximum" => "max",
+                "exclusiveMinimum" => "exclusiveMin",
+                "exclusiveMaximum" => "exclusiveMax",
+                _ => tag
+            };
+            jsDocLines.Add($"@{name} {value}");
         }
         
         if (!string.IsNullOrEmpty(node.Example))
@@ -1192,7 +1162,7 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
             foreach (var line in jsDocLines)
             {
                 foreach (var part in line.Split(["\r\n", "\r", "\n"], StringSplitOptions.None))
-                    CodeFormatter.AppendLine(sb, indentLevel, $" * {part}");
+                    CodeFormatter.AppendLine(sb, indentLevel, $" * {part.Replace("*/", "* /", StringComparison.Ordinal)}");
             }
             CodeFormatter.AppendLine(sb, indentLevel, " */");
         }

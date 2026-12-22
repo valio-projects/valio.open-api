@@ -8,6 +8,137 @@ and standalone C++17/20/23 (`runtime: "std"`). Both use the shared IR and langua
 - Standalone clients use cpp-httplib and nlohmann JSON behind generated runtime and serializer files.
   `apiStyle` selects `sync`, `async`, or `both`; `clientShape` selects `class` or `interface+impl`.
 
+## Unreal wire contracts
+
+Use the matching Unreal plugin revision when regenerating clients. The generated structs
+depend on `EValIOFieldPresence`, `FValIOJsonValue`, `FValIOTemporal` and the request
+builder's `MarkInvalidRequest()`. This runtime requirement also applies when tracing is off.
+
+- Use the presence companion alongside an optional or nullable property. `Missing`
+  omits an optional key, `Null` writes a JSON null only where permitted and `Value`
+  preserves zero, false and empty strings. `Auto` retains the ordinary field default.
+  In a non-JSON parameter there is no general encoding for null. A literal string
+  containing "null" remains a string.
+- Generated model properties keep their public C++ names. Their transient companions
+  carry the original UTF-8 property names in hex so serialization also works without
+  editor metadata. Keep these members through generation and exclude them from payloads.
+- A UUID uses the hyphenated form. Calendar, clock, timestamp and interval strings are
+  validated using the schema format. Use the plugin's native or Blueprint temporal
+  conversion helpers to preserve units, fractional precision and offsets.
+- Dynamic values retain the JSON token type. Use the exact integer reader for IDs.
+  Unions with multiple representations use `FValIOJsonValue` in reflected fields.
+  Business rules and any constraints absent from the source IR belong to the consumer.
+- Both public `Build` and `Send` enforce the generated checks. A schema rejection on
+  a builder survives later edits to its URL and body. A successful transport still
+  needs a matching response status, body contract and successful DTO decoding.
+
+## Unreal field rules and Blueprint access
+
+The `cpp-ue-rules` step exports one contract per module. Set a distinct
+`moduleApiMacro` for every UE module. For `WIREPROOF_API` the generated sources are
+`Public/Rules/WIREPROOFRules.h`, `Public/Rules/WIREPROOFRulesLibrary.h` and
+`Private/Rules/WIREPROOFRulesLibrary.cpp`. A plain request argument, model property, request body or response header also gets
+its own required and nullable flags when there are no other annotations. An empty module
+needs no rules files. Regenerate the module as a unit and remove obsolete generated files.
+
+Native code can include the constants header alone. For the [WireProof endpoint](../../tests/Fixtures/UnrealWire/openapi.json)
+the limit is optional, defaults to eight and accepts even values from zero to one hundred.
+
+```cpp
+#include "Rules/WIREPROOFRules.h"
+#include "Endpoints/WireProofRead/WireProofReadParams.h"
+
+using Rules = FWIREPROOFRules;
+FWireProofReadParams Params;
+Params.Query.Limit = Rules::WireProofRead_Query_Limit_DefaultValue;
+Params.Query.ValIOOptionalPresence_Limit = EValIOFieldPresence::Value;
+static_assert(Rules::WireProofRead_Query_Limit_IntegerMin <= Rules::WireProofRead_Query_Limit_DefaultValue);
+static_assert(Rules::WireProofRead_Query_Limit_DefaultValue <= Rules::WireProofRead_Query_Limit_IntegerMax);
+```
+
+A schema default is an [annotation](https://json-schema.org/understanding-json-schema/reference/annotations).
+For optional defaulted inputs the initial presence is `Missing`. Set `Value` to send
+the initialized value explicitly. Reading a getter in a widget never mutates a request.
+Testing the presence flag retains the distinction between no default, an explicit JSON null,
+zero, false and an empty string. `DefaultJson` preserves structured values and exact numbers.
+Use `DefaultValue` when the schema has a native constant representation.
+
+- In Blueprint, use **Get WireProofRead Query Limit Rules**, then **Break Val IO Field Rules**.
+  Check `bHasMin`, `bHasMax`, `bHasMultipleOf`, `bHasDefault` and the corresponding values.
+  **Get WireProofRead Query Limit Default** returns an integer pin. Text defaults return a
+  string pin. A JSON pin retains the full value for null, complex or lossless dynamic cases.
+- Each symbol includes its owning model or operation and location. Path, query, header,
+  body, response and nested collection constraints retain separate identities.
+  Numeric controls include closed and open bounds, exact strings for large values and
+  integral limits for native comparisons. Use `MinExact`, `MaxExact` or `MultipleOfExact`
+  on the reflected record if converting to `double` would lose precision.
+- A narrow wire format can impose an additional range. For example, a `uint16` value
+  uses a signed 32-bit pin. Check `bHasFormatRange`, `FormatMin` and `FormatMax` as
+  well as the declared bounds. Neither range overrides the other. `uint64` defaults
+  use a JSON pin to preserve the entire unsigned range. Unsafe numeric conversions
+  produce a generation diagnostic rather than a rounded integral default.
+- String rules cover lengths and pattern. Collection rules carry item counts, uniqueness
+  and property counts. Required and nullable are independent. Named guards are shared
+  by generated initializers, request validation, response decoding and Blueprint queries.
+- UnrealHeaderTool needs literal editor metadata, so the generator also renders
+  `ClampMin`, `ClampMax`, UI bounds, step and text length where applicable.
+  Open bounds use the next admissible native value and editor numbers avoid exponent
+  notation. Cooked validation uses the C++ rules and needs no editor metadata.
+
+The generator disambiguates rule stems that collide with schema names and prefixes
+identifiers starting with a digit. Use the generated header or the Blueprint palette
+to select the exported name. Validation of a response follows the exact status code,
+then a documented status range, then a declared default. An unexpected success code
+such as an undocumented 204 cannot bypass a required response body.
+
+Build the [editor-only fixture](../../tests/Fixtures/UnrealWire/README.md) with the matching
+ValIO plugin to exercise UHT, native validation and Blueprint reflection together.
+
+## Unreal HTTP telemetry
+
+`emitHttpTelemetry` is an optional JSON boolean in `projects.<name>.options`. The default is
+`false`. Omit it or set it to `false` to skip generation of telemetry labels.
+Enabling it requires `runtime` set to `ue` or left at its UE default. A string such as
+`"true"` or enabling it for `std` produces a configuration error.
+
+```json
+{
+  "projects": {
+    "GameApi": {
+      "language": "cpp",
+      "schema": "./openapi.json",
+      "outputPath": "./Generated",
+      "generateClients": true,
+      "options": {
+        "runtime": "ue",
+        "emitHttpTelemetry": true
+      }
+    }
+  }
+}
+```
+
+The shared native and Blueprint request builder receives one extra call per operation.
+
+```cpp
+RequestBuilder.SetTraceOperation(TEXT("GetOrder"), TEXT("/v2/orders/{orderId}"));
+```
+
+The two labels are the normalized method name before naming prefixes or suffixes and the
+unexpanded OpenAPI path. The hook receives no request arguments, URL, query string, header,
+body, or response data. The ValIO UE plugin owns request and response observations and any
+export. Generation needs no telemetry SDK and adds no SDK includes. Compiling enabled
+clients requires a ValIO UE runtime that exposes `FValIORequestBuilder::SetTraceOperation`,
+including when telemetry export is disabled.
+
+Use stable labels in the specification. Keep secrets and resource IDs out of operation
+names and literal path segments. Use named path parameters for dynamic values. Generation
+with telemetry enabled rejects unsafe labels without printing the supplied values.
+Names allow 1–128 ASCII letters, digits, periods, underscores and hyphens. Paths start
+with `/`, allow up to 256 ASCII characters and can also contain slashes, tildes and
+`{name}` placeholders. Empty or nested placeholders, repeated slashes, `.` and `..`
+segments, numeric IDs, GUID segments, queries and fragments are rejected.
+
 ## Standalone dependency boundaries
 
 `Models/*.h` and `Enums/*.h` contain only type definitions and standard library dependencies.

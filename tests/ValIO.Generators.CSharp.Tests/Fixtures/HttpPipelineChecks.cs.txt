@@ -53,7 +53,8 @@ internal static class HttpPipelineChecks
         using var content = new NonSeekableStream([0, 1, 255, 2]);
         var form = new UploadForm
         {
-            Content = new MultipartFile(content, "fixture.bin"), State = State.InProgress, Amount = 1.5, Enabled = true
+            Content = new MultipartFile(content, "fixture.bin"), RelatedFiles = [],
+            State = State.InProgress, Amount = 1.5, Enabled = true
         };
         Require(await SendMultipart(api, form) == 7, "Multipart response was lost after replay.");
         VerifyReplay(transport.Requests.TakeLast(2).ToArray(), "multipart/form-data");

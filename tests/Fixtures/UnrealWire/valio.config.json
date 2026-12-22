@@ -1,0 +1,19 @@
+{
+  "projects": {
+    "WireProof": {
+      "language": "cpp",
+      "schema": "./openapi.json",
+      "outputPath": "./Source/WireProof",
+      "generateModels": true,
+      "generateClients": true,
+      "namespace": "WireProof",
+      "options": {
+        "runtime": "ue",
+        "moduleApiMacro": "WIREPROOF_API",
+        "emitHttpTelemetry": true,
+        "blueprintCategory": "WireProof",
+        "addUnrealEngineIncludesInHeaders": true
+      }
+    }
+  }
+}

@@ -42,16 +42,21 @@ public class StatusUnionResponseTests
             .Content;
     }
 
+    /// <summary>Checks status dispatch for both union responses and named references.</summary>
+    /// <param name="transport">The HTTP implementation under test.</param>
+    /// <param name="suffix">The output filename suffix.</param>
+    /// <returns>The asynchronous generation and assertion task.</returns>
     [TestCase("axios", ".axios.ts")]
     [TestCase("fetch", ".fetch.ts")]
     public async Task UnionResponse_EmitsStatusBlock_ForAllDeclaredCodes(string transport, string suffix)
     {
         var content = await ClientAsync(transport, suffix);
 
+        content.Should().Contain("const responseStatus = response.status;");
         // 400 is a oneOf union — the block must still be generated (was dropped before the fix).
-        content.Should().MatchRegex(@"status\s*===\s*400");
+        content.Should().MatchRegex(@"responseStatus\s*===\s*400");
         // 404 is a plain $ref — schema-parsed body.
-        content.Should().MatchRegex(@"status\s*===\s*404");
+        content.Should().MatchRegex(@"responseStatus\s*===\s*404");
         content.Should().Contain("ProblemDetailsSchema.parse");
     }
 }

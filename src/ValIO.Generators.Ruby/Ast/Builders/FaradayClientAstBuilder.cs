@@ -5,6 +5,8 @@ using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
+using ValIO.Core.IR.Enums;
+using ValIO.Core.IR.Types;
 using ValIO.Generators.Ruby.Ast.Nodes;
 
 namespace ValIO.Generators.Ruby.Ast.Builders;
@@ -98,6 +100,13 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
     /// <returns>The executable statements for the generated method.</returns>
     private BlockNode BuildMethodBody(IrOperation op)
     {
+        var statements = new List<StatementNode>();
+        foreach (var parameter in op.PathParameters)
+        {
+            if (parameter.IsRequired && !AllowsNil(parameter.Type))
+                statements.Add(RequireValue(Ref(namingConverter.ToSnakeCase(parameter.Name)), $"path parameter {parameter.OriginalName}"));
+        }
+
         var path = OpenApiPathExpressionBuilder.Build(op, parameter => Ref(namingConverter.ToSnakeCase(parameter.Name)));
         var verb = op.HttpMethod.ToLowerInvariant();
         var call = new CallExpressionNode(Member(Ref("@conn"), verb), [path]);
@@ -108,12 +117,19 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
         {
             var value = Ref(namingConverter.ToSnakeCase(parameter.Name));
             var slot = new IndexAccessExpressionNode(Member(request, "params"), Text(parameter.OriginalName));
-            block.Add(UnlessNil(value, Assign(slot, value)));
+            var required = parameter.IsRequired && !AllowsNil(parameter.Type);
+            if (required)
+                statements.Add(RequireValue(value, $"query parameter {parameter.OriginalName}"));
+            var write = Assign(slot, value);
+            block.Add(required ? write : UnlessNil(value, write));
         }
 
         if (op.RequestBody is { } requestBody)
         {
             var body = Ref("body");
+            var required = requestBody.IsRequired && !AllowsNil(requestBody.Type);
+            if (required)
+                statements.Add(RequireValue(body, "request body"));
             ExpressionNode encoded = body;
             if (requestBody.IsJson)
             {
@@ -121,15 +137,38 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
                 block.Add(Assign(contentType, Text("application/json")));
                 encoded = new CallExpressionNode(Member(Ref("JSON"), "generate"), [body]);
             }
-            block.Add(UnlessNil(body, Assign(Member(request, "body"), encoded)));
+            var write = Assign(Member(request, "body"), encoded);
+            block.Add(required ? write : UnlessNil(body, write));
         }
 
         var send = new RubyCallWithBlockNode(call, new("req"), new BlockNode(block));
-        return new BlockNode([
-            new VariableDeclarationStatementNode(new("response"), initializer: send),
-            new ExpressionStatementNode(Member(Ref("response"), "body")),
-        ]);
+        statements.Add(new VariableDeclarationStatementNode(new("response"), initializer: send));
+        statements.Add(new ExpressionStatementNode(Member(Ref("response"), "body")));
+        return new BlockNode(statements);
     }
+
+    /// <summary>Identifies schemas that permit a literal null independently of parameter presence.</summary>
+    /// <param name="type">The input schema, including any composition alternatives.</param>
+    /// <returns>True when a nil argument must bypass the missing-value guard.</returns>
+    private static bool AllowsNil(IrType type) => type switch
+    {
+        IrNullableType => true,
+        IrOptionalType optional => AllowsNil(optional.InnerType),
+        IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Null or IrPrimitiveKind.Any } => true,
+        IrUnionType union => union.Types.Any(AllowsNil),
+        IrIntersectionType intersection => intersection.Types.All(AllowsNil),
+        _ => false,
+    };
+
+    /// <summary>Raises a separate argument error before Faraday can interpolate or omit a required value.</summary>
+    /// <param name="value">The Ruby argument to test for nil, preserving false and zero.</param>
+    /// <param name="source">The location and wire name from the contract, without any runtime value.</param>
+    /// <returns>A conditional throw statement with a static diagnostic.</returns>
+    private static IfStatementNode RequireValue(ExpressionNode value, string source) =>
+        new(Member(value, "nil?"), new BlockNode([
+            new ThrowStatementNode(new CallExpressionNode(Member(Ref("ArgumentError"), "new"),
+                [Text($"Required {source} is missing")])),
+        ]));
 
     /// <summary>Builds a Ruby assignment expression as a statement.</summary>
     /// <param name="target">The destination of the assignment.</param>

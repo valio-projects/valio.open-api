@@ -1,6 +1,6 @@
 # ValIO
 
-> ValIO — type-safe HTTP clients, models, and validation schemas for 12 languages, generated from any OpenAPI 3.x schema.
+> ValIO generates typed HTTP clients, models and validation schemas for 13 languages from OpenAPI.
 
 [![CI](https://github.com/valio-projects/valio.open-api/actions/workflows/ci.yml/badge.svg)](https://github.com/valio-projects/valio.open-api/actions/workflows/ci.yml)
 [![Release](https://github.com/valio-projects/valio.open-api/actions/workflows/release.yml/badge.svg)](https://github.com/valio-projects/valio.open-api/actions/workflows/release.yml)
@@ -34,7 +34,7 @@ dotnet run --project src/ValIO.Cli -- generate -s ./openapi.yaml -o ./out -l typ
 
 ## Why ValIO
 
-- **12 target languages** — TypeScript, C#, Java, Kotlin, Python, PHP, C++, Swift, Rust, Ruby, F#, Dart.
+- **13 target languages** — TypeScript, C#, Java, Kotlin, Python, PHP, C++, Swift, Rust, Ruby, F#, Dart and GDScript.
 - **Three frontends, one engine** — `ValIO.Cli` (System.CommandLine), `ValIO.Web` (Blazor Server + MudBlazor), `ValIO.Desktop` (Avalonia 11).
 - **Plugin architecture** — every language ships as an `IGeneratorPlugin`; drop in your own without touching the core.
 - **Pluggable outputs** — `IGenerationOutputSink` writes to disk, packs a zip file, streams a zip over HTTP, or stays in memory.
@@ -56,6 +56,7 @@ dotnet run --project src/ValIO.Cli -- generate -s ./openapi.yaml -o ./out -l typ
 | Ruby       | Faraday                                                                   | None                          | Ruby 3+                              |
 | F#         | RestSharp                                                                 | None                          | discriminated unions                 |
 | Dart       | http                                                                      | None                          | null-safe                            |
+| [GDScript](godot/README.md) | Godot HTTPRequest, injectable abstract transport                             | Generated decoders             | Godot 4.5+, typed operation contracts |
 
 ## Examples
 
@@ -117,6 +118,10 @@ of the same length as `enum`. Each supplied string becomes the member's XML summ
 The generated client XML documentation includes the operation summary, parameter
 and request-body descriptions, and the successful response description.
 
+Set `options.externalTypes` to map generated schema identifiers to existing CLR types, including
+closed generic types. The mapped declarations are omitted. The target types must be referenced by
+the application and implement the JSON contract of the corresponding schema.
+
 Set `options.generateResponseMetadata` to `true` to add a `WithResponse` method beside each
 ordinary client method. `ApiResponse<T>` captures the observed status, normalized media type
 and headers. `TryGetBody<TBody>` reads the typed payload selected by the declared status and JSON
@@ -131,6 +136,24 @@ limits decoded UTF-8 JSON to 65,536 bytes by default.
 Use the optional configuration object `options.responseMetadataOperations` to select exact
 operation names and set their individual byte limits. Select a limit that includes the largest
 response accepted by each producer's contract, including a full allowed page.
+
+For a package of typed C# clients, opt into generated dependency injection in the
+project's flat `options` object:
+
+```json
+{
+  "generateInterfaces": true,
+  "generateDependencyInjection": true,
+  "dependencyInjectionName": "PetStoreApi"
+}
+```
+
+The output includes `Api/DependencyInjection.cs` with
+`services.AddPetStoreApi(http => http.BaseAddress = new Uri(serviceUrl))`.
+The client project must reference `Microsoft.Extensions.Http`. The caller configures
+the address and timeout; generation does not introduce authentication. The registration
+name must be an unescaped C# identifier. DI generation is disabled by default and emits
+no wrapper for documents without clients.
 
 ## Architecture
 
@@ -169,7 +192,7 @@ ValIO.sln
 │   ├── ValIO.Output/              — Disk / Zip / Stream / InMemory sinks
 │   ├── ValIO.Localization/        — en/ru/de/zh-CN resources
 │   ├── ValIO.Plugins.Bootstrap/   — AddAllGeneratorPlugins() DI helper
-│   ├── ValIO.Generators.*/        — 12 language plugins
+│   ├── ValIO.Generators.*/        — 13 language plugins
 │   ├── ValIO.Cli/                 — `valio` global tool
 │   ├── ValIO.Web/                 — Blazor Server + REST API
 │   └── ValIO.Desktop/             — Avalonia 11 app

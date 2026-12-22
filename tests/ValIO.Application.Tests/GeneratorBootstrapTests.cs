@@ -4,6 +4,7 @@ using NUnit.Framework;
 using ValIO.Application.DependencyInjection;
 using ValIO.Core.Plugins;
 using ValIO.Generators.Cpp;
+using ValIO.Generators.GDScript;
 using ValIO.Plugins.Bootstrap;
 
 namespace ValIO.Application.Tests;
@@ -16,7 +17,7 @@ public sealed class GeneratorBootstrapTests
     /// <param name="registrationCount">How often the idempotent composition extensions are invoked.</param>
     [TestCase(1)]
     [TestCase(2)]
-    public void AddAllGeneratorPlugins_ResolvesTwelveUniquePlugins(int registrationCount)
+    public void AddAllGeneratorPlugins_ResolvesThirteenUniquePlugins(int registrationCount)
     {
         var services = new ServiceCollection();
         for (var index = 0; index < registrationCount; index++)
@@ -26,8 +27,8 @@ public sealed class GeneratorBootstrapTests
         var registry = provider.GetRequiredService<IGeneratorRegistry>();
         var plugins = provider.GetServices<IGeneratorPlugin>().ToArray();
 
-        plugins.Should().HaveCount(12);
-        plugins.Select(plugin => plugin.LanguageId).Distinct(StringComparer.OrdinalIgnoreCase).Should().HaveCount(12);
+        plugins.Should().HaveCount(13);
+        plugins.Select(plugin => plugin.LanguageId).Should().OnlyHaveUniqueItems();
         registry.AllPlugins.Should().Equal(plugins);
         foreach (var plugin in plugins)
         {
@@ -37,6 +38,7 @@ public sealed class GeneratorBootstrapTests
         }
 
         registry.FindPlugin("cpp-std").Should().BeSameAs(provider.GetRequiredService<CppGeneratorPlugin>());
+        registry.FindPlugin("godot").Should().BeSameAs(provider.GetRequiredService<GDScriptGeneratorPlugin>());
     }
 
     /// <summary>Ensures repeated composition does not repeat internal plugin services or singleton factories.</summary>

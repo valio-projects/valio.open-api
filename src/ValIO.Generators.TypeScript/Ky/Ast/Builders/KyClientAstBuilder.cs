@@ -103,10 +103,11 @@ public sealed class KyClientAstBuilder : AstBuilderBase
             isTypeOnly: true));
 
         // Runtime-импорты библиотеки (z / v / Type / Value) — зависят от генерируемых выражений.
+        imports.AddRange(TypeScriptClientValidation.Imports(_validation, fileOrganization, operation));
         imports.AddRange(_validation.RuntimeImports(
             ClientInlineConstructedTypes(operation),
             hasParams: operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0,
-            hasNamedSchemaParse: Validation.ClientResponseSchemas.ValidatedResponses(operation).Any()));
+            hasNamedSchemaParse: Validation.ClientResponseSchemas.ValidatedResponses(operation, includeAlternatives: true).Any()));
 
         if (hasParameters)
         {
@@ -128,12 +129,13 @@ public sealed class KyClientAstBuilder : AstBuilderBase
 
         if (_validation.IsEnabled)
         {
-            // Схемы параметров (route/query) импортируются из {op}.params.schema.ts.
-            AddParamsSchemaImports(imports, operation, operationFileName);
+            var schemas = TypeScriptParamsSchemasAstBuilder.SchemaNames(operation, _namingConverter.ToPascalCase(operation.MethodName));
+            if (schemas.Count > 0)
+                imports.Add(new ImportNode(schemas, $"./{operationFileName}.params.schema"));
 
             // Model-схемы тела/голых-ответов (рекурсивно). Члены union/array constructed-ответов
             // импортируются файлом {op}.results.schemas.ts.
-            foreach (var modelName in Validation.ClientResponseSchemas.ModelSchemaNames(operation))
+            foreach (var modelName in Validation.ClientResponseSchemas.ModelSchemaNames(operation, includeAlternatives: true))
             {
                 imports.Add(new ImportNode(
                     items: ImmutableList.Create(new IdentifierNode($"{modelName}Schema")),
@@ -142,7 +144,7 @@ public sealed class KyClientAstBuilder : AstBuilderBase
             }
 
             // Вынесенные result-схемы (constructed-ответы) из {op}.results.schemas.
-            var resultSchemaNames = Validation.ClientResponseSchemas.ConstructedResultSchemaNames(_namingConverter, operation);
+            var resultSchemaNames = Validation.ClientResponseSchemas.ConstructedResultSchemaNames(_namingConverter, operation, includeAlternatives: true);
             if (resultSchemaNames.Count > 0)
             {
                 imports.Add(new ImportNode(
@@ -157,21 +159,6 @@ public sealed class KyClientAstBuilder : AstBuilderBase
             imports.Add(uuidImport);
 
         return imports.ToImmutable();
-    }
-
-    private void AddParamsSchemaImports(ImmutableList<ImportNode>.Builder imports, IrOperation operation, string operationFileName)
-    {
-        var opName = _namingConverter.ToPascalCase(operation.MethodName);
-        var names = new List<IdentifierNode>();
-        if (operation.PathParameters.Count > 0)
-            names.Add(new IdentifierNode($"{opName}RouteParamsSchema"));
-        if (operation.QueryParameters.Count > 0)
-            names.Add(new IdentifierNode($"{opName}QueryParamsSchema"));
-        if (names.Count > 0)
-            imports.Add(new ImportNode(
-                items: names.ToImmutableList(),
-                from: $"./{operationFileName}.params.schema",
-                kind: ImportKind.Named));
     }
 
     private static IReadOnlyCollection<IrType> ClientInlineConstructedTypes(IrOperation operation) =>
@@ -235,7 +222,7 @@ public sealed class KyClientAstBuilder : AstBuilderBase
 
         if (_validation.IsEnabled)
         {
-            AddValidationParsingStatements(operation, sources, statements);
+            TypeScriptClientValidation.AddRequest(_validation, operation, _namingConverter.ToPascalCase(operation.MethodName), sources, statements);
         }
 
         if (operation.RequestBody is { IsForm: true } requestBody && sources.BodySource != null)
@@ -272,7 +259,7 @@ public sealed class KyClientAstBuilder : AstBuilderBase
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("responseData"),
             type: null,
-            initializer: TypeScriptResponseBody.Read(operation, Member(Id("response"), "status"),
+            initializer: TypeScriptNativePayload.Read(operation, statements,
                 new AwaitExpressionNode(new CallExpressionNode(
                     Member(Id("response"), "json"),
                     genericTypeArgument: new SimpleTypeNode(new IdentifierNode("unknown")))))));
@@ -282,61 +269,6 @@ public sealed class KyClientAstBuilder : AstBuilderBase
         statements.Add(BuildFallbackResult(operation));
 
         return new BlockNode(statements.ToImmutableList());
-    }
-
-    /// <summary>Validates present parameter groups while preserving optional request-body absence.</summary>
-    /// <param name="operation">The operation whose request is generated.</param>
-    /// <param name="sources">The current raw or validated parameter group expressions.</param>
-    /// <param name="statements">The endpoint statements receiving validation or request construction.</param>
-    private void AddValidationParsingStatements(
-        IrOperation operation,
-        TypeScriptParameterSources sources,
-        List<StatementNode> statements)
-    {
-        var opName = _namingConverter.ToPascalCase(operation.MethodName);
-
-        if (operation.PathParameters.Count > 0 && sources.RouteSource != null)
-        {
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedRoute"),
-                type: null,
-                initializer: _validation.ValidateNamed($"{opName}RouteParamsSchema", sources.RouteSource)));
-            sources.RouteSource = Id("parsedRoute");
-        }
-
-        if (operation.QueryParameters.Count > 0 && sources.QuerySource != null)
-        {
-            var queryInput = sources.QuerySourceMayBeUndefined
-                ? new BinaryExpressionNode(sources.QuerySource, BinaryOperator.NullishCoalescing, EmptyObject())
-                : sources.QuerySource;
-
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedQuery"),
-                type: null,
-                initializer: _validation.ValidateNamed($"{opName}QueryParamsSchema", queryInput)));
-            sources.QuerySource = Id("parsedQuery");
-            sources.QuerySourceMayBeUndefined = false;
-        }
-
-        // Тело запроса валидируется схемой выбранной библиотеки (модель/union/array/...) — inline.
-        if (operation.RequestBody != null
-            && Validation.ValidationTypes.IsValidatable(operation.RequestBody.Type)
-            && sources.BodySource != null)
-        {
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedBody"),
-                type: null,
-                initializer: sources.BodySourceMayBeUndefined
-                    ? new ConditionalExpressionNode(
-                        new BinaryExpressionNode(sources.BodySource, BinaryOperator.NotEqual, Id("undefined")),
-                        _validation.Validate(operation.RequestBody.Type, sources.BodySource),
-                        Id("undefined"))
-                    : _validation.Validate(operation.RequestBody.Type, sources.BodySource)));
-            sources.BodySource = Id("parsedBody");
-        }
-
-        if (statements.Count > 0)
-            statements.Add(new BlankLineStatementNode());
     }
 
     /// <summary>Builds transport options from validated values and original wire names.</summary>
@@ -358,7 +290,7 @@ public sealed class KyClientAstBuilder : AstBuilderBase
                 BuildSearchParamsObject(operation, sources)));
         }
 
-        if (sources.HeadersSource != null || operation.RequestBody is { IsFormUrlEncoded: true })
+        if (sources.HeadersSource != null || TypeScriptWireParameterObject.DefaultContentType(operation.RequestBody, includeJson: false) != null)
         {
             // *HeaderParams интерфейс не имеет index-signature, а Options["headers"]
             // требует индексированный тип. Делаем `as Options["headers"]`-cast.
@@ -377,7 +309,9 @@ public sealed class KyClientAstBuilder : AstBuilderBase
             var bodyOptionName = operation.RequestBody.IsJson ? "json" : "body";
             // Для form/binary body нужно соответствие типу Options["body"]
             // (BodyInit). Узкий interface не подходит — кастуем через unknown.
-            var bodyExpression = operation.RequestBody.IsJson
+            ExpressionNode bodyExpression = TypeScriptRawBody.IsText(operation.RequestBody) || TypeScriptRawBody.IsBinary(operation.RequestBody)
+                ? TypeScriptNativePayload.Encode(operation.RequestBody, sources.BodySource)
+                : operation.RequestBody.IsJson
                 ? sources.BodySource
                 : (ExpressionNode)new CastExpressionNode(
                     BuildOptionType("body"),
@@ -475,7 +409,8 @@ public sealed class KyClientAstBuilder : AstBuilderBase
         {
             var statusCode = int.Parse(response.StatusCode);
             var isSuccessful = statusCode >= 200 && statusCode < 300;
-            var body = BuildResponseBody(operation, response, responseData);
+            var body = TypeScriptResponseMedia.SelectBody(operation, response,
+                variant => BuildResponseBody(operation, variant, responseData));
 
             var returnObject = new CastExpressionNode(
                 Simple(resultTypeName),
@@ -524,11 +459,8 @@ public sealed class KyClientAstBuilder : AstBuilderBase
             return Id("undefined");
         if (!_validation.IsEnabled || !Validation.ValidationTypes.IsValidatable(response.Type!))
             return responseData;
-        if (response.Type is IrModelReference modelRef)
-            return _validation.ValidateNamed($"{modelRef.ModelName}Schema", responseData);
-        return _validation.ValidateNamed(
-            Validation.ClientResponseSchemas.ResultSchemaName(_namingConverter, operation.MethodName, response.StatusCode),
-            responseData);
+        var schema = Validation.ClientResponseSchemas.SchemaName(_namingConverter, operation, response);
+        return TypeScriptClientValidation.Response(_validation, operation, schema, responseData, Member(Id("response"), "status"));
     }
 
     private string BuildSchemaImportPath(string modelName, FileOrganization fileOrganization)

@@ -338,12 +338,12 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
     };
 
     /// <summary>
-    /// Создаёт исходный файл модели.
+    /// Creates the model source with explicit constraints and any requested defaults.
     /// </summary>
-    /// <param name="model">Модель для генерации.</param>
-    /// <param name="importPath">Необязательное переопределение пути импорта.</param>
-    /// <param name="fileOrganization">Организация генерируемых файлов.</param>
-    /// <returns>Исходный файл модели.</returns>
+    /// <param name="model">The declared model.</param>
+    /// <param name="importPath">An optional path override for imports.</param>
+    /// <param name="fileOrganization">The generated directory layout.</param>
+    /// <returns>The complete source tree.</returns>
     public SourceFileNode BuildSourceFile(IrModel model, string? importPath = null, FileOrganization? fileOrganization = null)
     {
 
@@ -352,17 +352,13 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         var imports = BuildImports(dependencies, importPath, fileOrganization, FileCategory.Models, model.Name);
         
         var declarations = new List<DeclarationNode> { BuildModelDeclaration(model) };
-        var constraintsDecl = BuildConstraintsDeclaration(model);
-        if (constraintsDecl != null)
-            declarations.Add(constraintsDecl);
-        
-        if (_options?.GenerateDefaultValues == true)
-        {
-            var defaults = TypeScriptDefaultValues.Build($"{model.Name}DefaultValues",
-                model.Properties.Where(p => p.Constraints?.DefaultValue != null)
-                    .Select(p => (p.Name, System.Text.Json.JsonSerializer.SerializeToElement(p.Constraints!.DefaultValue))));
-            if (defaults != null) declarations.Add(defaults);
-        }
+        var exactDocument = _options?.ExactJsonNumbers == true ? DocumentContext : null;
+        TypeScriptConstraints.AddMetadata(declarations, model.Name,
+            model.Properties.Select(p => new TypeScriptConstraints.Field(p.Name, p.Type, p.Constraints)),
+            _options?.GenerateDefaultValues == true, exactDocument);
+        TypeScriptConstraints.AddMetadata(declarations, model.Name + "Root",
+            [new("value", model.ScalarType ?? new IrModelReference { ModelName = model.Name }, model.Constraints)],
+            _options?.GenerateDefaultValues == true, exactDocument);
 
         var exports = declarations.Select(d => new ExportNode(d, ExportKind.Named)).ToImmutableList();
 
@@ -382,6 +378,9 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
     /// <returns>The interface or composed model type alias.</returns>
     private DeclarationNode BuildModelDeclaration(IrModel model)
     {
+        if (ZodJsonValue.Enabled(_options) && ZodJsonValue.IsUnconstrained(model))
+            return new TypeAliasDeclarationNode(new IdentifierNode(model.Name), new SimpleTypeNode(new("ValioJsonValue")),
+                string.IsNullOrWhiteSpace(model.Description) ? null : new CommentNode(model.Description, CommentKind.JSDoc));
         if (model.ScalarType is { } scalar)
             return new TypeAliasDeclarationNode(new IdentifierNode(model.Name), BuildType(scalar),
                 string.IsNullOrWhiteSpace(model.Description) ? null : new CommentNode(model.Description, CommentKind.JSDoc));
@@ -401,29 +400,9 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             string.IsNullOrWhiteSpace(model.Description) ? null : new CommentNode(model.Description, CommentKind.JSDoc));
     }
 
-    /// <summary>
-    /// Строит VariableDeclarationNode с const объектом метаданных валидации для Zod схем.
-    /// Возвращает null если нет свойств с constraints.
-    /// </summary>
-    private VariableDeclarationNode? BuildConstraintsDeclaration(IrModel model)
-    {
-        // Shared with the params builder so model and params constants can't drift (see TypeScriptConstraints).
-        var entries = model.Properties
-            .Where(p => p.Constraints != null)
-            .Select(p => (p.Name, Constraints: p.Constraints!));
-        return TypeScriptConstraints.BuildConstraintsObject(
-            $"{model.Name}Constraints",
-            entries,
-            TypeScriptDoc.Block(
-                $"Validation constraints for {model.Name} properties (lengths, ranges, patterns).",
-                ("constant", "")));
-    }
-
-    /// <summary>
-    /// Создаёт объявление интерфейса из модели.
-    /// </summary>
-    /// <param name="model">Модель для генерации.</param>
-    /// <returns>Объявление интерфейса.</returns>
+    /// <summary>Builds a model interface including inherited properties and any permitted dynamic keys.</summary>
+    /// <param name="model">The declared object model.</param>
+    /// <returns>The generated interface.</returns>
     public InterfaceDeclarationNode BuildInterface(IrModel model)
     {
         var name = new IdentifierNode(model.Name);
@@ -442,13 +421,15 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                 : BuildProperty(property)).ToList<DeclarationNode>();
 
         var baseTypes = ImmutableList<TypeNode>.Empty;
+        if (ZodJsonValue.Enabled(_options) && model.OriginalSchema?.AdditionalPropertiesAllowed == true)
+            baseTypes = baseTypes.Add(new GenericTypeNode(new("Record"),
+                [new SimpleTypeNode(new("string")), new SimpleTypeNode(new("unknown"))]));
         if (model.Composition?.Kind == IrCompositionKind.AllOf && model.Composition.Types.Count > 0)
         {
             // AllOf в TypeScript - это intersection типов
-            baseTypes = model.Composition.Types
+            baseTypes = baseTypes.AddRange(model.Composition.Types
                 .Where(t => t is IrModelReference)
-                .Select(t => BuildType(t))
-                .ToImmutableList();
+                .Select(t => BuildType(t)));
         }
         
         return new InterfaceDeclarationNode(
@@ -848,12 +829,14 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         };
     }
     
-    /// <summary>Собирает ссылки из объявления и пересечений наследуемых свойств.</summary>
-    /// <param name="model">Проверяемая модель.</param>
-    /// <returns>Имена моделей, на которые есть ссылки.</returns>
+    /// <summary>Collects named dependencies from aliases, members and inherited intersections.</summary>
+    /// <param name="model">The declared TypeScript model.</param>
+    /// <returns>The referenced model names.</returns>
     private IReadOnlyList<string> ExtractDependencies(IrModel model)
     {
         var dependencies = new HashSet<string>();
+        if (model.ScalarType is { } scalar)
+            ExtractDependenciesFromType(scalar, dependencies);
         
         var inherited = CollectInheritedProperties(model);
         foreach (var property in model.Properties)
@@ -1091,11 +1074,10 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
 
     /// <summary>Identifies Axios operations whose response body can be read as JSON text.</summary>
     /// <param name="operation">The endpoint contract.</param>
-    /// <returns>Whether a JSON decoder is needed and the adapter does not expect binary data.</returns>
+    /// <returns>Whether a response can reach the JSON fallback, including errors on binary operations.</returns>
     private static bool HasExactAxiosResponse(IrOperation operation) =>
         operation.Responses.Any(response => response.Type != null)
-        && !operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
-        && !operation.Responses.Any(Axios.Ast.Builders.AxiosAstBuilder.IsBinarySuccessResponse);
+        && !operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Resolves the configured Axios default without allowing an exported name to shadow generated parameters.
@@ -1121,10 +1103,16 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
     }
 
     /// <summary>
-    /// Превращает сконфигурированный путь в TS import specifier: нормализует разделители и
-    /// убирает завершающее расширение <c>.ts</c>/<c>.tsx</c> (specifier'ы в TS пишутся без него).
+    /// Turns a configured path into a TypeScript import specifier: normalises separators and strips a trailing
+    /// <c>.ts</c>/<c>.tsx</c> extension (TypeScript specifiers are written without it).
     /// </summary>
-    private static string NormalizeModuleSpecifier(string path)
+    /// <remarks>
+    /// Shared by every option that imports a user-provided module (the custom axios instance, the TanStack Query
+    /// result-unwrap function) so they all emit the same specifier for the same configured path.
+    /// </remarks>
+    /// <param name="path">The configured module path, e.g. <c>@shared/api/api-mutator.ts</c>.</param>
+    /// <returns>The import specifier, e.g. <c>@shared/api/api-mutator</c>.</returns>
+    internal static string NormalizeModuleSpecifier(string path)
     {
         var specifier = path.Trim().Replace('\\', '/');
         if (specifier.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase))
@@ -1187,10 +1175,10 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         return result;
     }
 
-    /// <summary>
-    /// Общие импорты endpoint-файла (axios/fetch): типы params/results и схемы валидации
-    /// выбранной библиотеки. Транспорт-специфичные импорты добавляются вызывающим.
-    /// </summary>
+    /// <summary>Collects operation types, validation schemas and optional diagnostics shared by Axios and Fetch.</summary>
+    /// <param name="result">The imports collected for this operation.</param>
+    /// <param name="operation">The operation whose schemas and types are used.</param>
+    /// <param name="fileOrganization">The generated directory layout.</param>
     private void AddCommonEndpointImports(
         List<ImportNode> result,
         IrOperation operation,
@@ -1219,12 +1207,14 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         }
 
         AddValidationSchemaImports(result, operation, fileOrganization);
+        result.AddRange(TypeScriptClientValidation.Imports(_validation, fileOrganization, operation,
+            TypeScriptResponseParsing.Enabled(operation, _options)));
     }
 
-    /// <summary>Добавляет импорты валидации, необходимые генерируемому клиенту операции.</summary>
-    /// <param name="result">Список импортов для дополнения.</param>
-    /// <param name="operation">Операция, входные данные и ответы которой проверяются.</param>
-    /// <param name="fileOrganization">Настроенные пути выходных файлов.</param>
+    /// <summary>Imports the request and response validators used by the generated HTTP client.</summary>
+    /// <param name="result">The client module's imports.</param>
+    /// <param name="operation">The endpoint whose inputs and outputs need validation.</param>
+    /// <param name="fileOrganization">The generated directory layout.</param>
     private void AddValidationSchemaImports(
         List<ImportNode> result,
         IrOperation operation,
@@ -1239,12 +1229,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         var modelsPath = fileOrganization?.ModelsPath ?? "models";
         var hasParams = operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0;
 
-        // Params: единообразно для всех библиотек импортируем именованные схемы из {op}.params.schema.ts.
-        var paramsSchemaImports = new List<IdentifierNode>();
-        if (operation.PathParameters.Count > 0)
-            paramsSchemaImports.Add(new IdentifierNode($"{opName}RouteParamsSchema"));
-        if (operation.QueryParameters.Count > 0)
-            paramsSchemaImports.Add(new IdentifierNode($"{opName}QueryParamsSchema"));
+        var paramsSchemaImports = TypeScriptParamsSchemasAstBuilder.SchemaNames(operation, opName);
 
         if (paramsSchemaImports.Count > 0)
         {
@@ -1420,19 +1405,16 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         var paramsSource = new Axios.Models.AxiosConfigParamsSource(routeSource, querySource, bodySource, headersSource);
         var axiosBuilder = new Axios.Ast.Builders.AxiosAstBuilder(DocumentContext, _namingConverter, BuildType);
         var formArrays = operation.QueryParameters.Where(TypeScriptQueryString.IsFormArray).ToArray();
-        var axiosOperation = operation;
+        var wireQueryParameters = operation.QueryParameters;
         ExpressionNode? requestUrl = null;
         if (formArrays.Length > 0)
         {
             requestUrl = TypeScriptQueryString.AppendQueryToUrl(new IrOperation(operation) { QueryParameters = formArrays },
                 axiosBuilder.BuildUrlWithSource(operation, routeSource), querySource, ctx.QueryMayBeUndefined, statements);
-            axiosOperation = new IrOperation(operation)
-            {
-                QueryParameters = operation.QueryParameters.Where(parameter => !TypeScriptQueryString.IsFormArray(parameter)).ToArray()
-            };
+            wireQueryParameters = operation.QueryParameters.Where(parameter => !TypeScriptQueryString.IsFormArray(parameter)).ToArray();
         }
-        var configNode = axiosBuilder.BuildAxiosConfigWithParams(axiosOperation, paramsSource,
-            _options?.ExactJsonNumbers == true, requestUrl);
+        var configNode = axiosBuilder.BuildAxiosConfigWithParams(operation, paramsSource,
+            _options?.ExactJsonNumbers == true, requestUrl, wireQueryParameters);
 
         // Используем unknown — не добавляем импорт модели body, работаем с params
         var bodyTypeNode = new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true);
@@ -1442,6 +1424,8 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
 
         var useResultType = operation.Responses.Any(r => r.Type != null);
         var negotiatedResponse = TypeScriptResponseMedia.HasAlternatives(operation);
+        var binaryResponse = TypeScriptRawBody.HasBinary(operation);
+        var rawResponse = binaryResponse || TypeScriptRawBody.HasText(operation);
         var includeResponseHeaders = _options?.IncludeResponseHeaders == true;
         var parsingPolicy = TypeScriptResponseParsing.Enabled(operation, _options);
         var emitHook = parsingPolicy && _options!.EmitResponseParseErrorHook;
@@ -1490,10 +1474,10 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         if (exactJsonNumbers && operation.RequestBody is { IsJson: true })
             mergedConfigProps.Add(new PropertyAssignmentNode(new IdentifierNode("transformRequest"),
                 new ArrayLiteralExpressionNode([TypeScriptExactJson.AxiosRequestTransform()])));
-        if (negotiatedResponse || readsAxiosText)
+        if (negotiatedResponse || readsAxiosText || rawResponse)
         {
             var identityTransform = new ArrowFunctionExpressionNode([new(new IdentifierNode("data"), type: null)], Id("data"));
-            mergedConfigProps.Add(new PropertyAssignmentNode(new IdentifierNode("responseType"), Str("text")));
+            mergedConfigProps.Add(new PropertyAssignmentNode(new IdentifierNode("responseType"), Str(binaryResponse ? "arraybuffer" : "text")));
             mergedConfigProps.Add(new PropertyAssignmentNode(new IdentifierNode("transformResponse"),
                 new ArrayLiteralExpressionNode([identityTransform])));
         }
@@ -1531,7 +1515,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
 
         if (useResultType)
         {
-            if (preserveFailureMetadata || negotiatedResponse)
+            if (preserveFailureMetadata || negotiatedResponse || rawResponse)
                 statements.AddRange(TypeScriptResponseHeaders.ReadAxios(Member(Id("response"), "headers")));
             if (parsingPolicy)
                 TypeScriptResponseParsing.AddAxiosParser(operation, _options!, statements);
@@ -1541,14 +1525,28 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseStatus"),
                 initializer: Member(Id("response"), "status")));
             var responseStatusRef = Id("responseStatus");
-            if (negotiatedResponse || preserveFailureMetadata)
+            if (negotiatedResponse || preserveFailureMetadata || rawResponse)
             {
                 var contentType = new CallExpressionNode(Member(Id("Reflect"), "get"), [Id("responseHeaders"), Str("content-type")]);
                 TypeScriptResponseMedia.AddContentTypeGuards(operation, Id("response"), contentType, statements, preserveFailureMetadata);
                 var failureFallback = preserveFailureMetadata
                     ? TypeScriptResponseBody.AddFailureFallback(operation, responseStatusRef, contentType, statements)
                     : null;
-                if (readsAxiosText)
+                if (rawResponse)
+                {
+                    if (!negotiatedResponse && failureFallback == null && !readsAxiosText)
+                        statements.Add(new VariableDeclarationStatementNode(new("responseMediaType"),
+                            initializer: TypeScriptResponseMedia.NormalizeContentType(contentType)));
+                    var text = binaryResponse ? TypeScriptRawBody.AxiosText(responseBody) : responseBody;
+                    var json = readsAxiosText
+                        ? TypeScriptResponseParsing.ReadAxiosJson(text, contentType, exactJsonNumbers)
+                        : TypeScriptResponseMedia.DecodeAxiosResponse(text, exactJsonNumbers);
+                    responseBody = TypeScriptRawBody.SelectAxios(operation, responseStatusRef, responseBody, contentType, json, text);
+                    if (includeResponseHeaders && !parsingPolicy)
+                        responseBody = TypeScriptResponseBody.DecodeFailure(responseStatusRef, responseBody);
+                    responseBody = TypeScriptResponseBody.Read(operation, responseStatusRef, responseBody);
+                }
+                else if (readsAxiosText)
                 {
                     responseBody = TypeScriptResponseParsing.ReadAxiosJson(responseBody, contentType, exactJsonNumbers);
                     responseBody = TypeScriptResponseBody.Read(operation, responseStatusRef, responseBody);
@@ -1620,7 +1618,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                         new LiteralExpressionNode(true, LiteralKind.Boolean))
                 }.ToImmutableList()), includeResponseHeaders)));
             if (parsingPolicy)
-                TypeScriptResponseParsing.WrapResult(statements, bodyStart, includeResponseHeaders);
+                TypeScriptResponseParsing.WrapResult(statements, bodyStart, includeResponseHeaders, _validation.DetailedValidation);
         }
         else if (operationReturnType is not SimpleTypeNode { Name.Name: "void" })
         {
@@ -1635,9 +1633,9 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             {
                 var successResponse = operation.Responses.FirstOrDefault(r =>
                     int.TryParse(r.StatusCode, out var code) && code >= 200 && code < 300);
-                if (successResponse?.Type is IrModelReference responseModelRef)
+                if (successResponse?.Type is { } successType && ValidationTypes.IsValidatable(successType))
                 {
-                    var parseCall = CreateParseCall($"{responseModelRef.ModelName}Schema",
+                    var parseCall = CreateParseCall(ClientResponseSchemas.SchemaName(_namingConverter, operation, successResponse),
                         new IdentifierExpressionNode(new IdentifierNode("responseData")));
                     statements.Add(new VariableDeclarationStatementNode(
                         new IdentifierNode("parsedResponse"),
@@ -1690,14 +1688,9 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         if (!_validation.IsEnabled || !ValidationTypes.IsValidatable(type))
             return dataRef;
 
-        if (ValidationTypes.NeedsConstructedSchema(type))
-            return _validation.ValidateNamed(ResultSchemaName(operation.MethodName, response.StatusCode), dataRef);
-
-        return _validation.Validate(type, dataRef);
+        var schema = ClientResponseSchemas.SchemaName(_namingConverter, operation, response);
+        return TypeScriptClientValidation.Response(_validation, operation, schema, dataRef, Id("responseStatus"));
     }
-
-    private string ResultSchemaName(string operationName, string statusCode)
-        => TypeScriptResultsAstBuilder.ResultVariantName(_namingConverter, operationName, statusCode) + "Schema";
 
     /// <summary>
     /// Типы, которые КЛИЕНТ строит inline (тело запроса). Ответы используют именованные/вынесенные схемы.

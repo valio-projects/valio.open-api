@@ -1,0 +1,342 @@
+using static ValidationChecks;
+using System.ComponentModel.DataAnnotations;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Generated.Contracts;
+
+using var handler = new ValidationHandler();
+using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.invalid") };
+var defaults = new TransportApi(http);
+var client = new TransportApi(http)
+{
+    ValidationOptions = new ApiValidationOptions("request.query.page", "request.headers.Authorization", "request.headers.Cookie",
+        "request.headers[\"X-Trace\"]", "request.body.apiKey", "response.body.items[1].quantity", "response.body.map[*]",
+        "response.body.items[0][\"route.name\"]")
+};
+var batch = new Batch
+{
+    Items = [new Line { Route = "a", Quantity = -345678, State = (State)86543 }, null!],
+    Map = [],
+    ApiKey = -123456
+};
+
+var rejected = await Reject(() => client.Submit(null!, 987654, "private-auth\r", "private-cookie\n", 234567, batch));
+if (rejected.Operation != "submitBatch" || rejected.Stage != "request" || rejected.Code != "INVALID_REQUEST" || rejected.StatusCode != 0 ||
+    rejected.Issues.Count != 10 || rejected.InnerException != null || handler.Calls != 0)
+    throw new Exception("Input validation failed to collect independent issues before dispatch.");
+Issue(rejected, "request.path.id", "REQUIRED");
+var page = Issue(rejected, "request.query.page", "MAXIMUM");
+if (page.Limit != 100 || page.GetValue() is not 987654 || page.Expected != "integer" || page.Actual != "integer")
+    throw new Exception("Selected scalar or numeric constraint was lost.");
+Issue(rejected, "request.headers.Authorization", "INVALID_HEADER");
+Issue(rejected, "request.headers.Cookie", "INVALID_HEADER");
+Issue(rejected, "request.headers[\"X-Trace\"]", "MAXIMUM");
+if (Issue(rejected, "request.body.items[0][\"route.name\"]", "MIN_LENGTH").Length != 1)
+    throw new Exception("Length projection did not preserve the wire field.");
+Issue(rejected, "request.body.items[0].quantity", "MINIMUM");
+Issue(rejected, "request.body.items[0].state", "ENUM");
+Issue(rejected, "request.body.items[1]", "REQUIRED");
+Issue(rejected, "request.body.apiKey", "MINIMUM");
+if (rejected.Issues.Where(item => item != page).Any(item => item.GetValue() != null) ||
+    rejected.Issues.Any(item => item.Path.StartsWith("request.headers") && item.Length != null))
+    throw new Exception("An unselected, protected or header value was retained.");
+var redacted = await Reject(() => defaults.SubmitWithResponse("x", 987654, "private-auth", "private-cookie", 1, null!));
+if (Issue(redacted, "request.query.page", "MAXIMUM").GetValue() != null || handler.Calls != 0)
+    throw new Exception("The default client disclosed a scalar or sent an invalid request.");
+Issue(redacted, "request.body", "REQUIRED");
+Issue(await Reject(() => client.InvalidHeader("private-bad")), "request.headers[\"Bad Header\"]", "INVALID_HEADER");
+Issue(await Reject(() => client.Send("x", double.NaN, null, true, null, null, null, null, null, null, null, null, null)),
+    "request.query.ratio", "NON_FINITE");
+
+batch.Items = [new Line { Route = "ok", State = State.InProgress, Quantity = 10 }];
+batch.ApiKey = 2;
+handler.Payload = """
+    {"items":[{"route.name":false,"quantity":"private-value","state":"private-enum","memo":null},
+              {"route.name":"ok","quantity":-345678,"state":"in_progress"}],
+     "map":{"private-dynamic-key":"private-value"},"apiKey":-123456}
+    """;
+var invalid = await Reject(() => client.Submit("private-id", 1, "private-auth", "private-cookie", 1, batch));
+if (handler.Calls != 1 || invalid.Stage != "response" || invalid.Code != "INVALID_RESPONSE" || invalid.StatusCode != 201 || invalid.Issues.Count != 7 ||
+    invalid.Issues.Any(issue => issue.Stage != "response" || issue.Operation != "submitBatch" || issue.StatusCode != 201))
+    throw new Exception("Invalid response context.");
+if (Issue(invalid, "response.body.items[0][\"route.name\"]", "TYPE_MISMATCH").Actual != "boolean" ||
+    Issue(invalid, "response.body.items[0][\"route.name\"]", "TYPE_MISMATCH").GetValue() is not false ||
+    Issue(invalid, "response.body.items[0].quantity", "TYPE_MISMATCH").Expected != "integer" ||
+    Issue(invalid, "response.body.items[1].quantity", "MINIMUM").GetValue() is not -345678 ||
+    Issue(invalid, "response.body.items[1].memo", "REQUIRED").Actual != "missing")
+    throw new Exception("The original JSON type, selected value or required nullable member was lost.");
+Issue(invalid, "response.body.items[0].state", "ENUM");
+Issue(invalid, "response.body.map[*]", "TYPE_MISMATCH");
+Issue(invalid, "response.body.apiKey", "MINIMUM");
+handler.Status = HttpStatusCode.Conflict;
+var conflict = await Reject(() => client.SubmitWithResponse("x", 1, "private-auth", "private-cookie", 1, batch));
+if (conflict.StatusCode != 409 || conflict.Issues.Count != 7 || handler.Calls != 2)
+    throw new Exception("Status-specific metadata validation failed.");
+try
+{
+    await client.Submit("private-id", 1, "private-auth", "private-cookie", 1, batch);
+    throw new Exception("Conflict unexpectedly succeeded.");
+}
+catch (ApiException error) when (error.Content is null && error.ReasonPhrase is null &&
+    error.RequestUri is null && error.StatusCode == HttpStatusCode.Conflict)
+{
+}
+
+handler.Status = HttpStatusCode.Created;
+handler.Payload = new string('x', 513);
+Issue(await Reject(() => client.SubmitWithResponse("x", 1, "private-auth", "private-cookie", 1, batch)),
+    "response.body", "BODY_TOO_LARGE");
+handler.Payload = "{\"private-dynamic-key\":";
+Issue(await Reject(() => client.Submit("x", 1, "private-auth", "private-cookie", 1, batch)),
+    "response.body", "INVALID_JSON");
+handler.Payload = "";
+Issue(await Reject(() => client.Submit("x", 1, "private-auth", "private-cookie", 1, batch)),
+    "response.body", "REQUIRED");
+handler.Status = HttpStatusCode.OK;
+if (await client.ReadOptional() != null)
+    throw new Exception("An optional empty result was replaced by a value.");
+var empty = await client.ReadOptionalWithResponse();
+if (empty.HasBody || empty.TryGetBody<int>(out _))
+    throw new Exception("An empty optional response was reported as a confirmed integer.");
+handler.Payload = "0";
+var zero = await client.ReadOptionalWithResponse();
+if (!zero.HasBody || !zero.TryGetBody<int>(out var value) || value != 0)
+    throw new Exception("An explicit JSON zero was lost.");
+handler.Payload = "\"42\"";
+#if QUOTED_NUMBERS
+if (await client.ReadOptional() != 42 || !(await client.ReadOptionalWithResponse()).TryGetBody<int>(out var parsed) || parsed != 42)
+    throw new Exception("Detailed validation lost a quoted integer.");
+#else
+Issue(await Reject(() => client.ReadOptional()), "response.body", "TYPE_MISMATCH");
+Issue(await Reject(() => client.ReadOptionalWithResponse()), "response.body", "TYPE_MISMATCH");
+#endif
+handler.Status = HttpStatusCode.Created;
+handler.Payload = JsonSerializer.Serialize(batch);
+handler.IncludeReceipt = false;
+Issue(await Reject(() => client.Submit("x", 1, "private-auth", "private-cookie", 1, batch)),
+    "response.headers[\"X-Receipt\"]", "REQUIRED");
+Issue(await Reject(() => client.SubmitWithResponse("x", 1, "private-auth", "private-cookie", 1, batch)),
+    "response.headers[\"X-Receipt\"]", "REQUIRED");
+handler.IncludeReceipt = true;
+var valid = await client.Submit("x", 1, "private-auth", "private-cookie", 1, batch);
+var metadata = await client.SubmitWithResponse("x", 1, "private-auth", "private-cookie", 1, batch);
+if (valid.Items.Single().Route != "ok" || metadata.Body?.Items.Single().Quantity != 10)
+    throw new Exception("Valid payload was lost.");
+if (valid.Items.Single().PreviousState != null || valid.Items.Single().Memo != null)
+    throw new Exception("An optional enum or required nullable member lost its null value.");
+handler.Payload = """
+    {"items":[{"route.name":"ok","quantity":10,"state":null,"previousState":"private-enum","memo":null}],
+     "map":{},"apiKey":2}
+    """;
+var invalidStates = await Reject(() => client.Submit("x", 1, "private-auth", "private-cookie", 1, batch));
+Issue(invalidStates, "response.body.items[0].state", "REQUIRED");
+Issue(invalidStates, "response.body.items[0].previousState", "ENUM");
+batch.Items = new Line[80];
+if ((await Reject(() => client.Submit("x", 1, "private-auth", "private-cookie", 1, batch))).Issues.Count != 64)
+    throw new Exception("The issue bound was not enforced.");
+
+handler.Status = HttpStatusCode.OK;
+handler.Payload = """{"id":42,"snapshot":{"private-key":[1,true,{"nested":"private-value"}]}}""";
+IWebProfileClient profiles = new WebProfileClient(http);
+var before = handler.Calls;
+var request = new WebProfile { Id = 42 };
+Issue(await Reject(() => profiles.Save(request)), "request.body.snapshot", "REQUIRED");
+using (var document = JsonDocument.Parse(handler.Payload))
+    request.Snapshot = document.RootElement;
+Issue(await Reject(() => profiles.Save(request)), "request.body.snapshot", "INVALID_JSON");
+if (handler.Calls != before)
+    throw new Exception("The client sent invalid external JSON.");
+request = JsonSerializer.Deserialize<WebProfile>(handler.Payload)!;
+WebProfile profile = await profiles.Save(request);
+if (profile.Id != 42 || profile.Snapshot.GetProperty("private-key")[2].GetProperty("nested").GetString() != "private-value" ||
+    !global::System.Text.Json.JsonElement.DeepEquals(profile.Snapshot, handler.SentSnapshot))
+    throw new Exception("An external JSON value was lost while validating a generated model.");
+handler.Payload = """{"snapshot":{"private-key":"private-value"}}""";
+Issue(await Reject(() => profiles.Save(request)), "response.body.id", "REQUIRED");
+
+before = handler.Calls;
+Issue(await Reject(() => client.NullableRawText(null)), "request.body", "REQUIRED");
+if (handler.Calls != before)
+    throw new Exception("A null raw request was dispatched as empty text.");
+if (await client.EchoState(State.InProgress) != State.InProgress ||
+    (await client.EchoStateWithResponse(State.InProgress)).Body != State.InProgress)
+    throw new Exception("The text response lost the declared enum wire name.");
+
+var form = new WireForm { Memo = "🛰a", Cost = 9007199254740993.1m, Ids = [0, uint.MaxValue] };
+if (form.Note != null || form.Page != null || form.Flag != null ||
+    JsonSerializer.SerializeToElement(form).EnumerateObject().Count() != 3 ||
+    TransportApi.PostFormRules.query_ratio[0].GetDefault<double>() != 0 ||
+    !TransportApi.PostFormRules.query_bytes[0].HasDefault ||
+    TransportApi.PostFormRules.query_bytes[0].DefaultJson != "null" ||
+    TransportApi.PostFormRules.path_parts[0].HasDefault ||
+    TransportApi.PostFormRules.headers_trace[0].DefaultJson != "false" ||
+    TransportApi.PostFormRules.headers_trace[0].WireName != "X-Trace" ||
+    TransportApi.PostFormRules.ResponseHeader2[0].MediaType != "application/json" ||
+    TransportApi.PostFormRules.ResponseHeader2[0].StatusCode != "200" ||
+    TransportApi.PostFormRules.RequestBody[0].GetDefault<WireForm>()?.Memo != "🛰" ||
+    TransportApi.PostFormRules.path_parts[0].UniqueItems != false ||
+    TransportApi.PostFormRules.SuccessBody[0].MinProperties != 1 ||
+    TransportApi.PostFormRules.SuccessBody[2].MultipleOf != 0.1m)
+    throw new Exception("A wire rule, default or omission changed.");
+if (!Equals(WireForm.MemoConstants.Format, "local-code") || !Equals(WireForm.NoteConstants.DefaultValue, "") ||
+    !Equals(WireForm.CostConstants.Max, 9007199254740993.1m) || !Equals(WireForm.FlagConstants.DefaultValue, false) ||
+    !Equals(WireForm.PageConstants.DefaultValue, 0) || !Equals(WireForm.IdsConstants.MaxItems, 2))
+    throw new Exception("A named constraint changed value or type.");
+var context = new ValidationContext(form) { MemberName = "Memo" };
+if (!Validator.TryValidateProperty(form.Memo, context, null) || Validator.TryValidateProperty("abc", context, null))
+    throw new Exception("Data annotations used UTF-16 length or required a full regex match.");
+before = handler.Calls;
+var invalidForm = await Reject(() => client.PostForm([], 0.31, null, null,
+    new WireForm { Memo = "🛰aa", Cost = 0, Ids = [7, 7] }));
+Issue(invalidForm, "request.path.parts", "MIN_ITEMS");
+Issue(invalidForm, "request.query.ratio", "MULTIPLE_OF");
+Issue(invalidForm, "request.body.cost", "EXCLUSIVE_MINIMUM");
+Issue(invalidForm, "request.body.ids", "UNIQUE_ITEMS");
+if (Issue(invalidForm, "request.body.memo", "MAX_LENGTH").Length != 3 || handler.Calls != before)
+    throw new Exception("The form was dispatched or string length used code units.");
+var tooLarge = await Reject(() => client.PostForm(["a"], 0.30000000000000004, null, null,
+    new WireForm { Memo = "a", Cost = 9007199254740993.11m, Ids = [1, 2, 3] }));
+Issue(tooLarge, "request.query.ratio", "MULTIPLE_OF");
+Issue(tooLarge, "request.body.memo", "PATTERN");
+Issue(tooLarge, "request.body.cost", "MAXIMUM");
+Issue(tooLarge, "request.body.cost", "MULTIPLE_OF");
+Issue(tooLarge, "request.body.ids", "MAX_ITEMS");
+
+handler.Payload = """{"values":[0.1,0.2]}""";
+handler.Quota = "3";
+var exact = await client.PostForm(["a/b", "b"], 0.3, [0xfb, 0xff], null, form);
+if (exact["values"][1] != 0.2m || handler.FormBody != "memo=%F0%9F%9B%B0a&cost=9007199254740993.1&ids=0&ids=4294967295" ||
+    handler.FormUri != "/forms/a%2Fb,b?ratio=0.3&bytes=%2B%2F8%3D" || handler.Trace is not null)
+    throw new Exception("A form, route, query or optional request header was encoded incorrectly.");
+form.Note = "";
+form.Flag = false;
+form.Page = 0;
+var confirmation = await client.PostFormWithResponse(["a"], null, null, false, form);
+if (confirmation.Body?["values"][0] != 0.1m || handler.FormBody?.EndsWith("&note=&flag=false&page=0") != true ||
+    handler.Trace != "false" || handler.FormUri != "/forms/a")
+    throw new Exception("Explicit false, zero or empty text was lost, or an omitted default was sent.");
+handler.Quota = "4";
+var quota = await Reject(() => client.PostForm(["a"], null, null, null, form));
+Issue(quota, "response.headers[\"X-Quota\"]", "EXCLUSIVE_MAXIMUM");
+handler.Quota = "private-header";
+Issue(await Reject(() => client.PostFormWithResponse(["a"], null, null, null, form)),
+    "response.headers[\"X-Quota\"]", "TYPE_MISMATCH");
+handler.Quota = "0";
+handler.Parts = ["2, 3", "2"];
+Issue(await Reject(() => client.PostFormWithResponse(["a"], null, null, null, form)),
+    "response.headers[\"X-Parts\"]", "UNIQUE_ITEMS");
+handler.Parts = ["1", "3"];
+handler.JsonHeader = "[1,4]";
+Issue(await Reject(() => client.PostForm(["a"], null, null, null, form)),
+    "response.headers[\"X-Json\"][1]", "EXCLUSIVE_MAXIMUM");
+handler.JsonHeader = "[1,3]";
+handler.Payload = """{"private-1":[1,1.0],"private-2":[0.11]}""";
+var collection = await Reject(() => client.PostForm(["a"], null, null, null, form));
+Issue(collection, "response.body", "MAX_PROPERTIES");
+Issue(collection, "response.body[*]", "UNIQUE_ITEMS");
+Issue(collection, "response.body[*][0]", "MULTIPLE_OF");
+handler.Payload = """{"private-1":[1.00000000000000000000000000001]}""";
+Issue(await Reject(() => client.PostFormWithResponse(["a"], null, null, null, form)),
+    "response.body[*][0]", "PRECISION");
+handler.Payload = "{}";
+Issue(await Reject(() => client.PostForm(["a"], null, null, null, form)), "response.body", "MIN_PROPERTIES");
+
+/// <summary>Verifies structured diagnostics without sending a network request.</summary>
+internal static class ValidationChecks
+{
+    /// <summary>Finds one expected failure by its precise absolute path.</summary>
+    /// <param name="error">The reported validation exception.</param>
+    /// <param name="path">The declared path.</param>
+    /// <param name="code">The expected rule.</param>
+    /// <returns>The matching issue.</returns>
+    internal static ApiValidationIssue Issue(ApiValidationException error, string path, string code) =>
+        error.Issues.Single(issue => issue.Path == path && issue.Code == code);
+
+    /// <summary>Asserts that both exception formatting and public issue properties are safe to log.</summary>
+    /// <param name="invoke">The invalid client call.</param>
+    /// <returns>The checked exception.</returns>
+    /// <exception cref="Exception">The call succeeded or a rejected value was disclosed.</exception>
+    internal static async Task<ApiValidationException> Reject(Func<Task> invoke)
+    {
+        try
+        {
+            await invoke();
+            throw new Exception("Invalid call was accepted.");
+        }
+        catch (ApiValidationException error)
+        {
+            var logged = error.ToString() + JsonSerializer.Serialize(error.Issues) + string.Join(" ", error.Issues);
+            string[] secrets = ["private-", "987654", "234567", "345678", "123456", "86543"];
+            if (error.InnerException != null || secrets.Any(logged.Contains))
+                throw new Exception("Rejected data leaked through a validation diagnostic.");
+            return error;
+        }
+    }
+}
+
+/// <summary>Counts dispatches and supplies deterministic payloads without network traffic.</summary>
+internal sealed class ValidationHandler : HttpMessageHandler
+{
+    /// <summary>Number of calls reaching the transport.</summary>
+    internal int Calls;
+    /// <summary>HTTP status for the next response.</summary>
+    internal HttpStatusCode Status = HttpStatusCode.Created;
+    /// <summary>Raw JSON or malformed input for the next response.</summary>
+    internal string Payload = "";
+    /// <summary>Whether to include the required response header.</summary>
+    internal bool IncludeReceipt = true;
+    /// <summary>Captures an opaque JSON value from the outbound profile request.</summary>
+    internal global::System.Text.Json.JsonElement SentSnapshot;
+    /// <summary>Raw URL-encoded fields observed by the stub.</summary>
+    internal string? FormBody;
+    /// <summary>Escaped path and query for the most recent form submission.</summary>
+    internal string? FormUri;
+    /// <summary>Optional outgoing header from that submission.</summary>
+    internal string? Trace;
+    /// <summary>Response header value for typed numeric checks.</summary>
+    internal string? Quota;
+    /// <summary>Repeated response header values for array checks.</summary>
+    internal string[]? Parts;
+    /// <summary>A response header using a JSON content declaration.</summary>
+    internal string? JsonHeader;
+
+    /// <inheritdoc/>
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        Calls++;
+        if (request.RequestUri?.AbsolutePath == "/EchoState")
+        {
+            if (await request.Content!.ReadAsStringAsync(cancellationToken) != "in_progress")
+                throw new Exception("The text request lost the declared enum wire name.");
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("in_progress", Encoding.UTF8, "text/plain") };
+        }
+        if (request.RequestUri?.AbsolutePath.StartsWith("/forms/") == true)
+        {
+            if (request.Content?.Headers.ContentType?.MediaType != "application/x-www-form-urlencoded")
+                throw new Exception("The form media type changed.");
+            FormBody = await request.Content.ReadAsStringAsync(cancellationToken);
+            FormUri = request.RequestUri.PathAndQuery;
+            Trace = request.Headers.TryGetValues("X-Trace", out var trace) ? trace.Single() : null;
+        }
+        if (request.RequestUri?.AbsolutePath == "/profile")
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            SentSnapshot = body.RootElement.GetProperty("snapshot").Clone();
+        }
+        var response = new HttpResponseMessage(Status)
+        {
+            ReasonPhrase = "private-reason",
+            Content = new StringContent(Payload, Encoding.UTF8, "application/json")
+        };
+        if (IncludeReceipt)
+            response.Headers.Add("x-receipt", "private-header");
+        if (Quota is not null)
+            response.Headers.TryAddWithoutValidation("x-quota", Quota);
+        if (Parts is not null)
+            response.Headers.TryAddWithoutValidation("x-parts", Parts);
+        if (JsonHeader is not null)
+            response.Headers.TryAddWithoutValidation("x-json", JsonHeader);
+        return response;
+    }
+}

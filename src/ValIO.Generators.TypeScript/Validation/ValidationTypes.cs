@@ -1,5 +1,6 @@
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
+using ValIO.Generators.TypeScript.Ast.Builders;
 
 namespace ValIO.Generators.TypeScript.Validation;
 
@@ -17,12 +18,13 @@ internal static class ValidationTypes
         => Core(type) is not IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Any or IrPrimitiveKind.Void };
 
     /// <summary>
-    /// Требует ли тип ВЫНЕСЕНИЯ в именованную схему (например в <c>{op}.results.schemas.ts</c>):
-    /// всё, что строит выражение схемы (union/array/nullable-ref/...) — кроме голой ссылки на модель,
-    /// которая уже именована (<c>{Model}Schema</c>).
+    /// Determines whether the generated operation needs a schema in addition to the model reference.
     /// </summary>
+    /// <param name="type">The response, body or parameter schema at its use site.</param>
+    /// <returns>True when the model alone cannot express this validation contract.</returns>
     public static bool NeedsConstructedSchema(IrType type)
-        => IsValidatable(type) && type is not IrModelReference;
+        => IsValidatable(type) && (type is not IrModelReference
+            || type.Constraints is { } rules && TypeScriptConstraints.HasAnyConstraint(rules));
 
     /// <summary>
     /// Собирает имена model-схем (<c>{Model}Schema</c>), на которые ссылается тип — рекурсивно по

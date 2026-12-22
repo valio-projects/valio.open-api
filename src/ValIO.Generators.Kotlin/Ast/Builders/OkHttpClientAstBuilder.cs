@@ -152,7 +152,7 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
         }
 
         // Pick the first 2xx response as success.
-        var successResponse = op.Responses.FirstOrDefault(r => r.StatusCode.StartsWith("2", StringComparison.Ordinal));
+        var successResponse = op.Responses.FirstOrDefault(r => r.StatusCode.StartsWith('2'));
         TypeNode returnType;
         string? responseModelName = null;
         string? responseModelNameForList = null;
@@ -172,7 +172,12 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
             isVoidReturn = true;
         }
 
-        var body = BuildMethodBody(op, responseModelName, responseModelNameForList, isVoidReturn, isBinaryReturn);
+        var jsonResponse = successResponse?.ContentTypes.Any(media =>
+            media.Equals("application/json", StringComparison.OrdinalIgnoreCase) ||
+            media.EndsWith("+json", StringComparison.OrdinalIgnoreCase)) == true;
+        var response = BuildResponse(methodName, responseModelName, responseModelNameForList,
+            isVoidReturn, isBinaryReturn, jsonResponse ? returnType : null);
+        var body = BuildMethodBody(op, response);
 
         return new KotlinFunctionDeclarationNode(
             new IdentifierNode(methodName),
@@ -203,13 +208,9 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
 
     /// <summary>Builds a structured OkHttp request and decodes its response inside the cancellation-aware call.</summary>
     /// <param name="op">The source operation.</param>
-    /// <param name="responseModelName">The direct response model name.</param>
-    /// <param name="responseModelNameForList">The response collection element model name.</param>
-    /// <param name="isVoidReturn">Whether the operation has no response payload.</param>
-    /// <param name="isBinaryReturn">Whether to return response bytes.</param>
+    /// <param name="response">The validated response reader inside the resource scope.</param>
     /// <returns>The coroutine context expression with its nested response lambda.</returns>
-    private ExpressionNode BuildMethodBody(IrOperation op, string? responseModelName, string? responseModelNameForList,
-        bool isVoidReturn, bool isBinaryReturn)
+    private KotlinTrailingLambdaCallNode BuildMethodBody(IrOperation op, BlockNode response)
     {
         var route = OpenApiPathExpressionBuilder.Build(op, parameter =>
             Ref(KotlinReservedNames.Avoid(namingConverter.ToCamelCase(parameter.Name))));
@@ -266,24 +267,26 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
         statements.Add(Let("request", Call(Member(requestBuilder, "build"))));
 
         var execute = Call(Ref(KotlinCancellableCallAstBuilder.MethodName), Ref("request"));
-        var use = new KotlinTrailingLambdaCallNode(Call(Member(execute, "use")),
-            BuildResponse(responseModelName, responseModelNameForList, isVoidReturn, isBinaryReturn), new("response"));
+        var use = new KotlinTrailingLambdaCallNode(Call(Member(execute, "use")), response, new("response"));
         statements.Add(Statement(use));
         return new KotlinTrailingLambdaCallNode(Call(Ref("withContext"), Member(Ref("Dispatchers"), "IO")),
             new BlockNode(statements));
     }
 
     /// <summary>Checks the response and turns the received payload into the declared value.</summary>
+    /// <param name="operation">The method identifier used instead of the server-provided reason phrase.</param>
     /// <param name="model">The direct response model, if present.</param>
     /// <param name="listModel">The response list element model, if present.</param>
     /// <param name="isVoidReturn">Whether completion itself is the result.</param>
     /// <param name="isBinaryReturn">Whether the caller receives raw bytes.</param>
+    /// <param name="jsonType">The declared JSON type for scalar, nullable and generic responses.</param>
     /// <returns>The statements and result inside the resource scope.</returns>
-    private static BlockNode BuildResponse(string? model, string? listModel, bool isVoidReturn, bool isBinaryReturn)
+    private static BlockNode BuildResponse(string operation, string? model, string? listModel, bool isVoidReturn,
+        bool isBinaryReturn, TypeNode? jsonType)
     {
         var response = Ref("response");
         var failure = new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "isSuccessful"));
-        var message = new InterpolatedStringExpressionNode([Text("HTTP "), Member(response, "code"), Text(": "), Member(response, "message")]);
+        var message = new InterpolatedStringExpressionNode([Text($"{operation}: HTTP "), Member(response, "code")]);
         var statements = new List<StatementNode>
         {
             new IfStatementNode(failure, new BlockNode([Statement(Call(Ref("error"), message))])),
@@ -300,17 +303,30 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
         }
         else
         {
-            var raw = Coalesce(Call(Member(responseBody, "string", safe: true)), Call(Ref("error"), Text("Empty body")));
-            if (model is null && listModel is null)
+            statements.Add(Let("raw", Call(Member(responseBody, "string", safe: true))));
+            var raw = Ref("raw");
+            statements.Add(new IfStatementNode(new BinaryExpressionNode(raw, BinaryOperator.Equal, Null()),
+                new BlockNode([Statement(Call(Ref("error"), Text($"{operation}: Missing response body.")))])));
+            if (model is null && listModel is null && jsonType is null)
             {
                 statements.Add(Statement(raw));
             }
             else
             {
-                statements.Add(Let("raw", raw));
-                ExpressionNode codec = model is not null ? Serializer(model) :
-                    Call(Ref("kotlinx.serialization.builtins.ListSerializer"), Serializer(listModel!));
-                statements.Add(Statement(Call(Member(Ref("json"), "decodeFromString"), codec, Ref("raw"))));
+                statements.Add(new IfStatementNode(Call(Member(raw, "isBlank")),
+                    new BlockNode([Statement(Call(Ref("error"), Text($"{operation}: Empty JSON response body.")))])));
+                var reader = Member(Ref("json"), "decodeFromString");
+                var decode = jsonType is NullableTypeNode || model is null && listModel is null
+                    ? new CallExpressionNode(reader, [raw], genericTypeArgument: jsonType)
+                    : Call(reader, model is not null ? Serializer(model) :
+                        Call(Ref("kotlinx.serialization.builtins.ListSerializer"), Serializer(listModel!)), raw);
+                // Serialization exceptions can quote the source JSON. Keep transport and cancellation failures intact.
+                statements.Add(new TryCatchStatementNode(new BlockNode([Statement(decode)]), [
+                    new CatchClauseNode(new BlockNode([
+                        new ThrowStatementNode(Call(Ref("kotlinx.serialization.SerializationException"),
+                            Text($"{operation}: Invalid JSON response body.")))
+                    ]), new SimpleTypeNode(new IdentifierNode("IllegalArgumentException")), new IdentifierNode("_"))
+                ]));
             }
         }
         return new BlockNode(statements);

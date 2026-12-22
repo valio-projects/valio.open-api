@@ -92,6 +92,30 @@ public class FSharpPipelineTests
         clientFile.Content.Should().Contain("client.Execute");
     }
 
+    /// <summary>Checks each required reference separately and keeps the original parameter names in errors.</summary>
+    /// <returns>The asynchronous pipeline assertion.</returns>
+    [Test]
+    public async Task RequiredReferencesAreCheckedBeforeRequestConstruction()
+    {
+        var doc = await OpenApiFixture.LoadAsync("Transport/wire-parameter-names.json");
+        var ctx = await _harness.RunAsync(doc);
+        var source = ctx.GeneratedFiles.Single(file => file.RelativePath.EndsWith("WireClient.fs", StringComparison.Ordinal)).Content;
+        var guards = source[..source.IndexOf("let req = RestRequest(", StringComparison.Ordinal)];
+        guards.Should().Contain("ArgumentNullException(\"client\"")
+            .And.Contain("ArgumentNullException(\"item-id\"")
+            .And.Contain("ArgumentNullException(\"UserId\"")
+            .And.Contain("ArgumentNullException(\"X-Request-ID\"")
+            .And.NotContain("ArgumentNullException(\"Paging.Offset\"")
+            .And.NotContain("ArgumentNullException(\"Filter.By\"")
+            .And.NotContain("ArgumentNullException(\"X-Trace-ID\"");
+        source.Should().Contain("if not response.IsSuccessStatusCode then")
+            .And.Contain("if response.ErrorException <> null then")
+            .And.Contain("if not response.IsSuccessful then")
+            .And.Contain("getWidget could not deserialize the response body.")
+            .And.NotContain("{response.Content}")
+            .And.NotContain(", response.ErrorException,");
+    }
+
     [Test]
     public async Task GeneratorRegistry_FindsFSharpByAliases()
     {

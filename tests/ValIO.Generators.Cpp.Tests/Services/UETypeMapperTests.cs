@@ -25,6 +25,9 @@ public class UETypeMapperTests
 
     private static IrPrimitiveType Prim(IrPrimitiveKind k) => new() { PrimitiveKind = k };
 
+    /// <summary>Verifies the concrete reflected storage for each scalar schema.</summary>
+    /// <param name="kind">The primitive in the source contract.</param>
+    /// <param name="expected">The generated field type.</param>
     [TestCase(IrPrimitiveKind.String,   "FString")]
     [TestCase(IrPrimitiveKind.Integer,  "int32")]
     [TestCase(IrPrimitiveKind.Long,     "int64")]
@@ -34,7 +37,8 @@ public class UETypeMapperTests
     [TestCase(IrPrimitiveKind.DateTime, "FString")]
     [TestCase(IrPrimitiveKind.Time,     "FString")]
     [TestCase(IrPrimitiveKind.Uuid,     "FGuid")]
-    [TestCase(IrPrimitiveKind.Any,      "FString")]
+    [TestCase(IrPrimitiveKind.Any,      "FValIOJsonValue")]
+    [TestCase(IrPrimitiveKind.Null,     "FValIOJsonValue")]
     [TestCase(IrPrimitiveKind.Void,     "void")]
     public void Primitives_MapToUeBuiltin(IrPrimitiveKind kind, string expected)
     {
@@ -107,28 +111,31 @@ public class UETypeMapperTests
         ((SimpleTypeNode)_sut.MapType(t)).Name.Name.Should().Be("bool");
     }
 
+    /// <summary>A union must preserve an integer even if the first alternative is text.</summary>
     [Test]
-    public void Union_FallsBackToFirstType()
+    public void Union_PreservesAllAlternatives()
     {
         var t = new IrUnionType { Types = [Prim(IrPrimitiveKind.String), Prim(IrPrimitiveKind.Integer)] };
-        ((SimpleTypeNode)_sut.MapType(t)).Name.Name.Should().Be("FString");
+        ((SimpleTypeNode)_sut.MapType(t)).Name.Name.Should().Be("FValIOJsonValue");
     }
 
+    /// <summary>A composition without a concrete branch must retain its raw representation.</summary>
     [Test]
-    public void Union_Empty_FallsBackToFString()
+    public void Union_Empty_PreservesRawValue()
     {
         var t = new IrUnionType { Types = Array.Empty<IrType>() };
-        ((SimpleTypeNode)_sut.MapType(t)).Name.Name.Should().Be("FString");
+        ((SimpleTypeNode)_sut.MapType(t)).Name.Name.Should().Be("FValIOJsonValue");
     }
 
+    /// <summary>An inline intersection cannot drop all properties supplied by its second model.</summary>
     [Test]
-    public void Intersection_FallsBackToFirstType()
+    public void Intersection_PreservesBothModels()
     {
         var t = new IrIntersectionType
         {
             Types = [new IrModelReference { ModelName = "Animal" }, new IrModelReference { ModelName = "Furry" }]
         };
-        ((SimpleTypeNode)_sut.MapType(t)).Name.Name.Should().Be("FAnimal");
+        ((SimpleTypeNode)_sut.MapType(t)).Name.Name.Should().Be("FValIOJsonValue");
     }
 
     /// <summary>Verifies reference behavior against the constructor's finalized declaration indexes.</summary>

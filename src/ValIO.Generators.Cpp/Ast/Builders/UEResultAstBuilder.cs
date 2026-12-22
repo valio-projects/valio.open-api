@@ -5,6 +5,7 @@ using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Types;
+using ValIO.Core.IR.Utilities;
 using ValIO.Generators.Cpp.Ast.Nodes;
 using ValIO.Generators.Cpp.Ast.Nodes.UE;
 using ValIO.Generators.Cpp.Ast.Nodes.UE.Specifiers;
@@ -43,8 +44,10 @@ public sealed class UEResultAstBuilder : AstBuilderBase
     /// <param name="operation">The operation contract to emit.</param>
     /// <param name="clientName">The owning client's generated name.</param>
     /// <returns>The generated Unreal header AST.</returns>
+    /// <exception cref="NotSupportedException">A payload cannot be represented by an Unreal property.</exception>
     public CppHeaderFileNode Build(IrOperation operation, string clientName)
     {
+        operation = _typeMapper.ResolveOperation(operation);
         var enumNames = EnumNames;
         var resultName = _naming.ResultStructName(operation.MethodName);
         // File name uses the ORIGINAL (pre-affix) method name so the emitted file/include doesn't change with affixes.
@@ -53,22 +56,22 @@ public sealed class UEResultAstBuilder : AstBuilderBase
 
         var fields = new List<UPropertyFieldNode>();
 
-        // StatusCode — всегда присутствует
+        var requiresJsonValue = false;
         fields.Add(new UPropertyFieldNode(
             name: new IdentifierNode("StatusCode"),
             type: new SimpleTypeNode(new IdentifierNode("int32"), isPrimitive: true),
             specifiers: UPropertySpecifiers.ResultField(category),
             defaultValue: new LiteralExpressionNode(0, LiteralKind.Number),
-            documentation: new CommentNode("@brief HTTP status code.\n@details Use IsSuccess() to check if 2xx.", CommentKind.MultiLine)));
+            documentation: new CommentNode("@brief HTTP status code.\n@details IsSuccess() also checks transport completion.", CommentKind.MultiLine)));
 
-        // Response — всегда присутствует (сырой ответ)
+        // Raw transport metadata is available even when DTO decoding failed.
         fields.Add(new UPropertyFieldNode(
             name: new IdentifierNode("Response"),
             type: new SimpleTypeNode(new IdentifierNode("FValIOResponse")),
             specifiers: UPropertySpecifiers.ResultField(category),
             documentation: new CommentNode("@brief Raw HTTP response.\n@details Contains StatusCode, headers, body.", CommentKind.MultiLine)));
 
-        // SuccessBody — присутствует если есть 2xx ответ с телом
+        // The success payload can be absent, explicitly null or populated.
         var successResponse = FindSuccessResponse(operation);
         if (successResponse?.Type != null)
         {
@@ -76,14 +79,17 @@ public sealed class UEResultAstBuilder : AstBuilderBase
                 name: new IdentifierNode("SuccessBody"),
                 type: _typeMapper.MapType(successResponse.Type),
                 specifiers: UPropertySpecifiers.ResultField(category),
+                defaultValue: _typeMapper.BuildDefaultValue(successResponse.Type),
                 documentation: new CommentNode(
-                    $"@brief Success response body.\n@details Valid when StatusCode is 2xx ({successResponse.StatusCode}).",
+                    $"@brief Success response body.\n@details Check IsSuccess() and the body-bearing status ({successResponse.StatusCode}) before use.",
                     CommentKind.MultiLine)));
+            requiresJsonValue |= AddPresence(fields, category, "SuccessBody", successResponse.Type);
         }
 
-        // Body per status code — для каждого не-успешного ответа из схемы
-        var nonSuccessResponses = GetNonSuccessResponses(operation);
-        foreach (var r in nonSuccessResponses)
+        // Distinct success payloads and every declared error use their own reflected slots.
+        var otherResponses = operation.Responses.Where(response => !response.StatusCode.StartsWith('2') ||
+            response.Type != null && ResponseField(operation, response) != "SuccessBody").ToArray();
+        foreach (var r in otherResponses)
         {
             var fieldName = _naming.ResultBodyFieldName(r.StatusCode);
             var bodyType = r.Type != null ? _typeMapper.MapType(r.Type) : new SimpleTypeNode(new IdentifierNode("FString"));
@@ -91,16 +97,27 @@ public sealed class UEResultAstBuilder : AstBuilderBase
                 name: new IdentifierNode(fieldName),
                 type: bodyType,
                 specifiers: UPropertySpecifiers.ResultField(category),
+                defaultValue: r.Type is null ? null : _typeMapper.BuildDefaultValue(r.Type),
                 documentation: new CommentNode(
-                    $"@brief Error response body.\n@details Valid when StatusCode is {r.StatusCode}.{(string.IsNullOrWhiteSpace(r.Description) ? "" : $" {r.Description}")}",
+                    $"@brief Response body for {r.StatusCode}.\n@details Valid when StatusCode is {r.StatusCode}.{(string.IsNullOrWhiteSpace(r.Description) ? "" : $" {r.Description}")}",
                     CommentKind.MultiLine)));
+            if (r.Type is { } type)
+                requiresJsonValue |= AddPresence(fields, category, fieldName, type);
         }
 
-        // IsSuccess() inline метод
+        fields.Add(new UPropertyFieldNode(
+            name: new IdentifierNode("ValidationError"),
+            type: new SimpleTypeNode(new IdentifierNode("FString")),
+            specifiers: UPropertySpecifiers.ResultField(category),
+            documentation: new CommentNode(
+                "@brief Schema path and failed check, without the offending value. Empty when validation passed.",
+                CommentKind.MultiLine)));
+
+        // The runtime response owns the success predicate.
         var isSuccessMethod = new CppFreeFunctionNode(
             name: new IdentifierNode("IsSuccess"),
             returnType: new SimpleTypeNode(new IdentifierNode("bool"), isPrimitive: true),
-            isDeclarationOnly: false); // будет отрендерен inline
+            isDeclarationOnly: false);
 
         var structNode = new UStructDeclarationNode(
             name: new IdentifierNode(resultName),
@@ -112,31 +129,26 @@ public sealed class UEResultAstBuilder : AstBuilderBase
         var includes = new List<CppIncludeDirectiveNode>();
         if (_options.AddUnrealEngineIncludesInHeaders)
             includes.Add(new("CoreMinimal.h"));
-        includes.Add(new(_options.ValIOResponseIncludePath)); // Result использует FValIOResponse — всегда нужен
+        includes.Add(new(_options.ValIOResponseIncludePath));
+        if (requiresJsonValue)
+            includes.Add(new("Serialization/ValIOJsonValue.h"));
 
-        // Result в Public/Endpoints/{OpId}/, Models/Enums в Public/Models, Public/Enums
-        if (successResponse?.Type is IrModelReference successModelRef)
+        // Container element types and nullable wrappers need their declarations before UHT sees the field.
+        var referenced = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (successResponse?.Type is { } successType)
+            CppTypeReferenceCollector.CollectOriginalNames(successType, referenced);
+        foreach (var response in otherResponses)
+            if (response.Type is { } otherType)
+                CppTypeReferenceCollector.CollectOriginalNames(otherType, referenced);
+        foreach (var (name, original) in referenced)
         {
-            // enum/model classification uses the affixed name; the include PATH uses the ORIGINAL name.
-            var path = enumNames.Contains(successModelRef.ModelName)
-                ? _naming.EnumIncludePathFromEndpoint(successModelRef.OriginalModelName)
-                : _naming.ModelIncludePathFromEndpoint(successModelRef.OriginalModelName);
+            var path = enumNames.Contains(name)
+                ? _naming.EnumIncludePathFromEndpoint(original)
+                : _naming.ModelIncludePathFromEndpoint(original);
             includes.Add(new CppIncludeDirectiveNode(path));
         }
 
-        foreach (var r in nonSuccessResponses)
-        {
-            if (r.Type is IrModelReference modelRef)
-            {
-                // enum/model classification uses the affixed name; the include PATH uses the ORIGINAL name.
-                var path = enumNames.Contains(modelRef.ModelName)
-                    ? _naming.EnumIncludePathFromEndpoint(modelRef.OriginalModelName)
-                    : _naming.ModelIncludePathFromEndpoint(modelRef.OriginalModelName);
-                includes.Add(new CppIncludeDirectiveNode(path));
-            }
-        }
-
-        // .generated.h должен быть всегда последним (требование UHT)
+        // UHT requires the generated header to be the final include.
         includes.Add(new CppIncludeDirectiveNode(fileName.Replace(".h", _options.GeneratedHeaderSuffix)));
 
         return new CppHeaderFileNode(
@@ -146,26 +158,73 @@ public sealed class UEResultAstBuilder : AstBuilderBase
             declarations: new AstNode[] { structNode });
     }
 
-    /// <summary>
-    /// Определяет есть ли успешный тип ответа (для SuccessBody)
-    /// </summary>
+    /// <summary>Exposes the decoded payload state without requiring a sentinel value in the native field.</summary>
+    /// <param name="fields">The result struct's reflected fields.</param>
+    /// <param name="category">The Blueprint category used by the payload.</param>
+    /// <param name="name">The native field holding decoded data.</param>
+    /// <param name="type">The response schema including optional and nullable wrappers.</param>
+    /// <returns>Whether a reflected field needs the plugin JSON value header.</returns>
+    /// <exception cref="NotSupportedException">The generated presence field exceeds Unreal's naming limits.</exception>
+    private static bool AddPresence(List<UPropertyFieldNode> fields, string category, string name, IrType type)
+    {
+        var presence = UETypeMapper.PresenceName(name, type, required: true);
+        if (presence is null)
+            return UETypeMapper.RequiresJsonValueHeader(type);
+        fields.Add(new UPropertyFieldNode(
+            name: new IdentifierNode(presence),
+            type: new SimpleTypeNode(new("EValIOFieldPresence")),
+            specifiers: new UPropertySpecifiers
+            {
+                Transient = true, BlueprintReadOnly = true, Category = category,
+                Meta = new Dictionary<string, string> { ["DisplayName"] = $"{name} Presence", ["DisplayAfter"] = name }
+            },
+            defaultValue: new MemberAccessExpressionNode(new IdentifierExpressionNode(new("EValIOFieldPresence")),
+                new("Missing"), useScopeOperator: true),
+            documentation: new CommentNode($"@brief Presence of {name} after successful decoding.", CommentKind.MultiLine)));
+        return true;
+    }
+
+    /// <summary>Determines whether an operation declares a successful response with a payload.</summary>
+    /// <param name="operation">The normalized operation contract.</param>
+    /// <returns>True when the generated result includes a success field.</returns>
     public bool HasSuccessBody(IrOperation operation)
     {
         return FindSuccessResponse(operation)?.Type != null;
     }
 
-    /// <summary>
-    /// Находит первый 2xx ответ с телом
-    /// </summary>
+    /// <summary>Keeps the original success slot for compatible response declarations with status-specific guards.</summary>
+    /// <param name="operation">The normalized operation contract.</param>
+    /// <param name="response">The exact or range response to decode.</param>
+    /// <returns>The reflected field that can retain this status's payload and presence state.</returns>
+    internal string ResponseField(IrOperation operation, IrResponse response)
+    {
+        if (response.StatusCode.StartsWith('2') && response.Type is { } actual &&
+            FindSuccessResponse(operation)?.Type is { } primary &&
+            CompatiblePayload(primary, actual))
+            return "SuccessBody";
+        return _naming.ResultBodyFieldName(response.StatusCode);
+    }
+
+    /// <summary>Determines whether two representations can share one reflected result slot.</summary>
+    /// <param name="primary">The schema used to declare the field.</param>
+    /// <param name="actual">The schema selected for this status and media type.</param>
+    /// <returns>True when the same value and presence layout can retain both payloads.</returns>
+    internal static bool CompatiblePayload(IrType primary, IrType actual) =>
+        primary.Equals(actual) || IrTypeComparer.AreSemanticallyEqual(primary.WithConstraints(null),
+            actual.WithConstraints(null), ignorePresence: false);
+
+    /// <summary>Finds the response providing the existing success field's type.</summary>
+    /// <param name="operation">The normalized operation contract.</param>
+    /// <returns>The first 2xx response with a payload, or null.</returns>
     private static IrResponse? FindSuccessResponse(IrOperation operation)
     {
         return operation.Responses.FirstOrDefault(r =>
             r.StatusCode.StartsWith('2') && r.Type != null);
     }
 
-    /// <summary>
-    /// Возвращает все не-успешные ответы (4xx, 5xx, default)
-    /// </summary>
+    /// <summary>Collects declared non-success response bodies in schema order.</summary>
+    /// <param name="operation">The normalized operation contract.</param>
+    /// <returns>Non-2xx declarations including ranges and the default response.</returns>
     public static IReadOnlyList<IrResponse> GetNonSuccessResponses(IrOperation operation)
     {
         return operation.Responses

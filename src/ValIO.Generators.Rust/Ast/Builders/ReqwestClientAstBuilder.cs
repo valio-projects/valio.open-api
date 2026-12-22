@@ -151,21 +151,29 @@ public sealed class ReqwestClientAstBuilder(INamingConverter namingConverter, Ru
         if (op.RequestBody is not null)
             statements.Add(Assign(req, Call(Member(req, "json"), new RustBorrowNode(Ref("body")))));
 
-        var sent = new RustTryNode(new AwaitExpressionNode(Call(Member(req, "send"))));
-        var checkedStatus = new RustTryNode(Call(Member(sent, "error_for_status")));
+        var send = new AwaitExpressionNode(Call(Member(req, "send")));
+        statements.Add(new RustLetNode(new("response"), TryWithoutUrl(send), null, false));
+
+        var checkedStatus = TryWithoutUrl(Call(Member(Ref("response"), "error_for_status")));
         if (isVoidReturn)
         {
             statements.Add(new ExpressionStatementNode(checkedStatus));
             return (new BlockNode(statements), Call(Ref("Ok"), new RustTupleNode([])));
         }
 
-        statements.Add(new RustLetNode(new("resp"), checkedStatus, null, false));
-        var decode = new RustTryNode(new AwaitExpressionNode(Call(Member(Ref("resp"), isBinaryReturn ? "bytes" : "json"))));
+        statements.Add(new RustLetNode(new("checked_response"), checkedStatus, null, false));
+        var decode = new AwaitExpressionNode(Call(Member(Ref("checked_response"), isBinaryReturn ? "bytes" : "json")));
         var resultName = isBinaryReturn ? "bytes" : "parsed";
-        statements.Add(new RustLetNode(new(resultName), decode, null, false));
+        statements.Add(new RustLetNode(new(resultName), TryWithoutUrl(decode), null, false));
         var result = Ref(resultName);
         return (new BlockNode(statements), Call(Ref("Ok"), isBinaryReturn ? Call(Member(result, "to_vec")) : result));
     }
+
+    /// <summary>Propagates the original reqwest error without its potentially sensitive request URL.</summary>
+    /// <param name="result">The fallible send, status check or payload read.</param>
+    /// <returns>A try expression that strips the URL before returning an error to the caller.</returns>
+    private static RustTryNode TryWithoutUrl(ExpressionNode result) =>
+        new(Call(Member(result, "map_err"), Member(Ref("reqwest::Error"), "without_url", scope: true)));
 
     /// <summary>Assigns a value to a mutable binding.</summary>
     /// <param name="target">The binding being changed.</param>

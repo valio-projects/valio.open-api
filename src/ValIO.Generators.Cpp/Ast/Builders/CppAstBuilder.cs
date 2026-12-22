@@ -11,6 +11,8 @@ public sealed class CppAstBuilder : AstBuilderBase
 {
     /// <summary>Maps declaration references using the shared indexes.</summary>
     private readonly UETypeMapper _typeMapper;
+    /// <summary>Shares the module's constants and reflected accessors across all generated files.</summary>
+    private readonly UEContractRulesAstBuilder _rulesBuilder;
     /// <summary>Builds model header contracts.</summary>
     private readonly UEModelAstBuilder _modelBuilder;
     /// <summary>Builds enum headers without document-specific state.</summary>
@@ -26,11 +28,23 @@ public sealed class CppAstBuilder : AstBuilderBase
     /// <param name="options">The Unreal generation options.</param>
     /// <param name="documentContext">The shared declaration indexes.</param>
     /// <exception cref="ArgumentNullException">Either dependency is null.</exception>
-    public CppAstBuilder(CppGenerationOptions options, IrDocumentContext documentContext) : base(documentContext)
+    public CppAstBuilder(CppGenerationOptions options, IrDocumentContext documentContext)
+        : this(options, documentContext, true, true) { }
+
+    /// <summary>Creates a generation plan for the enabled pipeline stages.</summary>
+    /// <param name="options">The C++ generation options.</param>
+    /// <param name="documentContext">The shared finalized declaration index.</param>
+    /// <param name="models">Whether the pipeline exports models.</param>
+    /// <param name="clients">Whether the pipeline exports HTTP operations.</param>
+    /// <exception cref="ArgumentNullException">The options or document context is missing.</exception>
+    internal CppAstBuilder(CppGenerationOptions options, IrDocumentContext documentContext, bool models, bool clients)
+        : base(documentContext)
     {
         ArgumentNullException.ThrowIfNull(options);
         var naming = new UENamingConvention();
         _typeMapper = new UETypeMapper(naming, documentContext);
+        _typeMapper.Rules = new UEContractRules(_typeMapper, options, models, clients);
+        _rulesBuilder = new UEContractRulesAstBuilder(_typeMapper, naming, options);
 
         _modelBuilder = new UEModelAstBuilder(_typeMapper, naming, options, documentContext);
         _enumBuilder = new UEEnumAstBuilder(naming, options);
@@ -97,8 +111,14 @@ public sealed class CppAstBuilder : AstBuilderBase
             }
         }
 
+        foreach (var file in BuildRules())
+            result.Files.Add(file.Key, file.Value);
         return result;
     }
+
+    /// <summary>Builds named schema metadata and its Blueprint accessors independently of endpoint rendering.</summary>
+    /// <returns>Module-relative native and reflected sources, empty when the contract has no rules.</returns>
+    public IReadOnlyDictionary<string, Core.Ast.Nodes.AstNode> BuildRules() => _rulesBuilder.Build();
 
     // ===================================================================
     // Гранулярные методы: по одному файлу/сущности — используются

@@ -33,6 +33,8 @@ public class ZodSchemaRenderer : AstBuilderBase
     private readonly string _uuidFormat;
     /// <summary>Whether generated schemas decode lossless numeric tokens.</summary>
     private readonly bool _exactJsonNumbers;
+    /// <summary>Whether free-form JSON must be checked and preserved verbatim.</summary>
+    private readonly bool _detailedValidation;
 
     /// <summary>Creates a renderer bound to one finalized document context.</summary>
     /// <param name="documentContext">The shared immutable declaration indexes.</param>
@@ -43,6 +45,7 @@ public class ZodSchemaRenderer : AstBuilderBase
     /// <param name="modelsPath">The configured model output directory.</param>
     /// <param name="uuidFormat">The selected UUID validation mode.</param>
     /// <param name="exactJsonNumbers">Whether the profile preserves exact JSON numbers.</param>
+    /// <param name="detailedValidation">Whether to preserve open JSON values and enforce required untyped fields.</param>
     /// <exception cref="ArgumentNullException">A required dependency is null.</exception>
     public ZodSchemaRenderer(
         IrDocumentContext documentContext,
@@ -52,7 +55,8 @@ public class ZodSchemaRenderer : AstBuilderBase
         string zodVersion = "zod3",
         string modelsPath = "models",
         string? uuidFormat = null,
-        bool exactJsonNumbers = false)
+        bool exactJsonNumbers = false,
+        bool detailedValidation = false)
         : base(documentContext)
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
@@ -62,6 +66,7 @@ public class ZodSchemaRenderer : AstBuilderBase
         _modelsPath = string.IsNullOrWhiteSpace(modelsPath) ? "models" : modelsPath;
         _uuidFormat = TypeScriptOptionIds.UuidFormat.Resolve(uuidFormat);
         _exactJsonNumbers = exactJsonNumbers;
+        _detailedValidation = detailedValidation;
     }
 
     /// <summary>Gets whether this profile validates UUIDs with the shared regular expression.</summary>
@@ -94,11 +99,15 @@ public class ZodSchemaRenderer : AstBuilderBase
             : BuildModelImportPathFromSchema(currentFileName, schemasPath, modelFileName);
         imports.Add(new ImportNode([new(model.Name)], modelImport, isTypeOnly: true));
 
-        var builder = new ZodAstBuilder(DocumentContext, _namingConverter, _typeBuilder, _useBigInt, _uuidFormat, _exactJsonNumbers);
+        var builder = new ZodAstBuilder(DocumentContext, _namingConverter, _typeBuilder, _useBigInt, _uuidFormat, _exactJsonNumbers,
+            _detailedValidation);
         var schema = builder.BuildZodSchemaFromIrModel(model);
         var constraintsName = model.Name + "Constraints";
         if (TypeScriptIdentifierUsage.References(schema, constraintsName))
             imports.Add(new ImportNode([new(constraintsName)], modelImport));
+        var rootConstraints = model.Name + "RootConstraints";
+        if (TypeScriptIdentifierUsage.References(schema, rootConstraints))
+            imports.Add(new ImportNode([new(rootConstraints)], modelImport));
         if (UsesUuidRegex && UuidFormatSupport.ModelUsesUuid(model))
         {
             var formats = TypeScriptOptionIds.UuidFormat.ConstFileName;
@@ -199,9 +208,14 @@ public class ZodSchemaRenderer : AstBuilderBase
         return new SourceFileNode(imports: imports, declarations: [declaration], fileDocumentation: header);
     }
 
+    /// <summary>Collects the Zod imports of aliases, object members and compositions.</summary>
+    /// <param name="model">The declared model, including named collection aliases.</param>
+    /// <returns>Distinct referenced schema names without self references.</returns>
     private IReadOnlyList<string> ExtractDependencies(IrModel model)
     {
         var dependencies = new HashSet<string>();
+        if (model.ScalarType is { } scalar)
+            ExtractDependenciesFromIrType(scalar, dependencies, model.Name);
         
         foreach (var property in model.Properties)
         {

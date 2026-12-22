@@ -78,24 +78,27 @@ public class AxiosAstBuilder : AstBuilderBase
     public AxiosConfigNode BuildAxiosConfigWithParams(
         IrOperation operation,
         AxiosConfigParamsSource paramsSource,
-        bool exactJsonNumbers = false) => BuildAxiosConfigWithParams(operation, paramsSource, exactJsonNumbers, null);
+        bool exactJsonNumbers = false) =>
+        BuildAxiosConfigWithParams(operation, paramsSource, exactJsonNumbers, null, operation.QueryParameters);
 
     /// <summary>Builds Axios configuration with an optional URL containing encoded form-style arrays.</summary>
-    /// <param name="operation">The operation whose request is generated.</param>
+    /// <param name="operation">The original operation that defines the shape and presence of parameter groups.</param>
     /// <param name="paramsSource">The expressions for route, query, body, and header values.</param>
     /// <param name="exactJsonNumbers">Whether exact numeric DTO values require conversion to wire text.</param>
     /// <param name="requestUrl">The URL with form arrays already serialized, when available.</param>
+    /// <param name="wireQueryParameters">The query parameters still to be serialized by Axios.</param>
     /// <returns>An Axios configuration AST node preserving OpenAPI wire names.</returns>
     internal AxiosConfigNode BuildAxiosConfigWithParams(
         IrOperation operation,
         AxiosConfigParamsSource paramsSource,
         bool exactJsonNumbers,
-        ExpressionNode? requestUrl)
+        ExpressionNode? requestUrl,
+        IReadOnlyList<IrParameter> wireQueryParameters)
     {
         var method = _httpBuilder.BuildHttpMethod(operation.HttpMethod);
         var url = requestUrl ?? BuildUrlWithSource(operation, paramsSource.RouteParamsSource);
 
-        var queryParameters = operation.QueryParameters
+        var queryParameters = wireQueryParameters
             .Select(p => _httpBuilder.BuildQueryParameter(p, _typeBuilder))
             .ToImmutableList();
 
@@ -119,12 +122,12 @@ public class AxiosAstBuilder : AstBuilderBase
 
         var parameterModel = TypeScriptParameterModel.Create(operation);
 
-        if (paramsSource.QueryParamsSource != null && operation.QueryParameters.Count > 0)
+        if (paramsSource.QueryParamsSource != null && wireQueryParameters.Count > 0)
         {
             properties.Add(new PropertyAssignmentNode(
                 new IdentifierNode("params"),
                 TypeScriptWireParameterObject.BuildFromSource(
-                    operation.QueryParameters,
+                    wireQueryParameters,
                     paramsSource.QueryParamsSource,
                     parameterModel.QueryMayBeUndefined,
                     omitUndefinedValues: true,
@@ -153,14 +156,14 @@ public class AxiosAstBuilder : AstBuilderBase
         {
             properties.Add(new PropertyAssignmentNode(
                 new IdentifierNode("data"),
-                paramsSource.BodySource));
+                TypeScriptRawBody.EncodeAxios(operation.RequestBody, paramsSource.BodySource)));
         }
 
-        if (operation.Responses.Any(IsBinarySuccessResponse))
+        if (TypeScriptRawBody.HasBinary(operation))
         {
             properties.Add(new PropertyAssignmentNode(
                 new IdentifierNode("responseType"),
-                new LiteralExpressionNode("blob", LiteralKind.String)));
+                new LiteralExpressionNode("arraybuffer", LiteralKind.String)));
         }
 
         return new AxiosConfigNode(
@@ -174,9 +177,9 @@ public class AxiosAstBuilder : AstBuilderBase
 
     /// <summary>Identifies when the generated request needs to merge operation headers with caller options.</summary>
     /// <param name="operation">The operation whose request headers are generated.</param>
-    /// <returns>Whether there are declared headers or a form URL-encoded content type.</returns>
+    /// <returns>Whether there are declared headers or an explicit non-JSON content type.</returns>
     internal static bool HasOperationHeaders(IrOperation operation) =>
-        operation.HeaderParameters.Count > 0 || operation.RequestBody is { IsFormUrlEncoded: true };
+        operation.HeaderParameters.Count > 0 || TypeScriptWireParameterObject.DefaultContentType(operation.RequestBody, includeJson: false) != null;
 
     /// <summary>Determines whether a successful response returns binary data.</summary>
     /// <param name="response">The documented HTTP response.</param>
@@ -280,12 +283,10 @@ public class AxiosAstBuilder : AstBuilderBase
             properties: properties.ToImmutableList());
     }
     
-    /// <summary>
-    /// Строит URL выражение с использованием routeParamsSource
-    /// </summary>
-    /// <summary>
-    /// Строит выражение URL (литерал или template) с подстановкой route-параметров.
-    /// </summary>
+    /// <summary>Builds a URL with component-encoded route values from the supplied parameter source.</summary>
+    /// <param name="operation">The operation whose literal path and placeholders are preserved.</param>
+    /// <param name="routeParamsSource">The original or validated route parameter object, if supplied.</param>
+    /// <returns>A literal or template URL with individually encoded substituted values.</returns>
     public ExpressionNode BuildUrlWithSource(IrOperation operation, ExpressionNode? routeParamsSource)
         // Path templating (placeholder → route access) is shared with every other transport; see
         // TypeScriptRequestPath.BuildUrl(operation, routeSource). Passing a rebound source (e.g. a validated
@@ -298,58 +299,7 @@ public class AxiosAstBuilder : AstBuilderBase
     /// </summary>
     /// <param name="operation">The operation whose path is templated.</param>
     /// <returns>A string literal or template literal URL expression.</returns>
-    private ExpressionNode BuildUrl(IrOperation operation)
-    {
-        var path = operation.Path;
-        var pathParams = operation.PathParameters;
-        
-        if (pathParams.Count == 0)
-        {
-            // No path parameters require interpolation.
-            return new LiteralExpressionNode(path, LiteralKind.String);
-        }
-        
-        // Build a template literal with path-parameter substitutions.
-        var parts = new List<TemplateLiteralPart>();
-        var currentPath = path;
-        
-        foreach (var param in pathParams)
-        {
-            // OpenAPI path parameters use {wire-name}; TypeScript reads their sanitized identifier values.
-            var paramPlaceholder = $"{{{param.OriginalName}}}";
-            // Specifications sometimes vary placeholder casing, so match without regard to case.
-            var index = currentPath.IndexOf(paramPlaceholder, StringComparison.OrdinalIgnoreCase);
-            
-            if (index >= 0)
-            {
-                // Preserve the literal path segment before the placeholder.
-                if (index > 0)
-                {
-                    parts.Add(new TemplateLiteralPart(currentPath.Substring(0, index)));
-                }
-                
-                // Insert the sanitized TypeScript value expression.
-                parts.Add(new TemplateLiteralPart(
-                    new IdentifierExpressionNode(new IdentifierNode(param.Name))));
-                
-                // Continue after the consumed wire placeholder.
-                currentPath = currentPath.Substring(index + paramPlaceholder.Length);
-            }
-        }
-        
-        // Append the remaining literal path segment.
-        if (currentPath.Length > 0)
-        {
-            parts.Add(new TemplateLiteralPart(currentPath));
-        }
-        
-        // Fall back to the original literal when no declared placeholder was matched.
-        if (parts.Count == 0)
-        {
-            return new LiteralExpressionNode(path, LiteralKind.String);
-        }
-        
-        return new TemplateLiteralExpressionNode(parts.ToImmutableList());
-    }
+    private ExpressionNode BuildUrl(IrOperation operation) => TypeScriptRequestPath.BuildUrlWithAccess(
+        operation, parameter => new IdentifierExpressionNode(new IdentifierNode(parameter.Name)));
     
 }

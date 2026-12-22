@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
@@ -109,10 +110,11 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
 
     // Выражения ---------------------------------------------------------------------
 
+    /// <inheritdoc/>
     public override string VisitLiteralExpression(LiteralExpressionNode node) => node.LiteralKind switch
     {
         LiteralKind.String => $"'{EscapeSingleQuoted(node.Value?.ToString() ?? string.Empty)}'",
-        LiteralKind.Number => node.Value?.ToString() ?? "0",
+        LiteralKind.Number => node.Value is null ? "0" : Convert.ToString(node.Value, CultureInfo.InvariantCulture)!,
         LiteralKind.Boolean => (node.Value is bool b && b) ? "true" : "false",
         LiteralKind.Null => "null",
         LiteralKind.Character => $"'{EscapeSingleQuoted(node.Value?.ToString() ?? string.Empty)}'",
@@ -209,12 +211,14 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
     public override string VisitExpressionStatement(ExpressionStatementNode node) =>
         $"{Visit(node.Expression)};";
 
+    /// <inheritdoc/>
     public override string VisitIfStatement(IfStatementNode node)
     {
         var sb = new StringBuilder();
-        sb.Append($"if ({Visit(node.Condition)}) {{\n");
+        var condition = Visit(node.Condition);
+        sb.Append("if ").Append(node.Condition is BinaryExpressionNode ? condition : $"({condition})").Append(" {\n");
         foreach (var stmt in node.ThenBlock.Statements)
-            sb.Append(Indent).Append(Visit(stmt)).Append('\n');
+            AppendStatement(sb, stmt, Indent);
         sb.Append("}");
         return sb.ToString();
     }
@@ -407,6 +411,10 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return sb.ToString();
     }
 
+    /// <summary>Writes the method signature and its statements at the requested indentation.</summary>
+    /// <param name="node">The method declaration.</param>
+    /// <param name="indent">The enclosing declaration depth.</param>
+    /// <returns>The PHP method source.</returns>
     private string RenderMethod(MethodDeclarationNode node, int indent)
     {
         var sb = new StringBuilder();
@@ -426,11 +434,7 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         {
             sb.Append("\n").Append(pad).Append("{\n");
             foreach (var stmt in node.Body.Statements)
-            {
-                sb.Append(Repeat(Indent, indent + 1));
-                sb.Append(Visit(stmt));
-                sb.Append('\n');
-            }
+                AppendStatement(sb, stmt, pad + Indent);
             sb.Append(pad).Append("}\n");
         }
         else
@@ -438,6 +442,16 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
             sb.Append(";\n");
         }
         return sb.ToString();
+    }
+
+    /// <summary>Indents all lines of nested guards consistently with the surrounding block.</summary>
+    /// <param name="output">The enclosing source buffer.</param>
+    /// <param name="statement">The statement, including any nested statements.</param>
+    /// <param name="padding">The indentation to add to each line.</param>
+    private void AppendStatement(StringBuilder output, StatementNode statement, string padding)
+    {
+        var source = Visit(statement).Replace("\n", "\n" + padding, StringComparison.Ordinal);
+        output.Append(padding).Append(source).Append('\n');
     }
 
     private string RenderParameter(ParameterDeclarationNode node)

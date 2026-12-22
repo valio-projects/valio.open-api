@@ -1,0 +1,35 @@
+openapi: 3.0.3
+info:
+  title: Decimal contract
+  version: '1.0'
+paths:
+  /invoice:
+    post:
+      operationId: invoice
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: number
+              minimum: -0.5
+              exclusiveMinimum: true
+              exclusiveMaximum: false
+              maximum: 12.5
+              default: 0.1234567890123456789012345678912345
+      responses:
+        '200':
+          description: Invoice total
+          content:
+            application/json:
+              schema:
+                type: number
+                exclusiveMaximum: true
+                maximum: 20
+                exclusiveMinimum: false
+                minimum: 0
+                multipleOf: 0.25
+                default: 0
+            text/plain:
+              schema:
+                type: string
+                default: '0.1234567890123456789012345678912345'

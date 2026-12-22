@@ -14,7 +14,16 @@ public static class CppTypeReferenceCollector
     /// <param name="model">The model being generated.</param>
     /// <param name="modelLookup">The available base model contracts.</param>
     /// <exception cref="NotSupportedException">The reachable composition requires union validation or unresolved inheritance.</exception>
-    public static void EnsureSupportedComposition(IrModel model, IReadOnlyDictionary<string, IrModel> modelLookup)
+    public static void EnsureSupportedComposition(IrModel model, IReadOnlyDictionary<string, IrModel> modelLookup) =>
+        EnsureSupportedComposition(model, modelLookup, allowVariantBase: false);
+
+    /// <summary>Checks inheritance while allowing Unreal branches to reuse a variant's common fields.</summary>
+    /// <param name="model">The concrete object being emitted.</param>
+    /// <param name="modelLookup">The available base declarations.</param>
+    /// <param name="allowVariantBase">Whether a branch can flatten its own alternative declaration's shared fields.</param>
+    /// <exception cref="NotSupportedException">The base is unresolved or would discard a schema alternative.</exception>
+    internal static void EnsureSupportedComposition(IrModel model, IReadOnlyDictionary<string, IrModel> modelLookup,
+        bool allowVariantBase)
     {
         var pending = new Stack<IrModel>();
         var visited = new HashSet<string>(StringComparer.Ordinal);
@@ -31,6 +40,9 @@ public static class CppTypeReferenceCollector
                     throw new NotSupportedException($"C++ model '{current.OriginalName}' contains a nested non-reference allOf member; a composition-aware codec is required.");
                 if (!modelLookup.TryGetValue(reference.ModelName, out var baseModel))
                     throw new NotSupportedException($"C++ model '{current.OriginalName}' references unresolved allOf base '{reference.OriginalModelName}'.");
+                if (allowVariantBase && baseModel.Composition is { Kind: IrCompositionKind.OneOf or IrCompositionKind.AnyOf } variants
+                    && variants.Types.OfType<IrModelReference>().Any(branch => branch.ModelName == current.Name))
+                    continue;
                 pending.Push(baseModel);
             }
         }

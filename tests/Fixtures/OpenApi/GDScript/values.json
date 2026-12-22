@@ -1,0 +1,57 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Strongly typed model values", "version": "1" },
+  "paths": {},
+  "components": {
+    "schemas": {
+      "Revision": { "type": ["integer", "string"], "format": "int64", "minimum": 0 },
+      "OrderStatus": { "type": "string", "enum": ["pending", "paid"] },
+      "LineItem": {
+        "type": "object",
+        "required": ["sku", "amount"],
+        "properties": {
+          "sku": { "type": "string" },
+          "amount": { "type": "integer" }
+        }
+      },
+      "Cart": {
+        "type": "object",
+        "properties": {
+          "featured": { "$ref": "#/components/schemas/LineItem", "default": { "sku": "A", "amount": 2 } },
+          "groups": {
+            "type": "array", "items": { "type": "array", "items": { "$ref": "#/components/schemas/LineItem" } },
+            "default": [[{ "sku": "B", "amount": 3 }], []]
+          },
+          "lookup": {
+            "type": "object", "additionalProperties": { "$ref": "#/components/schemas/LineItem" },
+            "default": { "main": { "sku": "C", "amount": 4 } }
+          },
+          "samples": {
+            "type": "array", "items": { "$ref": "#/components/schemas/LineItem" },
+            "default": [{ "sku": "D", "amount": 5 }]
+          }
+        }
+      },
+      "Order": {
+        "type": "object",
+        "required": ["code", "active", "quantity", "total", "note", "revision"],
+        "properties": {
+          "code": { "type": "string", "minLength": 2, "maxLength": 5 },
+          "active": { "type": "boolean", "default": true },
+          "quantity": { "type": "integer", "minimum": 0, "maximum": 10 },
+          "total": { "type": "number", "exclusiveMinimum": -1, "exclusiveMaximum": 100 },
+          "note": { "type": ["string", "null"], "minLength": 1 },
+          "revision": { "$ref": "#/components/schemas/Revision" },
+          "status": { "$ref": "#/components/schemas/OrderStatus", "default": "pending" },
+          "discount": { "type": ["integer", "null"], "minimum": 0, "default": 3 },
+          "attempts": { "type": "integer", "format": "int32", "default": 7 },
+          "cursor": { "type": "integer", "format": "int64", "maximum": 9007199254740992 },
+          "visible": { "type": "boolean", "default": true },
+          "tags": { "type": "array", "items": { "type": "string" }, "default": ["new"] },
+          "counts": { "type": "object", "additionalProperties": { "type": "integer" } },
+          "extra": {}
+        }
+      }
+    }
+  }
+}

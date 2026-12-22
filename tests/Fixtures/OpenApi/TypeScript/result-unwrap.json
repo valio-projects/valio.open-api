@@ -1,0 +1,82 @@
+{
+  "openapi": "3.0.1",
+  "info": { "title": "Result Unwrap", "version": "1.0.0" },
+  "paths": {
+    "/notes": {
+      "get": {
+        "operationId": "listNotes",
+        "tags": ["notes"],
+        "parameters": [
+          { "name": "take", "in": "query", "required": false, "schema": { "type": "integer" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Note" } } } }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createNote",
+        "tags": ["notes"],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/NoteDraft" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Note" } } }
+          },
+          "202": {
+            "description": "Accepted for moderation",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/NoteDraft" } } }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/notes/{id}": {
+      "delete": {
+        "operationId": "deleteNote",
+        "tags": ["notes"],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "204": { "description": "No Content" },
+          "400": {
+            "description": "Bad Request",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/notes/{id}/archive": {
+      "post": {
+        "operationId": "archiveNote",
+        "tags": ["notes"],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "204": { "description": "No Content" }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Note": { "type": "object", "properties": { "id": { "type": "string" }, "text": { "type": "string" } } },
+      "NoteDraft": { "type": "object", "properties": { "text": { "type": "string" } } },
+      "Problem": { "type": "object", "properties": { "title": { "type": "string" }, "status": { "type": "integer" } } }
+    }
+  }
+}

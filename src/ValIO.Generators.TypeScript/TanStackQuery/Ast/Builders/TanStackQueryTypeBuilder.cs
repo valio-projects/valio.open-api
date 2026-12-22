@@ -15,11 +15,19 @@ public sealed class TanStackQueryTypeBuilder
 {
     private readonly INamingConverter _namingConverter;
     private readonly bool _hookUsesAxios;
+    /// <summary>Distinguishes configured opaque cursor pages from legacy numeric infinite-query placeholders.</summary>
+    private readonly bool _cursorPagination;
 
-    public TanStackQueryTypeBuilder(INamingConverter namingConverter, bool hookUsesAxios = true)
+    /// <summary>Creates framework type nodes for one generated operation.</summary>
+    /// <param name="namingConverter">The generated declaration naming policy.</param>
+    /// <param name="hookUsesAxios">Whether native request options use Axios instead of Fetch.</param>
+    /// <param name="cursorPagination">Whether page parameters are opaque optional strings.</param>
+    /// <exception cref="ArgumentNullException">The naming converter is null.</exception>
+    public TanStackQueryTypeBuilder(INamingConverter namingConverter, bool hookUsesAxios = true, bool cursorPagination = false)
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
         _hookUsesAxios = hookUsesAxios;
+        _cursorPagination = cursorPagination;
     }
 
     /// <summary>SimpleTypeNode для примитива или идентификатора</summary>
@@ -65,9 +73,23 @@ public sealed class TanStackQueryTypeBuilder
     public TypeNode BuildQueryFunctionContextType() =>
         GenericType("QueryFunctionContext", BuildQueryKeyReturnType());
 
-    /// <summary>QueryFunctionContext для infinite query (queryKey + pageParam, initialPageParam: 0)</summary>
+    /// <summary>Builds an infinite-query context with the configured page parameter type.</summary>
+    /// <returns>A context whose page parameter is an opaque cursor or the legacy numeric placeholder.</returns>
     public TypeNode BuildQueryFunctionContextForInfiniteType() =>
-        GenericType("QueryFunctionContext", BuildQueryKeyReturnType(), SimpleType("number", isPrimitive: true));
+        GenericType("QueryFunctionContext", BuildQueryKeyReturnType(), BuildPageParamType());
+
+    /// <summary>Builds the page parameter type without coercing opaque cursor tokens to numbers.</summary>
+    /// <returns>Optional string for configured cursor pagination; number otherwise.</returns>
+    public TypeNode BuildPageParamType() => _cursorPagination
+        ? Optional(SimpleType("string", isPrimitive: true))
+        : SimpleType("number", isPrimitive: true);
+
+    /// <summary>Preserves opaque cursor types in the stored infinite-query pages.</summary>
+    /// <param name="inner">The response type of each page.</param>
+    /// <returns>The framework's infinite-data wrapper.</returns>
+    private TypeNode BuildInfiniteData(TypeNode inner) => _cursorPagination
+        ? GenericType("InfiniteData", inner, BuildPageParamType())
+        : InfiniteData(inner);
 
     /// <summary>MutationFunctionContext для mutationFn (variables, context) => Promise&lt;TData&gt;</summary>
     public TypeNode BuildMutationFunctionContextType() =>
@@ -179,8 +201,8 @@ public sealed class TanStackQueryTypeBuilder
     /// <param name="dataType">The wire response envelope.</param>
     /// <param name="isInfinite">Whether the observer reads accumulated pages.</param>
     /// <returns>The single declaration for the observer's <c>TData</c>.</returns>
-    public static IReadOnlyList<GenericParameterNode> BuildQueryDataParameters(TypeNode dataType, bool isInfinite = false) =>
-        [new(new IdentifierNode("TData"), @default: isInfinite ? InfiniteData(dataType) : dataType)];
+    public IReadOnlyList<GenericParameterNode> BuildQueryDataParameters(TypeNode dataType, bool isInfinite = false) =>
+        [new(new IdentifierNode("TData"), @default: isInfinite ? BuildInfiniteData(dataType) : dataType)];
 
     /// <summary>Builds ordinary query options with independent wire and selected data types.</summary>
     /// <param name="dataType">The wire response envelope used by the query function and cache callbacks.</param>
@@ -189,12 +211,12 @@ public sealed class TanStackQueryTypeBuilder
     public TypeNode BuildUseQueryOptionsType(TypeNode dataType, TypeNode? selectedDataType = null) =>
         GenericType("UseQueryOptions", dataType, SimpleType("Error"), selectedDataType ?? dataType, BuildQueryKeyReturnType());
 
-    /// <summary>Builds infinite options with numeric page parameters and independent observer data.</summary>
+    /// <summary>Builds infinite options with the configured page parameter type and independent observer data.</summary>
     /// <param name="dataType">The wire response envelope for one page.</param>
     /// <param name="selectedDataType">The observer projection, or null to keep the accumulated pages.</param>
     /// <returns>The TanStack infinite query options type.</returns>
     public TypeNode BuildUseInfiniteQueryOptionsType(TypeNode dataType, TypeNode? selectedDataType = null) =>
-        GenericType("UseInfiniteQueryOptions", dataType, SimpleType("Error"), selectedDataType ?? InfiniteData(dataType), BuildQueryKeyReturnType(), SimpleType("number", isPrimitive: true));
+        GenericType("UseInfiniteQueryOptions", dataType, SimpleType("Error"), selectedDataType ?? BuildInfiniteData(dataType), BuildQueryKeyReturnType(), BuildPageParamType());
 
     /// <summary>Builds the ordinary observer result exposed to the hook caller.</summary>
     /// <param name="dataType">The observer data type after any selection.</param>
@@ -207,7 +229,7 @@ public sealed class TanStackQueryTypeBuilder
     /// <param name="selectedDataType">The observer projection, or null to keep the accumulated pages.</param>
     /// <returns>The TanStack infinite query result type.</returns>
     public TypeNode BuildUseInfiniteQueryResultType(TypeNode dataType, TypeNode? selectedDataType = null) =>
-        GenericType("UseInfiniteQueryResult", selectedDataType ?? InfiniteData(dataType), SimpleType("Error"));
+        GenericType("UseInfiniteQueryResult", selectedDataType ?? BuildInfiniteData(dataType), SimpleType("Error"));
 
     public TypeNode BuildUseMutationResultType(TypeNode dataType, TypeNode variablesType) =>
         GenericType("UseMutationResult", dataType, SimpleType("Error"), variablesType);

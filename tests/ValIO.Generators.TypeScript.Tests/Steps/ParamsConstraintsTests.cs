@@ -45,7 +45,8 @@ public class ParamsConstraintsTests
         paramsFile.Content.Should().Contain("as const");
     }
 
-    // Zod references the imported constants object (values live in {op}.params.ts, imported into the schema).
+    /// <summary>Verifies that route and query validators share the named parameter metadata.</summary>
+    /// <returns>The generated Zod module assertions.</returns>
     [Test]
     public async Task ZodParamsSchema_ReferencesImportedConstraintConstants()
     {
@@ -60,10 +61,12 @@ public class ParamsConstraintsTests
         // …and referenced in the schema rather than inlining magic numbers.
         schema.Content.Should().Contain(".min(GetItemsQueryParamsConstraints.limit.min)");
         schema.Content.Should().Contain(".max(GetItemsQueryParamsConstraints.limit.max)");
-        schema.Content.Should().Contain(".min(GetItemsRouteParamsConstraints.code.minLength)");
+        schema.Content.Should().Contain("valioConstraints.minLength(GetItemsRouteParamsConstraints.code.minLength)");
+        schema.Content.Should().Contain("valioConstraints.pattern(GetItemsRouteParamsConstraints.code.pattern)");
     }
 
-    // Valibot inlines literal rule values (like its model schemas) — no constants import.
+    /// <summary>Checks inline bounds and the shared Unicode length predicate without generated constants imports.</summary>
+    /// <returns>The generated parameter schema assertions.</returns>
     [Test]
     public async Task ValibotParamsSchema_InlinesLiteralConstraints()
     {
@@ -75,11 +78,12 @@ public class ParamsConstraintsTests
 
         schema.Content.Should().Contain("v.minValue(1)");
         schema.Content.Should().Contain("v.maxValue(100)");
-        schema.Content.Should().Contain("v.minLength(2)");
-        schema.Content.Should().NotContain("Constraints");
+        schema.Content.Should().Contain("valioConstraints.minLength(2)");
+        schema.Content.Should().NotContain("ParamsConstraints");
     }
 
-    // TypeBox inlines rule values into the schema options (like its model schemas) — no constants import.
+    /// <summary>Verifies that TypeBox preserves metadata in the schema itself.</summary>
+    /// <returns>The generated TypeBox module assertions.</returns>
     [Test]
     public async Task TypeBoxParamsSchema_InlinesConstraintOptions()
     {
@@ -91,6 +95,6 @@ public class ParamsConstraintsTests
 
         schema.Content.Should().Contain("Type.Integer({ minimum: 1, maximum: 100 })");
         schema.Content.Should().Contain("minLength: 2, maxLength: 50");
-        schema.Content.Should().NotContain("Constraints");
+        schema.Content.Should().NotContain("ParamsConstraints");
     }
 }

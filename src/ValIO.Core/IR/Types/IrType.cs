@@ -7,8 +7,12 @@ namespace ValIO.Core.IR.Types;
 /// </summary>
 public abstract class IrType : IEquatable<IrType>
 {
-    /// <summary>Gets constraints declared on this value schema, including individual composition arms.</summary>
-    /// <value>Local validation metadata, or no constraints when the schema declares none.</value>
+    /// <summary>Gets validation keywords on this value schema, including individual composition arms.</summary>
+    /// <value>The schema constraints, or null when the declaration contributes no metadata.</value>
+    /// <remarks>
+    /// Bodies, response headers, array elements and dictionary values also retain their initialization metadata here.
+    /// Property and parameter defaults belong to their descriptors and do not participate in alternative matching.
+    /// </remarks>
     public IrPropertyConstraints? Constraints { get; init; }
 
     /// <summary>Copies the type with the supplied local constraints.</summary>

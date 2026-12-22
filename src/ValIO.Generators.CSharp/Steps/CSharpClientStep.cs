@@ -1,9 +1,12 @@
+using System.Text;
 using ValIO.Core.Interfaces;
+using ValIO.Core.Models;
 using ValIO.Core.Plugins;
 using ValIO.Generators.CSharp.Ast.Builders;
 using ValIO.Generators.CSharp.Ast.Renderers;
 using ValIO.Generators.CSharp.Options;
 using ValIO.Generators.CSharp.Models;
+using ValIO.Generators.CSharp.Services;
 
 namespace ValIO.Generators.CSharp.Steps;
 
@@ -30,7 +33,25 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
     {
         var opts = context.PluginOptions as CSharpGenerationOptions;
         var ns = opts?.Namespace ?? context.Configuration.Namespace ?? "Generated";
-        var builder = new CSharpAstBuilder(namingConverter, context.DocumentContext, opts);
+        var document = CSharpObjectIntersections.GetDocument(context, namingConverter);
+        var builder = new CSharpAstBuilder(namingConverter, document, opts)
+        {
+            UsePascalCaseProperties = context.Configuration.NamingConvention.Properties == NamingConvention.PascalCase,
+            InspectGeneratedProperties = context.Configuration.GenerateModels
+        };
+
+        if (opts?.DetailedValidation == true)
+        {
+            var names = document.Document.Models.Select(model => model.Name)
+                .Concat(document.Document.Enums.Select(item => item.Name))
+                .Concat(document.Document.Clients.Select(client => client.Name));
+            if (names.Any(name => name is "ApiValidation" or "ApiValidationRule" or "ApiValidationRuleAttribute"
+                or "ApiValidationIssue" or "ApiValidationException" or "ApiValidationOptions") ||
+                document.Document.Clients.Any(client => client.Name == "ValidationOptions"))
+                throw new InvalidOperationException("A C# schema or client name conflicts with the generated validation types.");
+
+            context.GeneratedFiles.Add(new GeneratedFile("Api/ApiValidation.cs", CSharpRuntimeSource.Render("ApiValidation.cs", ns)));
+        }
 
         if (opts?.GenerateMetrics == true && context.IrDocument.Clients.Count > 0)
         {
@@ -42,7 +63,7 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
 
         if (opts?.GenerateResponseMetadata == true)
         {
-            var names = context.IrDocument.Models.Select(model => model.Name)
+            var names = document.Document.Models.Select(model => model.Name)
                 .Concat(context.IrDocument.Enums.Select(model => model.Name))
                 .Concat(context.IrDocument.Clients.Select(client => client.Name));
             if (names.Any(name => name is "ApiResponseContract" or "ApiResponseReader"))
@@ -60,14 +81,15 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
             context.GeneratedFiles.Add(new GeneratedFile("Api/ApiResponse.cs", CSharpRuntimeSource.Render("ApiResponse.cs", ns)));
         }
 
-        foreach (var client in context.IrDocument.Clients)
+        foreach (var client in document.Document.Clients)
         {
             var compilationUnit = builder.BuildCompilationUnit(client, ns);
             var content = renderer.Render(compilationUnit);
-            var clientName = string.IsNullOrWhiteSpace(client.Name) ? "ApiClient" : client.Name;
-            var relativePath = $"Api/{clientName}Client.cs";
+            var fileStem = string.IsNullOrWhiteSpace(client.Name) ? "ApiClient" : client.Name;
+            var relativePath = $"Api/{fileStem}Client.cs";
             context.GeneratedFiles.Add(new GeneratedFile(relativePath, content));
 
+            var clientName = builder.ResolveClientName(client);
             if (opts?.GenerateInterfaces == true && opts.InterfaceFileStrategy == InterfaceFileStrategy.SeparateFile)
                 context.GeneratedFiles.Add(new GeneratedFile($"Api/I{clientName}.cs",
                     renderer.Render(builder.BuildCompilationUnitForInterface(client, ns))));
@@ -76,9 +98,12 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
                     renderer.Render(builder.BuildCompilationUnitForDecorator(client, ns))));
         }
 
-        if (context.IrDocument.Clients.SelectMany(client => client.Operations).Any(operation =>
+        if (opts?.DetailedValidation == true || opts?.GenerateResponseMetadata == true ||
+            context.IrDocument.Clients.SelectMany(client => client.Operations).Any(operation =>
             operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0 ||
-            operation.HeaderParameters.Count > 0 || operation.RequestBody?.IsMultipartFormData == true))
+            operation.HeaderParameters.Count > 0 || operation.RequestBody != null ||
+            operation.Responses.Any(response => response.ContentTypes.Concat(response.MediaTypes.Select(media => media.Name))
+                .Any(media => media.Split(';', 2)[0].Trim().Equals("text/plain", StringComparison.OrdinalIgnoreCase)))))
         {
             context.GeneratedFiles.Add(new GeneratedFile("Api/HttpWireValueFormatter.cs", CSharpRuntimeSource.Render("HttpWireValueFormatter.cs", ns)));
         }
@@ -99,6 +124,13 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
                 CSharpRuntimeSource.Render("MultipartFormDataContentFactory.cs", ns)));
         }
 
+        if (opts?.GenerateDependencyInjection == true && context.IrDocument.Clients.Count > 0)
+        {
+            context.GeneratedFiles.Add(new GeneratedFile(
+                "Api/DependencyInjection.cs",
+                BuildDependencyInjection(document.Document.Clients.Select(builder.ResolveClientName), ns, opts.DependencyInjectionName!)));
+        }
+
         return Task.CompletedTask;
     }
 
@@ -108,6 +140,47 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
     internal static bool HasMultipartOperations(GenerationContext context) => context.IrDocument.Clients
         .SelectMany(client => client.Operations)
         .Any(operation => operation.RequestBody?.IsMultipartFormData == true);
+
+    /// <summary>Builds one registration extension for all generated typed HTTP clients.</summary>
+    /// <param name="clientNames">The CLR client names after schema collision resolution.</param>
+    /// <param name="ns">The namespace shared by clients and their registration extension.</param>
+    /// <param name="name">The validated identifier used by the extension class and method.</param>
+    /// <returns>The generated source requiring Microsoft.Extensions.Http in the client project.</returns>
+    private static string BuildDependencyInjection(IEnumerable<string> clientNames, string ns, string name)
+    {
+        var registrations = new StringBuilder();
+        foreach (var clientName in clientNames)
+        {
+            registrations.AppendLine($"        services.AddHttpClient<I{clientName}, {clientName}>(configureClient);");
+        }
+
+        return $$$"""
+            using System;
+            using System.Net.Http;
+            using Microsoft.Extensions.DependencyInjection;
+
+            namespace {{{ns}}};
+
+            /// <summary>Registers the generated typed HTTP clients with caller-owned transport settings.</summary>
+            public static class {{{name}}}ServiceCollectionExtensions
+            {
+                /// <summary>Registers every generated API interface using the supplied HttpClient configuration.</summary>
+                /// <param name="services">The service collection receiving the typed clients.</param>
+                /// <param name="configureClient">Configures the base address, timeout, and other HttpClient settings.</param>
+                /// <returns>The same service collection for chained registrations.</returns>
+                /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+                public static IServiceCollection Add{{{name}}}(
+                    this IServiceCollection services,
+                    Action<HttpClient> configureClient)
+                {
+                    ArgumentNullException.ThrowIfNull(services);
+                    ArgumentNullException.ThrowIfNull(configureClient);
+            {{{registrations.ToString().TrimEnd()}}}
+                    return services;
+                }
+            }
+            """;
+    }
 
     /// <summary>Emits the borrowed file descriptor for model-only and client generation.</summary>
     /// <param name="context">The output collection and its schema declarations.</param>

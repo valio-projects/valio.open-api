@@ -33,7 +33,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <summary>Controls C# declarations and optional generated features.</summary>
     private readonly CSharpGenerationOptions _options;
     /// <summary>Provides the single IR-to-C# type mapping used throughout generation.</summary>
-    private readonly CSharpIrTypeMapper _typeMapper = new();
+    private readonly CSharpIrTypeMapper _typeMapper;
     /// <summary>Identifies the namespace used to qualify enum defaults that can shadow property names.</summary>
     private string? _modelNamespace;
 
@@ -52,6 +52,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
         _options = options ?? new CSharpGenerationOptions();
+        _typeMapper = new CSharpIrTypeMapper(_options.UseDateTimeOffset, _options.ExternalTypes);
         var errors = _options.ValidateSupportedFeatures();
         if (errors.Count > 0)
             throw new ArgumentException(string.Join(" ", errors), nameof(options));
@@ -140,7 +141,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var baseTypes = new List<TypeNode>();
         if (inheritance.BaseModelName is { } baseModelName)
         {
-            baseTypes.Add(BuildSimpleType(baseModelName));
+            baseTypes.Add(BuildSimpleType(_options.ExternalTypes.GetValueOrDefault(baseModelName) ?? baseModelName));
         }
 
         var hasDerivedModels = ModelsByName.Values.Any(candidate =>
@@ -238,7 +239,8 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         // «свойство не в required») вправе прислать null. OpenAPI 3.0 не умеет ставить nullable рядом с
         // $ref, поэтому для примитивов признак приходит из схемы, а для enum-$ref теряется — компенсируем
         // здесь. Reference-типы ($ref на модель) не трогаем: им null присваивается штатно.
-        if (!property.IsRequired && type is not NullableTypeNode && IsEnumReference(property.Type))
+        var optionalEnum = !property.IsRequired && type is not NullableTypeNode && IsEnumReference(property.Type);
+        if (optionalEnum)
         {
             type = new NullableTypeNode(type);
         }
@@ -246,10 +248,29 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             ? new CommentNode(property.Description, CommentKind.Xml)
             : null;
         
-        ExpressionNode? defaultValue = BuildPropertyDefault(property);
+        var detailed = _options.DetailedValidation && EmitClientValidationRules;
+        var omitAbsentDefault = detailed && !property.IsRequired && PropertyConstraints(property)?.HasDefault == true &&
+            UnwrapNullableOrOptional(property.Type) is not IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Null } &&
+            property.Type is not IrNullableType and not IrOptionalType { InnerType: IrNullableType };
+        if (omitAbsentDefault && type is not NullableTypeNode)
+            type = new NullableTypeNode(type);
+        ExpressionNode? defaultValue = detailed ? null : BuildPropertyDefault(property);
         
         // Собираем атрибуты
         var attributes = new List<AttributeNode>();
+        if (detailed)
+        {
+            // Match the nullable enum projection used for optional OpenAPI 3.0 references.
+            var validationType = optionalEnum ? new IrNullableType { InnerType = property.Type } : property.Type;
+            foreach (var arguments in ValidationRuleArguments(validationType, property.IsRequired, property.Constraints,
+                wireName: property.OriginalName))
+                attributes.Add(new AttributeNode(new IdentifierNode("ApiValidationRule"), arguments));
+        }
+        if (omitAbsentDefault)
+            attributes.Add(new AttributeNode(new IdentifierNode("JsonIgnore"),
+                [new BinaryExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Condition")), BinaryOperator.Assign,
+                    new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("JsonIgnoreCondition")),
+                        new IdentifierNode("WhenWritingNull")), isNamedArgument: true)]));
         
         if (RequiresJsonPropertyName(property))
         {
@@ -308,104 +329,43 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             attributes: attributes.Count > 0 ? attributes.ToImmutableList() : null);
     }
     
-    /// <summary>Builds data annotations using schema bounds and invariant numeric literals.</summary>
+    /// <summary>Finds constraints supplied by the containing declaration or by the value schema.</summary>
+    /// <param name="property">A property that may carry a nullable or optional wrapper.</param>
+    /// <returns>The closest available declaration, including explicit zero and false values.</returns>
+    private static IrPropertyConstraints? PropertyConstraints(IrProperty property) =>
+        property.Constraints ?? property.Type.Constraints ?? UnwrapNullableOrOptional(property.Type).Constraints;
+
+    /// <summary>Finds properties that require the Unicode-aware model validation attribute.</summary>
+    /// <param name="property">A generated string property, possibly optional or nullable.</param>
+    /// <returns>True when the schema declares any string validation keyword.</returns>
+    internal static bool HasStringValidation(IrProperty property) =>
+        UnwrapNullableOrOptional(property.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String } &&
+        PropertyConstraints(property) is { MinLength: not null } or { MaxLength: not null } or { Pattern: not null };
+
+    /// <summary>Builds annotations with the same string semantics and numeric limits as detailed validation.</summary>
     /// <param name="property">The schema property to validate.</param>
-    /// <param name="model">The containing generated model.</param>
+    /// <param name="model">The containing model used to disambiguate constants.</param>
     /// <param name="attributes">The destination attribute collection.</param>
     private void AddValidationAttributes(IrProperty property, IrModel model, List<AttributeNode> attributes)
     {
-        if (property.Constraints == null)
+        if (PropertyConstraints(property) is not { } constraints)
             return;
-
-        var constraints = property.Constraints;
-        
-        // Определяем имя класса констант (если генерируем константы)
-        string? constantsClassName = null;
-        if (_options.GenerateValidationConstants)
+        if (HasStringValidation(property))
         {
-            var propertyNamePascalCase = _namingConverter.ToPascalCase(property.OriginalName);
-            constantsClassName = $"{propertyNamePascalCase}Constants";
+            var owner = new IdentifierExpressionNode(new IdentifierNode(ConstantsName(model, property)));
+            var arguments = new List<ExpressionNode>();
+            foreach (var (name, value) in new[] { ("MinLength", constraints.MinLength), ("MaxLength", constraints.MaxLength) })
+                arguments.Add(_options.GenerateValidationConstants && value.HasValue
+                    ? new MemberAccessExpressionNode(owner, new IdentifierNode(name))
+                    : new LiteralExpressionNode(value ?? -1, LiteralKind.Number));
+            arguments.Add(_options.GenerateValidationConstants && constraints.Pattern is not null
+                ? new MemberAccessExpressionNode(owner, new IdentifierNode("Pattern"))
+                : ValidationString(constraints.Pattern));
+            attributes.Add(new AttributeNode(new IdentifierNode("OpenApiString"), arguments));
         }
-
-        // MinLength / MaxLength для строк
-        if (constraints.MinLength.HasValue)
-        {
-            ExpressionNode minLengthValue;
-            if (_options.GenerateValidationConstants && constantsClassName != null)
-            {
-                // Используем константу из класса констант
-                var constantsClassAccess = new IdentifierExpressionNode(new IdentifierNode(constantsClassName));
-                var minLengthAccess = new MemberAccessExpressionNode(
-                    @object: constantsClassAccess,
-                    member: new IdentifierNode("MinLength"));
-                minLengthValue = minLengthAccess;
-            }
-            else
-            {
-                // Используем inline значение
-                minLengthValue = new LiteralExpressionNode(constraints.MinLength.Value.ToString(CultureInfo.InvariantCulture), LiteralKind.Number);
-            }
-            
-            var minLengthAttr = new AttributeNode(
-                name: new IdentifierNode("MinLength"),
-                arguments: new[] { minLengthValue }.ToImmutableList());
-            attributes.Add(minLengthAttr);
-        }
-
-        if (constraints.MaxLength.HasValue)
-        {
-            ExpressionNode maxLengthValue;
-            if (_options.GenerateValidationConstants && constantsClassName != null)
-            {
-                // Используем константу из класса констант
-                var constantsClassAccess = new IdentifierExpressionNode(new IdentifierNode(constantsClassName));
-                var maxLengthAccess = new MemberAccessExpressionNode(
-                    @object: constantsClassAccess,
-                    member: new IdentifierNode("MaxLength"));
-                maxLengthValue = maxLengthAccess;
-            }
-            else
-            {
-                // Используем inline значение
-                maxLengthValue = new LiteralExpressionNode(constraints.MaxLength.Value.ToString(CultureInfo.InvariantCulture), LiteralKind.Number);
-            }
-            
-            var maxLengthAttr = new AttributeNode(
-                name: new IdentifierNode("MaxLength"),
-                arguments: new[] { maxLengthValue }.ToImmutableList());
-            attributes.Add(maxLengthAttr);
-        }
-
         if (constraints.Min.HasValue || constraints.Max.HasValue ||
             constraints.ExclusiveMin.HasValue || constraints.ExclusiveMax.HasValue)
-        {
             attributes.Add(BuildNumericRangeAttribute(property));
-        }
-
-        // RegularExpression для паттернов
-        if (!string.IsNullOrEmpty(constraints.Pattern))
-        {
-            ExpressionNode patternValue;
-            if (_options.GenerateValidationConstants && constantsClassName != null)
-            {
-                // Используем константу из класса констант
-                var constantsClassAccess = new IdentifierExpressionNode(new IdentifierNode(constantsClassName));
-                var patternAccess = new MemberAccessExpressionNode(
-                    @object: constantsClassAccess,
-                    member: new IdentifierNode("Pattern"));
-                patternValue = patternAccess;
-            }
-            else
-            {
-                // Используем inline значение
-                patternValue = new LiteralExpressionNode(constraints.Pattern, LiteralKind.String);
-            }
-            
-            var regexAttr = new AttributeNode(
-                name: new IdentifierNode("RegularExpression"),
-                arguments: new[] { patternValue }.ToImmutableList());
-            attributes.Add(regexAttr);
-        }
     }
     
     /// <summary>Collects each effective and inherited wire property once for equality and hashing.</summary>
@@ -662,54 +622,41 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         return new BlockNode(statements.ToImmutableList());
     }
     
-    /// <summary>
-    /// Строит классы с константами валидации для свойств модели
-    /// </summary>
+    /// <summary>Allocates nested constants classes around model, member and normalized name collisions.</summary>
+    /// <param name="model">The model with its emitted property names.</param>
+    /// <param name="property">The property whose constants are referenced.</param>
+    /// <returns>A unique name that can be used both in the annotation and the declaration.</returns>
+    private string ConstantsName(IrModel model, IrProperty property)
+    {
+        var used = model.Properties.Select(member => member.Name).ToHashSet(StringComparer.Ordinal);
+        used.Add(model.Name);
+        foreach (var member in model.Properties)
+        {
+            var name = _namingConverter.ToPascalCase(member.OriginalName) + "Constants";
+            while (!used.Add(name))
+                name += "_";
+            if (member.OriginalName == property.OriginalName)
+                return name;
+        }
+        return _namingConverter.ToPascalCase(property.OriginalName) + "Constants";
+    }
+
+    /// <summary>Exports exact validation metadata in nested classes for each property.</summary>
+    /// <param name="model">The containing model with resolved member names.</param>
+    /// <returns>The classes that have at least one declared constant.</returns>
     private IReadOnlyList<ClassDeclarationNode> BuildValidationConstantsClasses(IrModel model)
     {
-        var constantsClasses = new List<ClassDeclarationNode>();
-        
+        var classes = new List<ClassDeclarationNode>();
         foreach (var property in model.Properties)
         {
-            if (property.Constraints == null)
+            var constants = BuildConstantsClassMembers(property);
+            if (constants.Count == 0)
                 continue;
-            
-            var constraints = property.Constraints;
-            var hasConstants = constraints.MinLength.HasValue ||
-                              constraints.MaxLength.HasValue ||
-                              constraints.Min.HasValue ||
-                              constraints.Max.HasValue ||
-                              constraints.ExclusiveMin.HasValue ||
-                              constraints.ExclusiveMax.HasValue ||
-                              !string.IsNullOrEmpty(constraints.Pattern) ||
-                              constraints.DefaultValue != null;
-            
-            if (!hasConstants)
-                continue;
-            
-            // Создаем вложенный класс с константами для свойства
-            var propertyNamePascalCase = _namingConverter.ToPascalCase(property.OriginalName);
-            var constantsClassName = $"{propertyNamePascalCase}Constants";
-            
-            // Добавляем XML комментарий с see cref на свойство
-            var constantsClassComment = new CommentNode(
-                $"Константы валидации для <see cref=\"{model.Name}.{property.Name}\"/>", 
-                CommentKind.Xml);
-            
-            var constantsClass = new ClassDeclarationNode(
-                name: new IdentifierNode(constantsClassName),
-                accessModifier: AccessModifier.Public,
-                isSealed: false, // static классы не могут быть sealed
-                isStatic: true,
-                isPartial: false,
-                baseTypes: ImmutableList<TypeNode>.Empty,
-                members: BuildConstantsClassMembers(model, property, constraints, constantsClassName).ToImmutableList(),
-                documentation: constantsClassComment);
-            
-            constantsClasses.Add(constantsClass);
+            classes.Add(new ClassDeclarationNode(new IdentifierNode(ConstantsName(model, property)),
+                isStatic: true, members: constants,
+                documentation: new CommentNode($"Declared wire constraints for {property.Name}.", CommentKind.Xml)));
         }
-        
-        return constantsClasses;
+        return classes;
     }
     
     /// <summary>Preserves exact integer bounds and exclusive numeric constraints in data annotations.</summary>
@@ -719,7 +666,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <exception cref="InvalidOperationException">The bounds cannot match any value of the generated type.</exception>
     private AttributeNode BuildNumericRangeAttribute(IrProperty property)
     {
-        var constraints = property.Constraints!;
+        var constraints = PropertyConstraints(property)!;
         var minimum = constraints.Min;
         var maximum = constraints.Max;
         var minimumExclusive = constraints.ExclusiveMin is { } exclusiveMin &&
@@ -734,12 +681,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         string maximumText;
         if (kind is IrPrimitiveKind.Integer or IrPrimitiveKind.Long)
         {
-            var (typeMinimum, typeMaximum) = (kind, primitive?.Format) switch
-            {
-                (IrPrimitiveKind.Integer, _) => ((decimal)int.MinValue, (decimal)int.MaxValue),
-                (_, "uint64") => (0m, (decimal)ulong.MaxValue),
-                _ => ((decimal)long.MinValue, (decimal)long.MaxValue)
-            };
+            var (_, typeMinimum, typeMaximum, _) = CSharpIrTypeMapper.IntegerType(kind, primitive?.Format);
             if (minimum > typeMaximum || maximum < typeMinimum)
                 throw new InvalidOperationException($"Numeric bounds for '{property.Name}' exclude every value of its C# type.");
             var lower = minimum.HasValue && minimum.Value >= typeMinimum
@@ -750,8 +692,8 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 : typeMaximum;
             if (lower > upper)
                 throw new InvalidOperationException($"Numeric bounds for '{property.Name}' have no permitted integer value.");
-            minimumText = lower.ToString(CultureInfo.InvariantCulture);
-            maximumText = upper.ToString(CultureInfo.InvariantCulture);
+            minimumText = lower.ToString("0", CultureInfo.InvariantCulture);
+            maximumText = upper.ToString("0", CultureInfo.InvariantCulture);
             minimumExclusive = false;
             maximumExclusive = false;
         }
@@ -759,14 +701,17 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         {
             if (primitive?.Format == "decimal")
             {
-                minimum ??= decimal.MinValue;
-                maximum ??= decimal.MaxValue;
+                var lower = minimum ?? decimal.MinValue;
+                var upper = maximum ?? decimal.MaxValue;
+                if (lower > upper || lower == upper && (minimumExclusive || maximumExclusive))
+                    throw new InvalidOperationException($"Numeric bounds for '{property.Name}' have no permitted value.");
+                minimumText = lower.ToString(CultureInfo.InvariantCulture);
+                maximumText = upper.ToString(CultureInfo.InvariantCulture);
             }
-
-            if (minimum > maximum || minimum == maximum && minimum.HasValue && (minimumExclusive || maximumExclusive))
-                throw new InvalidOperationException($"Numeric bounds for '{property.Name}' have no permitted value.");
-            minimumText = minimum?.ToString(CultureInfo.InvariantCulture) ?? double.MinValue.ToString("R", CultureInfo.InvariantCulture);
-            maximumText = maximum?.ToString(CultureInfo.InvariantCulture) ?? double.MaxValue.ToString("R", CultureInfo.InvariantCulture);
+            else if (primitive?.Format == "float")
+                (minimumText, maximumText) = FloatingRange<float>(property.Name, minimum, maximum, ref minimumExclusive, ref maximumExclusive);
+            else
+                (minimumText, maximumText) = FloatingRange<double>(property.Name, minimum, maximum, ref minimumExclusive, ref maximumExclusive);
         }
         else
         {
@@ -785,129 +730,106 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         })
         {
             arguments.Add(new BinaryExpressionNode(new IdentifierExpressionNode(new IdentifierNode(name)),
-                BinaryOperator.Assign, new LiteralExpressionNode(value, LiteralKind.Boolean)));
+                BinaryOperator.Assign, new LiteralExpressionNode(value, LiteralKind.Boolean), isNamedArgument: true));
         }
         return new AttributeNode(new IdentifierNode("Range"), arguments);
     }
 
-    /// <summary>Builds typed validation constants for one model property.</summary>
-    /// <param name="model">The containing model.</param>
-    /// <param name="property">The property whose constants are exposed.</param>
-    /// <param name="constraints">The schema constraints to project.</param>
-    /// <param name="constantsClassName">The generated constants container name.</param>
-    /// <returns>The emitted constants.</returns>
-    private IReadOnlyList<DeclarationNode> BuildConstantsClassMembers(IrModel model, IrProperty property, IrPropertyConstraints constraints, string constantsClassName)
+    /// <summary>Keeps the annotation inside the schema domain when a decimal endpoint falls between IEEE values.</summary>
+    /// <typeparam name="T">The generated floating-point type.</typeparam>
+    /// <param name="name">The schema property used in diagnostics.</param>
+    /// <param name="minimum">The strongest lower bound, if present.</param>
+    /// <param name="maximum">The strongest upper bound, if present.</param>
+    /// <param name="minimumExclusive">Retains exclusivity only for an exactly representable lower endpoint.</param>
+    /// <param name="maximumExclusive">Retains exclusivity only for an exactly representable upper endpoint.</param>
+    /// <returns>Two invariant literals accepted by the CLR type converter.</returns>
+    /// <exception cref="InvalidOperationException">No representable value satisfies both endpoints.</exception>
+    private static (string Minimum, string Maximum) FloatingRange<T>(string name, decimal? minimum, decimal? maximum,
+        ref bool minimumExclusive, ref bool maximumExclusive)
+        where T : struct, System.Numerics.IFloatingPointIeee754<T>, System.Numerics.IMinMaxValue<T>
     {
-        var members = new List<DeclarationNode>();
-        
-        // MinLength константа
-        if (constraints.MinLength.HasValue)
-        {
-            var comment = new CommentNode($"Минимальная длина для <see cref=\"{model.Name}.{property.Name}\"/>", CommentKind.Xml);
-            var minLengthField = new FieldDeclarationNode(
-                name: new IdentifierNode("MinLength"),
-                type: new SimpleTypeNode(new IdentifierNode("int"), isPrimitive: true),
-                accessModifier: AccessModifier.Public,
-                isReadOnly: false, // const не требует readonly
-                isStatic: true,
-                defaultValue: new LiteralExpressionNode(constraints.MinLength.Value.ToString(CultureInfo.InvariantCulture), LiteralKind.Number),
-                documentation: comment);
-            members.Add(minLengthField);
-        }
-        
-        // MaxLength константа
-        if (constraints.MaxLength.HasValue)
-        {
-            var comment = new CommentNode($"Максимальная длина для <see cref=\"{model.Name}.{property.Name}\"/>", CommentKind.Xml);
-            var maxLengthField = new FieldDeclarationNode(
-                name: new IdentifierNode("MaxLength"),
-                type: new SimpleTypeNode(new IdentifierNode("int"), isPrimitive: true),
-                accessModifier: AccessModifier.Public,
-                isReadOnly: false, // const не требует readonly
-                isStatic: true,
-                defaultValue: new LiteralExpressionNode(constraints.MaxLength.Value.ToString(CultureInfo.InvariantCulture), LiteralKind.Number),
-                documentation: comment);
-            members.Add(maxLengthField);
-        }
-        
-        // Min константа
-        if (constraints.Min.HasValue)
-        {
-            var comment = new CommentNode($"Минимальное значение для <see cref=\"{model.Name}.{property.Name}\"/>", CommentKind.Xml);
-            var minField = new FieldDeclarationNode(
-                name: new IdentifierNode("Min"),
-                type: new SimpleTypeNode(new IdentifierNode("decimal"), isPrimitive: true),
-                accessModifier: AccessModifier.Public,
-                isReadOnly: false, // const не требует readonly
-                isStatic: true,
-                defaultValue: new LiteralExpressionNode(constraints.Min.Value.ToString(CultureInfo.InvariantCulture) + "m", LiteralKind.Number),
-                documentation: comment);
-            members.Add(minField);
-        }
-        
-        // Max константа
-        if (constraints.Max.HasValue)
-        {
-            var comment = new CommentNode($"Максимальное значение для <see cref=\"{model.Name}.{property.Name}\"/>", CommentKind.Xml);
-            var maxField = new FieldDeclarationNode(
-                name: new IdentifierNode("Max"),
-                type: new SimpleTypeNode(new IdentifierNode("decimal"), isPrimitive: true),
-                accessModifier: AccessModifier.Public,
-                isReadOnly: false, // const не требует readonly
-                isStatic: true,
-                defaultValue: new LiteralExpressionNode(constraints.Max.Value.ToString(CultureInfo.InvariantCulture) + "m", LiteralKind.Number),
-                documentation: comment);
-            members.Add(maxField);
-        }
-        
-        foreach (var (name, value) in new[] { ("ExclusiveMin", constraints.ExclusiveMin), ("ExclusiveMax", constraints.ExclusiveMax) })
-        {
-            if (value is null) continue;
-            members.Add(new FieldDeclarationNode(new IdentifierNode(name),
-                new SimpleTypeNode(new IdentifierNode("decimal"), isPrimitive: true), AccessModifier.Public,
-                isReadOnly: false, isStatic: true,
-                defaultValue: new LiteralExpressionNode(value.Value.ToString(CultureInfo.InvariantCulture) + "m", LiteralKind.Number),
-                documentation: new CommentNode($"Exclusive numeric bound for {property.Name}.", CommentKind.Xml)));
-        }
-
-        // Pattern константа
-        if (!string.IsNullOrEmpty(constraints.Pattern))
-        {
-            var comment = new CommentNode($"Регулярное выражение для <see cref=\"{model.Name}.{property.Name}\"/>", CommentKind.Xml);
-            var patternField = new FieldDeclarationNode(
-                name: new IdentifierNode("Pattern"),
-                type: new SimpleTypeNode(new IdentifierNode("string"), isPrimitive: true),
-                accessModifier: AccessModifier.Public,
-                isReadOnly: false, // const не требует readonly
-                isStatic: true,
-                defaultValue: new LiteralExpressionNode(constraints.Pattern, LiteralKind.String),
-                documentation: comment);
-            members.Add(patternField);
-        }
-        
-        // DefaultValue константа
-        if (constraints.DefaultValue != null)
-        {
-            var defaultValueLiteral = BuildPropertyDefault(property);
-            // Если распарсить дефолт под тип свойства не удалось — не эмитим константу вовсе,
-            // а не типизированный "на глаз" литерал, который может не совпасть с type (CS0029).
-            if (defaultValueLiteral != null)
-            {
-                var comment = new CommentNode($"Значение по умолчанию для <see cref=\"{model.Name}.{property.Name}\"/>", CommentKind.Xml);
-                var defaultValueField = new FieldDeclarationNode(
-                    name: new IdentifierNode("DefaultValue"),
-                    type: BuildType(property.Type),
-                    accessModifier: AccessModifier.Public,
-                    isReadOnly: false, // const не требует readonly, если примитивный тип
-                    isStatic: true,
-                    defaultValue: defaultValueLiteral,
-                    documentation: comment);
-                members.Add(defaultValueField);
-            }
-        }
-        
-        return members;
+        var lower = minimum.HasValue ? FloatingBound<T>(minimum.Value, true, ref minimumExclusive) : T.MinValue;
+        var upper = maximum.HasValue ? FloatingBound<T>(maximum.Value, false, ref maximumExclusive) : T.MaxValue;
+        if ((minimumExclusive ? T.BitIncrement(lower) : lower) > (maximumExclusive ? T.BitDecrement(upper) : upper))
+            throw new InvalidOperationException($"Numeric bounds for '{name}' have no permitted floating-point value.");
+        return (lower.ToString("R", CultureInfo.InvariantCulture), upper.ToString("R", CultureInfo.InvariantCulture));
     }
+
+    /// <summary>Moves an outward-rounded endpoint one step inward without excluding the new endpoint twice.</summary>
+    /// <typeparam name="T">The generated floating-point type.</typeparam>
+    /// <param name="bound">The original decimal endpoint.</param>
+    /// <param name="lower">True for a lower endpoint, false for an upper endpoint.</param>
+    /// <param name="exclusive">The original exclusivity flag, cleared when the bound was rounded.</param>
+    /// <returns>A representable endpoint on the correct side of the source value.</returns>
+    private static T FloatingBound<T>(decimal bound, bool lower, ref bool exclusive)
+        where T : struct, System.Numerics.IFloatingPointIeee754<T>
+    {
+        var number = T.CreateChecked(bound);
+        var comparison = decimal.TryParse(number.ToString("R", CultureInfo.InvariantCulture), NumberStyles.Float,
+            CultureInfo.InvariantCulture, out var wire) ? wire.CompareTo(bound) : Math.Sign(bound);
+        if (comparison == 0)
+            return number;
+        exclusive = false;
+        if (lower && comparison < 0)
+            return T.BitIncrement(number);
+        return !lower && comparison > 0 ? T.BitDecrement(number) : number;
+    }
+
+    /// <summary>Builds public constants using invariant decimal literals and correctly typed defaults.</summary>
+    /// <param name="property">The property whose schema metadata is exported.</param>
+    /// <returns>Members for declared keywords only, including explicit zero, false and empty strings.</returns>
+    private IReadOnlyList<DeclarationNode> BuildConstantsClassMembers(IrProperty property)
+    {
+        var constants = new List<DeclarationNode>();
+        var constraints = PropertyConstraints(property);
+        if (UnwrapNullableOrOptional(property.Type) is IrPrimitiveType { Format: { } format })
+            constants.Add(ValidationConstant("Format", BuildSimpleType("string"), ValidationString(format)));
+        if (constraints is null)
+            return constants;
+
+        foreach (var (name, value) in new[]
+        {
+            ("MinLength", constraints.MinLength), ("MaxLength", constraints.MaxLength),
+            ("MinItems", constraints.MinItems), ("MaxItems", constraints.MaxItems),
+            ("MinProperties", constraints.MinProperties), ("MaxProperties", constraints.MaxProperties)
+        })
+            if (value.HasValue)
+                constants.Add(ValidationConstant(name, new SimpleTypeNode(new IdentifierNode("int"), isPrimitive: true),
+                    new LiteralExpressionNode(value.Value, LiteralKind.Number)));
+
+        foreach (var (name, value) in new[]
+        {
+            ("Min", constraints.Min), ("Max", constraints.Max),
+            ("ExclusiveMin", constraints.ExclusiveMin), ("ExclusiveMax", constraints.ExclusiveMax),
+            ("MultipleOf", constraints.MultipleOf)
+        })
+            if (value.HasValue)
+                constants.Add(ValidationConstant(name, new SimpleTypeNode(new IdentifierNode("decimal"), isPrimitive: true),
+                    new LiteralExpressionNode(value.Value.ToString(CultureInfo.InvariantCulture) + "m", LiteralKind.Number)));
+
+        if (constraints.UniqueItems is { } unique)
+            constants.Add(ValidationConstant("UniqueItems", new SimpleTypeNode(new IdentifierNode("bool"), isPrimitive: true),
+                new LiteralExpressionNode(unique, LiteralKind.Boolean)));
+        if (constraints.Pattern is { } pattern)
+            constants.Add(ValidationConstant("Pattern", BuildSimpleType("string"), ValidationString(pattern)));
+        if (constraints.HasDefault)
+        {
+            constants.Add(ValidationConstant("DefaultJson", BuildSimpleType("string"),
+                ValidationString(JsonSerializer.Serialize(constraints.DefaultValue))));
+            if (BuildPropertyDefault(property) is { } literal)
+                constants.Add(ValidationConstant("DefaultValue", BuildType(property.Type), literal));
+        }
+        return constants;
+    }
+
+    /// <summary>Creates one documented public constant or read-only typed field.</summary>
+    /// <param name="name">The C# keyword identifier used by consumers.</param>
+    /// <param name="type">The exact CLR type of the constant.</param>
+    /// <param name="value">The schema literal or typed initializer.</param>
+    /// <returns>The declaration consumed by attributes and application code.</returns>
+    private static FieldDeclarationNode ValidationConstant(string name, TypeNode type, ExpressionNode value) =>
+        new(new IdentifierNode(name), type, AccessModifier.Public, isReadOnly: true, isStatic: true,
+            defaultValue: value, documentation: new CommentNode($"Declared {name} value.", CommentKind.Xml));
     
     
     /// <summary>Builds an enum source file with its required JSON and serialization imports.</summary>
@@ -1048,15 +970,12 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     
     // Приватные вспомогательные методы для IR
     
-    /// <summary>
-    /// Имена C#-типов, отображаемых на value-типы (struct/enum) — для них <c>= default!;</c> не
-    /// требуется по смыслу (default — валидное значение, а не null), но и не вредит.
-    /// </summary>
+    /// <summary>Value types that need no reference initializer for nullable analysis.</summary>
     private static readonly HashSet<string> KnownValueTypeNames = new(StringComparer.Ordinal)
     {
         "int", "uint", "long", "ulong", "short", "ushort", "byte", "sbyte",
         "double", "float", "decimal", "bool", "char",
-        "DateTime", "DateOnly", "TimeOnly", "TimeSpan", "Guid", "void"
+        "DateTime", "DateTimeOffset", "DateOnly", "TimeOnly", "TimeSpan", "Guid", "void"
     };
 
     /// <summary>
@@ -1102,22 +1021,14 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         // Используем только системные типы и типы из других namespace'ов, если они нужны
         var dependencies = new HashSet<string>();
         
-        if (model.Properties.Any(property => RequiresJsonPropertyName(property) || AcceptsNumericString(property)))
+        if (model.Properties.Any(property => RequiresJsonPropertyName(property) || AcceptsNumericString(property) ||
+            _options.DetailedValidation && PropertyConstraints(property)?.HasDefault == true))
             dependencies.Add("System.Text.Json.Serialization");
         
         // Добавляем using для атрибутов валидации, если они используются
         if (_options.GenerateValidationAttributes)
         {
-            var hasValidationAttributes = model.Properties.Any(p => 
-                p.IsRequired || 
-                (p.Constraints != null && (
-                    p.Constraints.MinLength.HasValue ||
-                    p.Constraints.MaxLength.HasValue ||
-                    p.Constraints.Min.HasValue ||
-                    p.Constraints.Max.HasValue ||
-                    p.Constraints.ExclusiveMin.HasValue ||
-                    p.Constraints.ExclusiveMax.HasValue ||
-                    !string.IsNullOrEmpty(p.Constraints.Pattern))));
+            var hasValidationAttributes = model.Properties.Any(p => p.IsRequired || PropertyConstraints(p) is not null);
             
             if (hasValidationAttributes)
             {
@@ -1248,14 +1159,16 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             thenBlock: new BlockNode(statements.ToImmutableList()));
     }
     
-    /// <summary>Resolves a schema default to a typed primitive literal or a declared enum member.</summary>
+    /// <summary>Resolves a schema default to a scalar literal, a constructor or a declared enum member.</summary>
     /// <param name="property">The property whose schema declares the default.</param>
     /// <returns>The typed default expression, or null when no valid default exists.</returns>
     private ExpressionNode? BuildPropertyDefault(IrProperty property)
     {
-        if (property.Constraints?.DefaultValue is not { } rawDefault)
+        var type = UnwrapNullableOrOptional(property.Type);
+        var constraints = PropertyConstraints(property);
+        if (constraints?.DefaultValue is not { } rawDefault)
             return null;
-        if (UnwrapNullableOrOptional(property.Type) is IrModelReference reference &&
+        if (type is IrModelReference reference &&
             EnumsByName.TryGetValue(reference.ModelName, out var enumModel))
         {
             var target = NormalizeRawValue(rawDefault);
@@ -1265,24 +1178,81 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                         Convert.ToString(target, CultureInfo.InvariantCulture), StringComparison.Ordinal)
                     : target is not null && NormalizeRawValue(value.Value) is { } enumValue &&
                         ToInvariantIntegerText(enumValue) is { } integer && integer == ToInvariantIntegerText(target));
-            var enumTypeName = string.IsNullOrEmpty(_modelNamespace)
-                ? $"global::{reference.ModelName}"
-                : $"global::{_modelNamespace}.{reference.ModelName}";
+            var enumTypeName = _options.ExternalTypes.GetValueOrDefault(reference.ModelName)
+                ?? (string.IsNullOrEmpty(_modelNamespace)
+                    ? $"global::{reference.ModelName}"
+                    : $"global::{_modelNamespace}.{reference.ModelName}");
             return member is null ? null : new MemberAccessExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode(enumTypeName)), new IdentifierNode(GetEnumMemberName(member)));
         }
 
-        return UnwrapNullableOrOptional(property.Type) is IrPrimitiveType primitive
-            ? BuildTypedLiteral(rawDefault, primitive.PrimitiveKind, primitive.Format)
-            : null;
+        if (type is not IrPrimitiveType primitive)
+            return null;
+        if (primitive.PrimitiveKind is IrPrimitiveKind.Uuid or IrPrimitiveKind.Date or IrPrimitiveKind.Time or IrPrimitiveKind.DateTime)
+            return BuildConstructedDefault(primitive.PrimitiveKind, NormalizeRawValue(rawDefault) as string);
+        return BuildTypedLiteral(rawDefault, primitive.PrimitiveKind, primitive.Format, constraints);
     }
+
+    /// <summary>Validates structured wire defaults at generation time and emits culture-independent constructors.</summary>
+    /// <param name="kind">The declared scalar kind.</param>
+    /// <param name="text">The original string token, without JSON quoting.</param>
+    /// <returns>A typed initializer retaining all seven tick digits, or null for a malformed or lossy value.</returns>
+    private ExpressionNode? BuildConstructedDefault(IrPrimitiveKind kind, string? text)
+    {
+        if (string.IsNullOrEmpty(text) || text.AsSpan().Trim().Length != text.Length)
+            return null;
+
+        var culture = CultureInfo.InvariantCulture;
+        if (kind == IrPrimitiveKind.Uuid && Guid.TryParseExact(text, "D", out var guid))
+            return ConstructScalar("Guid", new LiteralExpressionNode(guid.ToString("D"), LiteralKind.String));
+        if (kind == IrPrimitiveKind.Date && DateOnly.TryParseExact(text, "yyyy-MM-dd", culture, DateTimeStyles.None, out var date))
+            return ConstructScalar("DateOnly", new LiteralExpressionNode(date.Year, LiteralKind.Number),
+                new LiteralExpressionNode(date.Month, LiteralKind.Number), new LiteralExpressionNode(date.Day, LiteralKind.Number));
+        if (kind == IrPrimitiveKind.Time && !text.EndsWith('.') &&
+            TimeOnly.TryParseExact(text, ["HH:mm:ss", "HH:mm:ss.FFFFFFF"], culture, DateTimeStyles.None, out var time))
+            return ConstructScalar("TimeOnly", TickLiteral(time.Ticks));
+
+        if (kind != IrPrimitiveKind.DateTime || text.Length < 20)
+            return null;
+        var utc = text[^1] is 'Z' or 'z';
+        var offsetStart = text.Length - (utc ? 1 : 6);
+        if (offsetStart < 19 || text[offsetStart - 1] == '.' || text[10] is not ('T' or 't') ||
+            (!utc && (text[offsetStart] is not ('+' or '-') || text[^3] != ':')))
+            return null;
+        var normalized = text.ToUpperInvariant();
+        if (!DateTimeOffset.TryParseExact(normalized,
+                ["yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'",
+                 "yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz"],
+                culture, DateTimeStyles.AssumeUniversal, out var stamp))
+            return null;
+
+        return _options.UseDateTimeOffset
+            ? ConstructScalar("DateTimeOffset", TickLiteral(stamp.Ticks), ConstructScalar("TimeSpan", TickLiteral(stamp.Offset.Ticks)))
+            : ConstructScalar("DateTime", TickLiteral(stamp.UtcTicks), new MemberAccessExpressionNode(
+                new IdentifierExpressionNode(new IdentifierNode("global::System.DateTimeKind")), new IdentifierNode("Utc")));
+    }
+
+    /// <summary>Qualifies constructor targets so model member names cannot shadow framework types.</summary>
+    /// <param name="name">The framework type selected by the generator.</param>
+    /// <param name="arguments">Validated typed constructor arguments.</param>
+    /// <returns>The object creation expression.</returns>
+    private static CallExpressionNode ConstructScalar(string name, params ExpressionNode[] arguments) =>
+        new(new IdentifierExpressionNode(new IdentifierNode("global::System." + name)), arguments, isNewExpression: true);
+
+    /// <summary>Emits ticks directly without truncating fractional seconds to milliseconds.</summary>
+    /// <param name="ticks">The exact number of 100-nanosecond intervals.</param>
+    /// <returns>The signed long literal.</returns>
+    private static LiteralExpressionNode TickLiteral(long ticks) =>
+        new(ticks.ToString(CultureInfo.InvariantCulture) + "L", LiteralKind.Number);
 
     /// <summary>Builds a schema-typed literal only when its value fits the emitted C# type.</summary>
     /// <param name="value">The boxed primitive or JSON value extracted from the schema.</param>
     /// <param name="targetKind">The declared schema primitive kind.</param>
     /// <param name="format">The explicit schema format, if it distinguishes C# numeric types.</param>
+    /// <param name="constraints">Numeric limits on the schema that supplied the default, if any.</param>
     /// <returns>A valid C# literal, or null when the value cannot be represented faithfully.</returns>
-    private static LiteralExpressionNode? BuildTypedLiteral(object? value, IrPrimitiveKind targetKind, string? format = null)
+    private static LiteralExpressionNode? BuildTypedLiteral(object? value, IrPrimitiveKind targetKind,
+        string? format = null, IrPropertyConstraints? constraints = null)
     {
         value = NormalizeRawValue(value);
         if (value == null)
@@ -1291,34 +1261,25 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         switch (targetKind)
         {
             case IrPrimitiveKind.Integer:
-            {
-                var text = ToInvariantIntegerText(value);
-                return text != null && int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)
-                    ? new LiteralExpressionNode(text, LiteralKind.Number)
-                    : null;
-            }
-            case IrPrimitiveKind.Long when format == "uint64":
-            {
-                return ExactDecimal.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), out var number)
-                    && number >= 0 && number <= ulong.MaxValue && decimal.Truncate(number) == number
-                    ? new LiteralExpressionNode(((ulong)number).ToString(CultureInfo.InvariantCulture) + "UL", LiteralKind.Number)
-                    : null;
-            }
             case IrPrimitiveKind.Long:
             {
-                var text = ToInvariantIntegerText(value);
-                return text != null ? new LiteralExpressionNode(text + "L", LiteralKind.Number) : null;
+                var (_, minimum, maximum, suffix) = CSharpIrTypeMapper.IntegerType(targetKind, format);
+                var text = ToInvariantIntegerText(value, minimum, maximum, constraints);
+                return text != null ? new LiteralExpressionNode(text + suffix, LiteralKind.Number) : null;
             }
             case IrPrimitiveKind.Number when format == "decimal":
             {
                 return ExactDecimal.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), out var number)
+                    && AcceptsNumber(number, constraints)
                     ? new LiteralExpressionNode(number.ToString(CultureInfo.InvariantCulture) + "m", LiteralKind.Number)
                     : null;
             }
             case IrPrimitiveKind.Number:
             {
-                var text = ToInvariantDoubleText(value);
-                return text != null ? new LiteralExpressionNode(text + "d", LiteralKind.Number) : null;
+                var text = format == "float"
+                    ? ToFloatingLiteral<float>(value, constraints, "f")
+                    : ToFloatingLiteral<double>(value, constraints, "d");
+                return text != null ? new LiteralExpressionNode(text, LiteralKind.Number) : null;
             }
             case IrPrimitiveKind.Boolean:
             {
@@ -1328,24 +1289,13 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             case IrPrimitiveKind.String:
                 return new LiteralExpressionNode(value.ToString() ?? string.Empty, LiteralKind.String);
             default:
-                // Uuid/DateTime/Date/Time/Any/Binary/ByteArray/File/Void/Null — голый строковый литерал
-                // сюда не подходит (например, Guid), а конвертирующих выражений (Guid.Parse(...)) мы не
-                // строим. Пропускаем инициализатор — не рискуем некомпилируемым кодом.
                 return null;
         }
     }
 
-    /// <summary>
-    /// Разворачивает "сырое" значение default/enum до plain CLR-примитива или строки.
-    /// Источники расходятся по представлению: property-дефолты (<c>IrBuilder.ExtractDefaultValue</c>)
-    /// дают <c>JsonValue.GetValue&lt;object&gt;()</c>, который для значений, распарсенных из текста
-    /// (<c>JsonNode.Parse</c>), возвращает не boxed int/bool, а <b>boxed <see cref="JsonElement"/></b>
-    /// (проверено эмпирически: <c>JsonNode.Parse("0")</c> → <c>JsonValue.GetValue&lt;object&gt;()</c> →
-    /// <see cref="JsonElement"/> с <see cref="JsonValueKind.Number"/>, а не <see cref="int"/>) — именно
-    /// это боксирование под <c>_ =&gt; LiteralKind.String</c> в старом коде и превращало числовой default
-    /// в квотированную строку. Сырые значения enum'ов (<see cref="IrEnumValue.Value"/>) — это сам
-    /// <see cref="JsonNode"/>, ещё не развёрнутый через <c>GetValue&lt;object&gt;()</c>.
-    /// </summary>
+    /// <summary>Unwraps defaults and enum members without converting a JSON number through a floating-point type.</summary>
+    /// <param name="value">A boxed scalar, JSON element or JSON node from the IR.</param>
+    /// <returns>The scalar value, original number token, or null for a missing value.</returns>
     private static object? NormalizeRawValue(object? value)
     {
         switch (value)
@@ -1356,8 +1306,6 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 return element.ValueKind switch
                 {
                     JsonValueKind.String => element.GetString(),
-                    // GetRawText() для числа — это ровно исходный JSON-текст ("0", "30", "1.5"),
-                    // валидный и как C#-числовой литерал.
                     JsonValueKind.Number => element.GetRawText(),
                     JsonValueKind.True => true,
                     JsonValueKind.False => false,
@@ -1367,13 +1315,15 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             case JsonValue jsonValue:
                 return NormalizeRawValue(TryGetJsonValue(jsonValue));
             case JsonNode jsonNode:
-                // JsonObject/JsonArray как default примитивного свойства — не наш случай, best-effort.
                 return jsonNode.ToString();
             default:
                 return value;
         }
     }
 
+    /// <summary>Reads either a CLR scalar or the backing JSON element of a parsed value.</summary>
+    /// <param name="jsonValue">The scalar JSON node.</param>
+    /// <returns>The boxed value, falling back to its text when unboxing is unavailable.</returns>
     private static object? TryGetJsonValue(JsonValue jsonValue)
     {
         try
@@ -1388,36 +1338,74 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
 
     /// <summary>Formats an exact integer without rounding, overflow, or floating-point precision loss.</summary>
     /// <param name="value">The boxed numeric value or invariant schema text.</param>
-    /// <returns>A signed 64-bit integer literal, or null for fractional and out-of-range inputs.</returns>
-    private static string? ToInvariantIntegerText(object value)
+    /// <param name="minimum">The smallest permitted CLR integer, defaulting to the signed enum domain.</param>
+    /// <param name="maximum">The largest permitted CLR integer, defaulting to the signed enum domain.</param>
+    /// <param name="constraints">Additional bounds on a property default.</param>
+    /// <returns>Integer digits without a suffix, or null for fractional and out-of-range inputs.</returns>
+    private static string? ToInvariantIntegerText(object value, decimal minimum = long.MinValue,
+        decimal maximum = long.MaxValue, IrPropertyConstraints? constraints = null)
     {
-        if (value is bool)
+        var text = Convert.ToString(value, CultureInfo.InvariantCulture);
+        if (!ExactDecimal.TryParse(text, out var number) || decimal.Truncate(number) != number ||
+            number < minimum || number > maximum || !AcceptsNumber(number, constraints))
             return null;
 
+        return number.ToString("0", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>Checks exact bounds and divisibility before emitting a numeric initializer.</summary>
+    /// <param name="number">The exact schema number.</param>
+    /// <param name="limits">The optional constraints for its property.</param>
+    /// <returns>True when the number satisfies every specified numeric constraint.</returns>
+    private static bool AcceptsNumber(decimal number, IrPropertyConstraints? limits) =>
+        limits is null || !(number < limits.Min || number > limits.Max ||
+            number <= limits.ExclusiveMin || number >= limits.ExclusiveMax) &&
+            (limits.MultipleOf is not { } step || (step > 0 && number % step == 0));
+
+    /// <summary>Builds a finite literal only when the target type preserves the original JSON number on the wire.</summary>
+    /// <typeparam name="T">The chosen IEEE floating-point type.</typeparam>
+    /// <param name="value">The boxed numeric value or invariant schema text.</param>
+    /// <param name="constraints">The numeric constraints of the schema supplying the default.</param>
+    /// <param name="suffix">The matching C# literal suffix.</param>
+    /// <returns>The round-trip literal, or null for invalid tokens, overflow, underflow or precision loss.</returns>
+    private static string? ToFloatingLiteral<T>(object value, IrPropertyConstraints? constraints, string suffix)
+        where T : struct, System.Numerics.IFloatingPointIeee754<T>
+    {
         var text = Convert.ToString(value, CultureInfo.InvariantCulture);
-        if (!decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) ||
-            decimal.Truncate(number) != number || number < long.MinValue || number > long.MaxValue)
+        if (text is null || !T.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) || !T.IsFinite(number))
+            return null;
+
+        var literal = number.ToString("R", CultureInfo.InvariantCulture);
+        try
+        {
+            using var source = JsonDocument.Parse(text);
+            using var output = JsonDocument.Parse(literal);
+            if (!JsonElement.DeepEquals(source.RootElement, output.RootElement))
+                return null;
+        }
+        catch (JsonException)
         {
             return null;
         }
 
-        return ((long)number).ToString(CultureInfo.InvariantCulture);
-    }
+        if (constraints is null)
+            return literal + suffix;
+        if (ExactDecimal.TryParse(text, out var exact))
+            return AcceptsNumber(exact, constraints) ? literal + suffix : null;
 
-    /// <summary>Formats finite floating-point defaults as invariant round-trip literals.</summary>
-    /// <param name="value">The boxed numeric value or invariant schema text.</param>
-    /// <returns>A finite double literal, or null when the input cannot be represented.</returns>
-    private static string? ToInvariantDoubleText(object value)
-    {
-        if (value is bool)
+        // The IEEE exponent range includes subnormals and large values outside the decimal domain.
+        if (constraints.Min is { } min && number < T.CreateChecked(min) ||
+            constraints.Max is { } max && number > T.CreateChecked(max) ||
+            constraints.ExclusiveMin is { } lower && number <= T.CreateChecked(lower) ||
+            constraints.ExclusiveMax is { } upper && number >= T.CreateChecked(upper) ||
+            constraints.MultipleOf is not null)
             return null;
-
-        var text = Convert.ToString(value, CultureInfo.InvariantCulture);
-        return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && double.IsFinite(number)
-            ? number.ToString("R", CultureInfo.InvariantCulture)
-            : null;
+        return literal + suffix;
     }
 
+    /// <summary>Accepts native booleans and their textual representations.</summary>
+    /// <param name="value">The normalized schema default.</param>
+    /// <returns>The lowercase C# literal or null for an invalid value.</returns>
     private static string? ToInvariantBoolText(object value)
     {
         return value switch
@@ -1561,26 +1549,43 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         return compilationUnits;
     }
     
-    /// <summary>
-    /// Строит CompilationUnit из IrClient
-    /// </summary>
-    /// <summary>
-    /// Разводит имена операции и клиента: в C# член не может называться так же, как содержащий его
-    /// тип (CS0542), а такое совпадение возникает всякий раз, когда operationId повторяет имя
-    /// группы. Совпавшая операция получает префикс HTTP-метода — он есть у каждой операции, поэтому
-    /// имя остаётся однозначным и предсказуемым.
-    /// </summary>
-    /// <param name="client">Клиент из промежуточного представления.</param>
-    /// <returns>Тот же клиент либо его копия с переименованной операцией.</returns>
-    private static IrClient ResolveMemberNameCollisions(IrClient client)
+    /// <summary>Reserves schema names for DTOs and assigns a distinct CLR name to a conflicting client.</summary>
+    /// <param name="client">The original client, also used to name its output file.</param>
+    /// <returns>The name shared by the client, interface, decorator and DI registration.</returns>
+    internal string ResolveClientName(IrClient client)
     {
-        if (!client.Operations.Any(operation => string.Equals(operation.MethodName, client.Name, StringComparison.Ordinal)))
+        var candidate = client.Name;
+        var suffix = 1;
+        while (DocumentContext.KnownTypeNames.Contains(candidate) ||
+            _options.GenerateInterfaces && DocumentContext.KnownTypeNames.Contains("I" + candidate) ||
+            (_options.GenerateTraces || _options.GenerateMetrics) &&
+                DocumentContext.KnownTypeNames.Contains(candidate + "TelemetryDecorator") ||
+            candidate != client.Name && DocumentContext.Document.Clients.Any(other => other.Name == candidate))
+        {
+            candidate = client.Name + "Client" + (suffix == 1 ? "" : suffix.ToString(CultureInfo.InvariantCulture));
+            suffix++;
+        }
+        return candidate;
+    }
+
+    /// <summary>Resolves the client type before prefixing operations that would hide it or its validation options.</summary>
+    /// <param name="client">The normalized HTTP client.</param>
+    /// <returns>The original client or a copy with distinct CLR names and unchanged operation identifiers.</returns>
+    private IrClient ResolveMemberNameCollisions(IrClient client)
+    {
+        var className = ResolveClientName(client);
+        if (className != client.Name)
+            client = new IrClient(client) { Name = className };
+
+        if (!client.Operations.Any(operation => operation.MethodName == client.Name ||
+            _options.DetailedValidation && operation.MethodName == "ValidationOptions"))
         {
             return client;
         }
 
         var operations = client.Operations
-            .Select(operation => string.Equals(operation.MethodName, client.Name, StringComparison.Ordinal)
+            .Select(operation => operation.MethodName == client.Name ||
+                _options.DetailedValidation && operation.MethodName == "ValidationOptions"
                 ? new IrOperation(operation) { MethodName = ToPascalCase(operation.HttpMethod) + operation.MethodName,
                     OriginalMethodName = operation.OriginalMethodName }
                 : operation)
@@ -1885,9 +1890,11 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <summary>Allocates schema parameters around generated request and cancellation arguments.</summary>
     /// <param name="operation">The operation whose source parameter names are made unique.</param>
     /// <returns>The operation with unchanged wire names and collision-free source identifiers.</returns>
-    private static IrOperation ResolveMethodParameterCollisions(IrOperation operation)
+    private IrOperation ResolveMethodParameterCollisions(IrOperation operation)
     {
         var usedNames = new HashSet<string>(["request", "cancellationToken"], StringComparer.Ordinal);
+        if (_options.DetailedValidation)
+            usedNames.Add(RuleClass(operation));
         IrParameter Resolve(IrParameter parameter)
         {
             var name = parameter.Name;
@@ -1900,7 +1907,9 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         {
             PathParameters = operation.PathParameters.Select(Resolve).ToArray(),
             QueryParameters = operation.QueryParameters.Select(Resolve).ToArray(),
-            HeaderParameters = operation.HeaderParameters.Select(Resolve).ToArray()
+            HeaderParameters = operation.HeaderParameters
+                .Where(header => header.IsRequired || !_options.TransportManagedHeaders.Contains(header.OriginalName, StringComparer.OrdinalIgnoreCase))
+                .Select(Resolve).ToArray()
         };
     }
 
@@ -2019,6 +2028,9 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                     member: new IdentifierNode("ThrowIfCancellationRequested"))))
         };
 
+        statements.AddRange(_options.DetailedValidation
+            ? BuildDetailedInputChecks(operation, Local)
+            : BuildInputChecks(operation));
         var successResponses = GetSuccessResponses(operation);
         var successResponse = SelectSuccessResponse(successResponses);
         var streamResponse = !withResponse && IsStreamingResponse(successResponse);
@@ -2040,7 +2052,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         
         // Строим URL по частям, заменяя {param} на значения
         // A relative path retains the gateway prefix for streaming and metadata methods.
-        var basePath = withResponse || streamResponse ? operation.Path.TrimStart('/') : operation.Path;
+        var basePath = operation.Path.TrimStart('/');
         var appendMethod = new MemberAccessExpressionNode(
             @object: new IdentifierExpressionNode(new IdentifierNode(Local("urlBuilder"))),
             member: new IdentifierNode("Append"));
@@ -2102,7 +2114,9 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 if (pathParam != null)
                 {
                     var paramExpr = new IdentifierExpressionNode(new IdentifierNode(pathParam.Name));
-                    var paramValue = BuildQueryValueExpression(paramExpr);
+                    var paramValue = UnwrapNullableOrOptional(pathParam.Type) is IrArrayType
+                        ? BuildJoinedParameterExpression(paramExpr, ",", escape: true)
+                        : BuildQueryValueExpression(paramExpr);
 
                     var appendParamCall = new CallExpressionNode(
                         target: appendMethod,
@@ -2299,9 +2313,18 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
 
                 value = BuildJoinedParameterExpression(headerParameter, ",", escape: false);
             }
-            var add = new ExpressionStatementNode(new CallExpressionNode(
+            var addHeaderCall = new CallExpressionNode(
                 target: addHeader,
-                arguments: new ExpressionNode[] { new LiteralExpressionNode(parameter.OriginalName, LiteralKind.String), value }.ToImmutableList()));
+                arguments: [new LiteralExpressionNode(parameter.OriginalName, LiteralKind.String), value]);
+            var failure = _options.DetailedValidation
+                ? new ThrowStatementNode(ValidationCall(Local, "InvalidHeader", [ValidationString(parameter.OriginalName)]))
+                : new ThrowStatementNode(new CallExpressionNode(
+                    new IdentifierExpressionNode(new IdentifierNode("ArgumentException")),
+                    [new LiteralExpressionNode("HTTP request header could not be added.", LiteralKind.String),
+                        new LiteralExpressionNode(parameter.Name, LiteralKind.String)], isNewExpression: true));
+            var add = new IfStatementNode(
+                new BinaryExpressionNode(addHeaderCall, BinaryOperator.Equal, new LiteralExpressionNode("false", LiteralKind.Boolean)),
+                new BlockNode([failure]));
             requestMessageUsingBodyStatements.Add(parameter.IsRequired ? add : BuildNotNullGuard(parameter.Name, add));
         }
 
@@ -2314,19 +2337,63 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 @object: new IdentifierExpressionNode(new IdentifierNode(Local("requestMessage"))),
                 member: new IdentifierNode("Content"));
 
-            if (operation.RequestBody.IsMultipartFormData)
+            if (operation.RequestBody.IsMultipartFormData || operation.RequestBody.IsFormUrlEncoded)
             {
-                var multipartFactory = new MemberAccessExpressionNode(
-                    @object: new IdentifierExpressionNode(new IdentifierNode("MultipartFormDataContentFactory")),
-                    member: new IdentifierNode("Create"));
-                var multipartContent = new CallExpressionNode(
-                    target: multipartFactory,
-                    arguments: new[] { requestBodyParam }.ToImmutableList());
-                var multipartAssign = new BinaryExpressionNode(
-                    left: requestMessageContent,
-                    @operator: BinaryOperator.Assign,
-                    right: multipartContent);
-                requestContentStatements.Add(new ExpressionStatementNode(multipartAssign));
+                var multipart = operation.RequestBody.IsMultipartFormData;
+                var factory = new MemberAccessExpressionNode(
+                    new IdentifierExpressionNode(new IdentifierNode(multipart ? "MultipartFormDataContentFactory" : "HttpWireValueFormatter")),
+                    new IdentifierNode(multipart ? "Create" : "Form"));
+                var content = new CallExpressionNode(factory, [requestBodyParam]);
+                requestContentStatements.Add(new ExpressionStatementNode(
+                    new BinaryExpressionNode(requestMessageContent, BinaryOperator.Assign, content)));
+            }
+            else if (operation.RequestBody.ContentType is { } rawType &&
+                     rawType.Split(';', 2)[0].Trim().ToLowerInvariant() is "text/plain" or "application/octet-stream")
+            {
+                var media = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(rawType);
+                var binary = string.Equals(media.MediaType, "application/octet-stream", StringComparison.OrdinalIgnoreCase);
+                var type = UnwrapNullableOrOptional(operation.RequestBody.Type);
+                var supported = binary
+                    ? type is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray }
+                    : IsEnumReference(type) || type is IrPrimitiveType
+                        { PrimitiveKind: not (IrPrimitiveKind.File or IrPrimitiveKind.Void or IrPrimitiveKind.Any or IrPrimitiveKind.Null) };
+                if (!supported)
+                    throw new NotSupportedException($"C# operation '{operation.MethodName}' has an incompatible request schema for '{rawType}'.");
+
+                if (operation.RequestBody.IsRequired && BuildType(operation.RequestBody.Type) is NullableTypeNode)
+                    requestContentStatements.Add(new ExpressionStatementNode(new CallExpressionNode(
+                        new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("ArgumentNullException")),
+                            new IdentifierNode("ThrowIfNull")), [requestBodyParam])));
+                ExpressionNode content;
+                if (binary)
+                {
+                    content = new CallExpressionNode(new IdentifierExpressionNode(new IdentifierNode("ByteArrayContent")),
+                        [requestBodyParam], isNewExpression: true);
+                }
+                else
+                {
+                    var format = new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("HttpWireValueFormatter")),
+                        new IdentifierNode("Format"));
+                    var encoding = new IdentifierExpressionNode(new IdentifierNode("Encoding"));
+                    ExpressionNode charset = media.CharSet is { } name
+                        ? new CallExpressionNode(new MemberAccessExpressionNode(encoding, new IdentifierNode("GetEncoding")),
+                            [new LiteralExpressionNode(name.Trim('"'), LiteralKind.String)])
+                        : new MemberAccessExpressionNode(encoding, new IdentifierNode("UTF8"));
+                    content = new CallExpressionNode(new IdentifierExpressionNode(new IdentifierNode("StringContent")),
+                        [new CallExpressionNode(format, [requestBodyParam]), charset, new LiteralExpressionNode("text/plain", LiteralKind.String)],
+                        isNewExpression: true);
+                }
+                requestContentStatements.Add(new ExpressionStatementNode(
+                    new BinaryExpressionNode(requestMessageContent, BinaryOperator.Assign, content)));
+                if (binary || media.Parameters.Count > 0)
+                {
+                    var headers = new MemberAccessExpressionNode(requestMessageContent, new IdentifierNode("Headers"));
+                    var header = new MemberAccessExpressionNode(headers, new IdentifierNode("ContentType"));
+                    var parse = new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("MediaTypeHeaderValue")),
+                        new IdentifierNode("Parse"));
+                    requestContentStatements.Add(new ExpressionStatementNode(new BinaryExpressionNode(header, BinaryOperator.Assign,
+                        new CallExpressionNode(parse, [new LiteralExpressionNode(rawType, LiteralKind.String)]))));
+                }
             }
             else
             {
@@ -2373,7 +2440,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
 
         if (withResponse)
         {
-            requestMessageUsingBodyStatements.Add(BuildMetadataSend(operation, successResponse, Local("requestMessage")));
+            requestMessageUsingBodyStatements.AddRange(BuildMetadataSend(operation, successResponse, Local));
             return BuildRequestBlock(statements, requestMessageVar, requestMessageUsingBodyStatements);
         }
 
@@ -2386,7 +2453,9 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                     new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("HttpCompletionOption")), new IdentifierNode("ResponseHeadersRead")),
                     new IdentifierExpressionNode(new IdentifierNode("cancellationToken")),
                 ]);
-            requestMessageUsingBodyStatements.Add(new ReturnStatementNode(new AwaitExpressionNode(send)));
+            var streamed = new AwaitExpressionNode(send);
+            requestMessageUsingBodyStatements.Add(new ReturnStatementNode(ValidateResponseHeaders(operation)
+                ? ValidationCall(Local, "CheckedResponse", [streamed]) : streamed));
             return BuildRequestBlock(statements, requestMessageVar, requestMessageUsingBodyStatements);
         }
 
@@ -2428,7 +2497,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var responseMessageVar = new VariableDeclarationStatementNode(
             name: new IdentifierNode(Local("responseMessage")),
             type: new SimpleTypeNode(new IdentifierNode("HttpResponseMessage"), isPrimitive: false),
-            initializer: awaitSend);
+            initializer: ValidateResponseHeaders(operation) ? ValidationCall(Local, "CheckedResponse", [awaitSend]) : awaitSend);
         
         var responseMessageUsingBodyStatements = new List<StatementNode>();
         
@@ -2507,8 +2576,32 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var ifStatements = new List<StatementNode>();
         var elseStatements = new List<StatementNode>();
         
-        // Success branch: десериализуем в success type и помещаем в промежуточную переменную response
-        if (successType != null)
+        // Keep text scalar decoding and JSON validation on the same typed path.
+        var hasText = MetadataRepresentations(operation).Any(entry => entry.Type is not null &&
+            (entry.Status == -2 || entry.Status is >= 200 and < 300) && entry.MediaType == "text/plain");
+        if (hasText && successResponse?.Type is { } scalar)
+        {
+            var content = new IdentifierExpressionNode(new IdentifierNode(Local("responseContent")));
+            var normalize = new CallExpressionNode(new MemberAccessExpressionNode(
+                new IdentifierExpressionNode(new IdentifierNode("HttpWireValueFormatter")), new IdentifierNode("NormalizeResponse")),
+                [content, new IdentifierExpressionNode(new IdentifierNode(Local("responseMessage"))), ValidationType(scalar)]);
+            ifStatements.Add(new ExpressionStatementNode(new BinaryExpressionNode(content, BinaryOperator.Assign, normalize)));
+        }
+        if (_options.DetailedValidation && successResponse?.Type is { } detailedType)
+        {
+            var status = new IdentifierExpressionNode(new IdentifierNode(Local("statusCodeInt")));
+            var required = BuildRequiredSuccessBodyCondition(successResponses, status);
+            ifStatements.Add(new ReturnStatementNode(ValidationCall(Local, "Read", [
+                new IdentifierExpressionNode(new IdentifierNode(Local("responseContent"))),
+                status,
+                required ?? new LiteralExpressionNode(false, LiteralKind.Boolean),
+                new IdentifierExpressionNode(new IdentifierNode("cancellationToken")),
+                RuleReference(operation, "SuccessBody")
+            ], detailedType is IrOptionalType && successType is not NullableTypeNode
+                ? new NullableTypeNode(successType!)
+                : successType)));
+        }
+        else if (successType != null)
         {
             var emptySuccessStatements = new List<StatementNode>();
             var statusCodeInt = new IdentifierExpressionNode(new IdentifierNode(Local("statusCodeInt")));
@@ -2565,7 +2658,12 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             var responseVar = new VariableDeclarationStatementNode(
                 name: new IdentifierNode(Local("response")),
                 type: nullableSuccessType,
-                initializer: new AwaitExpressionNode(deserializeCall));
+                initializer: hasText
+                    ? new CallExpressionNode(new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("JsonSerializer")),
+                            new IdentifierNode("Deserialize")),
+                        [new IdentifierExpressionNode(new IdentifierNode(Local("responseContent"))), serializerOptions],
+                        genericTypeArgument: successType)
+                    : new AwaitExpressionNode(deserializeCall));
 
             var readBodyStatements = new List<StatementNode> { responseVar };
             var responseExpr = new IdentifierExpressionNode(new IdentifierNode(Local("response")));
@@ -2577,11 +2675,12 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                         new LiteralExpressionNode("null", LiteralKind.Null)),
                     thenBlock: new BlockNode([BuildInvalidSuccessBodyThrow(Local, "Response deserialization returned null")])));
             }
+            var properties = GetInspectableProperties(schemaType);
+            readBodyStatements.AddRange(BuildResponseChecks(properties, schemaType, Local));
             readBodyStatements.Add(new ReturnStatementNode(new CastExpressionNode(successType, responseExpr)));
             ifStatements.Add(new TryCatchStatementNode(
                 new BlockNode(readBodyStatements.ToImmutableList()),
-                [new CatchClauseNode(new BlockNode([BuildInvalidSuccessBodyThrow(Local, "Successful response body is invalid JSON")]),
-                    BuildSimpleType("JsonException"))]));
+                [BuildInvalidJsonCatch(properties, Local)]));
         }
         else
         {
@@ -2622,7 +2721,11 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             innerException: null)));
 
         var thenBlock = new BlockNode(ifStatements.ToImmutableList());
-        var elseBlock = new BlockNode(elseStatements.ToImmutableList());
+        var elseBlock = _options.DetailedValidation
+            ? new BlockNode([new ThrowStatementNode(new CallExpressionNode(
+                new IdentifierExpressionNode(new IdentifierNode("ApiException")),
+                [statusCodeExpr, ValidationString("Unexpected status code")], isNewExpression: true))])
+            : new BlockNode(elseStatements.ToImmutableList());
         var ifStatement = new IfStatementNode(
             condition: isSuccessAnd,
             thenBlock: thenBlock,
@@ -2832,7 +2935,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <param name="operation">The operation whose successful responses are exposed by the client.</param>
     /// <returns>Successful statuses with their selected body types and media names.</returns>
     /// <exception cref="NotSupportedException">A typed status has no supported representation or has incompatible body types.</exception>
-    private static IReadOnlyList<IrResponse> GetSuccessResponses(IrOperation operation)
+    private IReadOnlyList<IrResponse> GetSuccessResponses(IrOperation operation)
     {
         var result = new List<IrResponse>();
         foreach (var response in operation.Responses)
@@ -2859,8 +2962,17 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             var json = typed.Where(media => IsJsonMediaType(media.Name)).ToArray();
             if (json.Length == 0)
             {
+                var text = typed.FirstOrDefault(media => NormalizeMetadataMediaType(media.Name) == "text/plain" &&
+                    SupportedResponseType(media.Name, media.Type) is not null);
+                if (text is not null)
+                {
+                    if (typed.Any(media => !AreCompatibleSuccessTypes(text.Type!, media.Type, text.InlineSchema, media.InlineSchema)))
+                        throw new NotSupportedException($"C# operation '{operation.MethodName}' has incompatible media schemas for HTTP {response.StatusCode}. An explicit result union is required.");
+                    result.Add(new IrResponse(response) { Type = text.Type, ContentTypes = ["text/plain"] });
+                    continue;
+                }
                 if (typed.Any(media => !IsBinaryResponseType(media.Type)))
-                    throw new NotSupportedException($"C# operation '{operation.MethodName}' has no supported JSON or binary response for HTTP {response.StatusCode}.");
+                    throw new NotSupportedException($"C# operation '{operation.MethodName}' has no supported JSON, scalar text or binary response for HTTP {response.StatusCode}.");
 
                 result.Add(new IrResponse(response)
                 {
@@ -2891,13 +3003,15 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <param name="type">The response representation's schema type.</param>
     /// <returns>Whether the schema describes raw bytes.</returns>
     private static bool IsBinaryResponseType(IrType? type) => type is not null && UnwrapNullableOrOptional(type) is
-        IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.File };
+        IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.File or IrPrimitiveKind.ByteArray };
 
     /// <summary>Identifies a projected response that hands the unread HTTP body to the caller.</summary>
     /// <param name="response">The resolved response with its supported media names.</param>
     /// <returns>Whether the selected representation is raw binary over a non-JSON media type.</returns>
     private static bool IsStreamingResponse(IrResponse? response) => response is { ContentTypes.Count: > 0 }
-        && IsBinaryResponseType(response.Type) && !response.ContentTypes.Any(IsJsonMediaType);
+        && IsBinaryResponseType(response.Type) && !response.ContentTypes.Any(media =>
+            IsJsonMediaType(media) || NormalizeMetadataMediaType(media) == "text/plain" &&
+            UnwrapNullableOrOptional(response.Type!) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.ByteArray });
 
     /// <summary>Recognizes a concrete JSON media type understood by the generated serializer.</summary>
     /// <param name="value">The declared media name, optionally followed by parameters.</param>
@@ -3006,6 +3120,8 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <summary>Builds the HTTP implementation of the generated client.</summary>
     /// <param name="client">The normalized client and its operations.</param>
     /// <returns>A client with full method documentation when no interface is generated.</returns>
+    /// <exception cref="InvalidOperationException">A generated operation contract conflicts with an existing member.</exception>
+    /// <exception cref="NotSupportedException">The operation has an unsupported request or response representation.</exception>
     private ClassDeclarationNode BuildClientClass(IrClient client)
     {
         var name = new IdentifierNode(client.Name);
@@ -3027,6 +3143,22 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             isReadOnly: true,
             defaultValue: null);
         members.Add(httpClientField);
+
+        if (_options.DetailedValidation)
+        {
+            var reserved = client.Operations.Select(operation => operation.MethodName).ToHashSet(StringComparer.Ordinal);
+            reserved.Add(client.Name);
+            foreach (var operation in client.Operations)
+            {
+                if (!reserved.Add(RuleClass(operation)))
+                    throw new InvalidOperationException($"C# operation rules '{RuleClass(operation)}' conflict with a member of '{client.Name}'.");
+                members.Add(OperationRules(ResolveMethodParameterCollisions(operation)));
+            }
+            members.Add(new PropertyDeclarationNode(new IdentifierNode("ValidationOptions"),
+                new NullableTypeNode(BuildSimpleType("ApiValidationOptions")),
+                accessor: PropertyAccessorKind.GetInit,
+                documentation: new CommentNode("Optional allowlist of numeric and boolean diagnostic values.", CommentKind.Xml)));
+        }
         
         // Добавляем конструктор
         var constructorParams = new List<ParameterDeclarationNode>

@@ -57,13 +57,16 @@ public sealed class IrTypeDependencyGraphBuilder
     }
 
     /// <summary>
-    /// Collects referenced declarations from model properties and composition members.
+    /// Collects referenced declarations from value aliases, model properties and composition members.
     /// </summary>
     /// <param name="model">The model whose dependencies are required.</param>
     /// <returns>The distinct, case-sensitive names referenced by the model.</returns>
     public HashSet<string> ExtractDependenciesFromModel(IrModel model)
     {
         var dependencies = new HashSet<string>(StringComparer.Ordinal);
+
+        if (model.ScalarType is not null)
+            Walk(model.ScalarType, dependencies);
 
         foreach (var property in model.Properties)
             dependencies.UnionWith(ExtractDependenciesFromType(property.Type));

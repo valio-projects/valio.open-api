@@ -7,7 +7,7 @@
   <PropertyGroup>
     <IsPackable>true</IsPackable>
     <PackageId>ValIO.Plugins.Bootstrap</PackageId>
-    <Description>ValIO DI helper: AddAllGeneratorPlugins() registers all 12 language plugins.</Description>
+    <Description>ValIO DI helper: AddAllGeneratorPlugins() registers the bundled language plugins.</Description>
     <PackageTags>valio;codegen;plugins;di</PackageTags>
   </PropertyGroup>
 
@@ -26,6 +26,7 @@
     <ProjectReference Include="..\ValIO.Generators.Swift\ValIO.Generators.Swift.csproj" />
     <ProjectReference Include="..\ValIO.Generators.Dart\ValIO.Generators.Dart.csproj" />
     <ProjectReference Include="..\ValIO.Generators.FSharp\ValIO.Generators.FSharp.csproj" />
+    <ProjectReference Include="..\ValIO.Generators.GDScript\ValIO.Generators.GDScript.csproj" />
     <ProjectReference Include="..\ValIO.Generators.Ruby\ValIO.Generators.Ruby.csproj" />
     <ProjectReference Include="..\ValIO.Generators.Rust\ValIO.Generators.Rust.csproj" />
   </ItemGroup>

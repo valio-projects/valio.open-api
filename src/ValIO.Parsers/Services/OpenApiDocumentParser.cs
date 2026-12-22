@@ -3,6 +3,7 @@ using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.OpenApi;
 using Microsoft.OpenApi.Reader;
+using Microsoft.OpenApi.YamlReader;
 using ValIO.Parsers.Interfaces;
 
 namespace ValIO.Parsers.Services;
@@ -86,7 +87,13 @@ public class OpenApiDocumentParser : IOpenApiDocumentParser
 
         var settings = new OpenApiReaderSettings { LeaveStreamOpen = true };
         settings.AddYamlReader();
-        var readResult = await OpenApiDocument.LoadAsync(stream, format, settings);
+        var input = await OpenApiSchemaInput.ReadAsync(stream, format);
+        var location = stream is FileStream file
+            ? new Uri(file.Name)
+            : settings.BaseUrl ?? new Uri(OpenApiConstants.BaseRegistryUri);
+        var readResult = format == "yaml"
+            ? OpenApiYamlReader.Read(input, location, settings)
+            : new OpenApiJsonReader().Read(input, location, settings);
 
         if (readResult.Diagnostic?.Warnings.Count > 0)
         {

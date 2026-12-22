@@ -131,6 +131,21 @@ public sealed class IdentityZodUuidContractTests
         }
     }
 
+    /// <summary>Checks recursive dictionary values in generated model, request, and response validators.</summary>
+    /// <param name="version">The Zod version used by the generated modules.</param>
+    /// <returns>The asynchronous compilation and runtime assertions.</returns>
+    [TestCase("zod3")]
+    [TestCase("zod4")]
+    [NUnit.Framework.Category("NodeIntegration")]
+    public async Task GeneratedModulesValidateDictionaryValues(string version)
+    {
+        var context = await Generate("TypeScript/zod-contract.json", version);
+        await GeneratedTypeScriptCompiler.Compile(context.GeneratedFiles
+            .Where(file => file.RelativePath.EndsWith(".ts", StringComparison.Ordinal)).ToArray(),
+            "model presence and dictionary values with " + version);
+        await GeneratedTypeScriptRuntime.Run(context, FixtureFile.Read("Runtime/TypeScript/zod-dictionary-values.cjs"));
+    }
+
     /// <summary>Компилирует сгенерированные схему и модель в строгом режиме TypeScript с выбранной основной версией Zod.</summary>
     /// <param name="version">Выбранная версия Zod.</param>
     /// <returns>Задача, завершающаяся после успешной строгой компиляции сгенерированных модели и схемы в TypeScript.</returns>

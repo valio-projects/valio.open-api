@@ -16,7 +16,7 @@ internal sealed class TypeScriptResponseParseRuntimeStep : ICodeGenerationStep
     /// <inheritdoc />
     public bool ShouldExecute(GenerationContext context) => context.Configuration.GenerateClients &&
         context.PluginOptions is TypeScriptGenerationOptions options &&
-        options.Transports.Any(transport => transport is "axios" or "fetch" or "nextjs") &&
+        options.Transports.Any(transport => transport is "axios" or "fetch" or "nextjs" || options.DetailedValidation && transport == "solid") &&
         context.IrDocument.Clients.SelectMany(client => client.Operations)
             .Any(operation => TypeScriptResponseParsing.Enabled(operation, options));
 

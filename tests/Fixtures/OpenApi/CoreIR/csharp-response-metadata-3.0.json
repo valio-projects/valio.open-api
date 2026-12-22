@@ -53,6 +53,10 @@
       "get": {
         "operationId": "ReadOrdinary",
         "tags": ["Receipts"],
+        "parameters": [
+          { "name": "X-Request-ID", "in": "header", "schema": { "type": "string" } },
+          { "name": "X-Application-Key", "in": "header", "required": true, "schema": { "type": "string" } }
+        ],
         "responses": {
           "204": { "description": "An ordinary operation without metadata enabled." }
         }

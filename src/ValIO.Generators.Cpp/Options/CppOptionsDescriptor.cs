@@ -132,6 +132,15 @@ public sealed class CppOptionsDescriptor : IGeneratorOptionsDescriptor
         }
 
         // Unreal Engine options share the descriptor with the standalone profile.
+        if (rawOptions.TryGetValue("emitHttpTelemetry", out var telemetry))
+        {
+            if (telemetry.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                opts.EmitHttpTelemetry = telemetry.GetBoolean();
+            else
+                errorList.Add("Option 'emitHttpTelemetry' must be a boolean");
+        }
+        ValidateTelemetryRuntime(opts, errorList);
+
         string? Str(string key) =>
             rawOptions.TryGetValue(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
         bool? Bool(string key) =>
@@ -163,6 +172,7 @@ public sealed class CppOptionsDescriptor : IGeneratorOptionsDescriptor
             return ["Invalid options type"];
 
         var errors = new List<string>();
+        ValidateTelemetryRuntime(opts, errors);
         if (opts.CxxStandard is not (17 or 20 or 23))
             errors.Add($"Option 'cxxStandard' must be 17, 20 or 23 (got {opts.CxxStandard})");
         if (!Enum.IsDefined(opts.TemporalBackend)) errors.Add("Unknown temporalBackend enum value");
@@ -179,6 +189,15 @@ public sealed class CppOptionsDescriptor : IGeneratorOptionsDescriptor
         return errors.AsReadOnly();
     }
 
+    /// <summary>Checks profile compatibility for both raw configuration and programmatically created options.</summary>
+    /// <param name="options">The effective C++ generation settings.</param>
+    /// <param name="errors">The diagnostics collected by the calling entry point.</param>
+    private static void ValidateTelemetryRuntime(CppGenerationOptions options, List<string> errors)
+    {
+        if (options.EmitHttpTelemetry && options.Runtime != CppRuntimeProfile.Ue)
+            errors.Add("Option 'emitHttpTelemetry' requires runtime=ue");
+    }
+
     /// <inheritdoc />
     public IReadOnlyList<OptionDescription> GetOptionDescriptions() =>
     [
@@ -190,6 +209,12 @@ public sealed class CppOptionsDescriptor : IGeneratorOptionsDescriptor
             Kind:         OptionKind.EnumSingle,
             Choices:      RuntimeChoices,
             Group:        "General"),
+
+        new(
+            Name: "emitHttpTelemetry",
+            Description: "Pass the operation name and unexpanded route to the ValIO UE HTTP telemetry hook.",
+            DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool,
+            Group: "UE runtime", DependsOn: "runtime"),
 
         new(
             Name:         "cxxStandard",

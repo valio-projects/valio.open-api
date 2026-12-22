@@ -107,6 +107,7 @@ public class ZodSchemasStepTests
     }
 
     /// <summary>Verifies named schema variants use exact-one validation without assuming concrete Zod object types.</summary>
+    /// <returns>The generation check for non-recursive composition members.</returns>
     [Test]
     public async Task OneOfWithDiscriminator_UsesSafeExclusiveUnion()
     {
@@ -127,7 +128,7 @@ public class ZodSchemasStepTests
     /// <summary>Imports constraint constants only where the generated validator reads them.</summary>
     /// <returns>The asynchronous generated-import check.</returns>
     [Test]
-    public async Task ZodSchemas_ImportUsedBoundsAndInlinePatterns()
+    public async Task ZodSchemas_ImportUsedBoundsAndPatterns()
     {
         var document = await OpenApiFixture.LoadAsync("Validators/bounds-and-patterns.json");
         var context = await _harness.RunAsync(document, new TypeScriptGenerationOptions
@@ -137,12 +138,12 @@ public class ZodSchemasStepTests
         });
 
         var patternOnly = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("patternOnly.schema.ts", StringComparison.Ordinal));
-        patternOnly.Content.Should().Contain("new RegExp(").And.NotContain("PatternOnlyConstraints");
+        patternOnly.Content.Should().Contain("valioConstraints.pattern(PatternOnlyConstraints.code.pattern)");
 
         var bounded = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("bounded.schema.ts", StringComparison.Ordinal));
         bounded.Content.Should().Contain("import { BoundedConstraints }").And.Contain("BoundedConstraints.code.minLength");
 
         var parameters = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("getItem.params.schema.ts", StringComparison.Ordinal));
-        parameters.Content.Should().Contain("GetItemRouteParamsConstraints.id.min").And.NotContain("GetItemQueryParamsConstraints");
+        parameters.Content.Should().Contain("GetItemRouteParamsConstraints.id.min").And.Contain("GetItemQueryParamsConstraints.code.pattern");
     }
 }

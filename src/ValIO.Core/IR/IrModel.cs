@@ -1,3 +1,5 @@
+using ValIO.Core.IR.Constraints;
+
 namespace ValIO.Core.IR;
 
 /// <summary>
@@ -21,6 +23,7 @@ public sealed class IrModel : IEquatable<IrModel>
         Properties = source.Properties;
         Composition = source.Composition;
         ScalarType = source.ScalarType;
+        Constraints = source.Constraints;
         OriginalSchema = source.OriginalSchema;
     }
 
@@ -58,9 +61,13 @@ public sealed class IrModel : IEquatable<IrModel>
     /// </summary>
     public IrComposition? Composition { get; init; }
 
-    /// <summary>Gets the value schema of a named scalar component.</summary>
-    /// <value>The scalar type with its format, nullability, and constraints, or null for object and composed models.</value>
+    /// <summary>Gets the wire type of a named value alias.</summary>
+    /// <value>A scalar, array or dictionary with its nested types and constraints, or null for object and composed models.</value>
     public Types.IrType? ScalarType { get; init; }
+
+    /// <summary>Gets the schema rules that apply to the model as a whole.</summary>
+    /// <value>Root validation keywords and initialization metadata, or null when absent.</value>
+    public IrPropertyConstraints? Constraints { get; init; }
     
     /// <summary>
     /// Оригинальная OpenAPI схема (для отладки)
@@ -77,13 +84,14 @@ public sealed class IrModel : IEquatable<IrModel>
         && EqualityComparer<IReadOnlyList<IrProperty>>.Default.Equals(Properties, other.Properties)
         && EqualityComparer<IrComposition?>.Default.Equals(Composition, other.Composition)
         && EqualityComparer<Types.IrType?>.Default.Equals(ScalarType, other.ScalarType)
+        && EqualityComparer<IrPropertyConstraints?>.Default.Equals(Constraints, other.Constraints)
         && EqualityComparer<IOpenApiSchema?>.Default.Equals(OriginalSchema, other.OriginalSchema);
 
     /// <inheritdoc />
     public override bool Equals(object? obj) => obj is IrModel other && Equals(other);
 
     /// <inheritdoc />
-    public override int GetHashCode() => HashCode.Combine(Name, _originalName, Description, Properties, Composition, ScalarType, OriginalSchema);
+    public override int GetHashCode() => HashCode.Combine(Name, _originalName, Description, Properties, Composition, ScalarType, Constraints, OriginalSchema);
 
     /// <summary>Compares two values for equality.</summary>
     /// <param name="left">The first value.</param>

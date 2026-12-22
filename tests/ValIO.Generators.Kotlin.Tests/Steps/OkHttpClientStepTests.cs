@@ -5,6 +5,7 @@ using ValIO.Generators.Kotlin.Tests.TestHelpers;
 
 namespace ValIO.Generators.Kotlin.Tests.Steps;
 
+/// <summary>Checks request and response generation for Kotlin coroutine clients.</summary>
 [TestFixture]
 public class OkHttpClientStepTests
 {
@@ -15,6 +16,38 @@ public class OkHttpClientStepTests
 
     [OneTimeTearDown]
     public void Teardown() => _harness.Dispose();
+
+    /// <summary>Checks that JSON scalar responses are parsed as their declared type inside the guarded reader.</summary>
+    /// <returns>The generated Kotlin reader assertions.</returns>
+    [Test]
+    public async Task BooleanResponsesUseGuardedJsonDecoding()
+    {
+        var doc = await OpenApiFixture.LoadAsync("Cpp/optional-request-bodies-3.1.json");
+        var context = await _harness.RunAsync(doc);
+        var client = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("OptionalBodiesApi.kt", StringComparison.Ordinal));
+        client.Content.Should().Contain("json.decodeFromString<Boolean>(raw)")
+            .And.Contain("postOptionalObject: Invalid JSON response body.");
+    }
+
+    /// <summary>Ensures status, missing, empty and malformed JSON failures are distinct without exposing remote text.</summary>
+    /// <returns>The generated client assertions.</returns>
+    [Test]
+    public async Task ResponseGuardsIdentifyTheOperationAndHideServerData()
+    {
+        var doc = await OpenApiFixture.LoadAsync("NativeClients/requests-3.1.json");
+        var context = await _harness.RunAsync(doc);
+        var client = context.GeneratedFiles.Single(file => file.RelativePath.EndsWith("EntriesApi.kt", StringComparison.Ordinal));
+        client.Content.Should().Contain("getEntry: HTTP ${response.code}")
+            .And.NotContain("response.message")
+            .And.Contain("if (raw == null)")
+            .And.Contain("getEntry: Missing response body.")
+            .And.Contain("if (raw.isBlank())")
+            .And.Contain("getEntry: Empty JSON response body.")
+            .And.Contain("catch (_: IllegalArgumentException)")
+            .And.Contain("getEntry: Invalid JSON response body.")
+            .And.Contain("listEntries: Invalid JSON response body.")
+            .And.NotContain("ping: Empty JSON response body.");
+    }
 
     [Test]
     public async Task EmitsClassWithOkHttpDependencies_InApiPackage()

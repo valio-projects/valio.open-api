@@ -19,5 +19,8 @@
         <ProjectReference Include="..\..\src\ValIO.Parsers\ValIO.Parsers.csproj" />
     </ItemGroup>
 
+    <ItemGroup>
+        <None Update="Fixtures\OpenApi\**\*" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
 
 </Project>

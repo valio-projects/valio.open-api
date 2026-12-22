@@ -70,7 +70,7 @@ public sealed class ExactJsonNumbersTests
 
     /// <summary>Exercises lossless numeric serialization and typed response validation through the generated transport.</summary>
     /// <remarks>
-    /// The HTTP request keeps exact JSON decimals, int64 route, query and header strings, and an int64 query default.
+    /// The request keeps exact decimals, route, query and header integers, and omits an absent query despite its default.
     /// The response retains the full numeric(28,10) amount and numeric enum zero. Quoted numbers, fractional integers, invalid enum members,
     /// overflowing revisions, and out-of-range amounts fail validation. A declared 204 remains bodyless.
     /// </remarks>
@@ -122,7 +122,7 @@ public sealed class ExactJsonNumbersTests
             let responseBody = document;
 
             function checkRequest(url, body, headers, signal) {
-              assert.equal(url, '/changes/' + revision + '?after=' + expectedAfter);
+              assert.equal(url, '/changes/' + revision + (expectedAfter === undefined ? '' : '?after=' + expectedAfter));
               assert(body.includes('"revision":' + revision + ','));
               assert(body.includes('"amount":' + decimal + ','));
               assert(body.includes('"ledgerAmount":' + ledgerAmount + ','));
@@ -163,7 +163,7 @@ public sealed class ExactJsonNumbersTests
               assert.equal(result.body.omitted, undefined);
               assert.equal(result.headers.etag, '"version"');
 
-              expectedAfter = '9007199254740995';
+              expectedAfter = undefined;
               await save({ ...request, query: undefined }, undefined, signal, client);
               expectedAfter = revision;
 

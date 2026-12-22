@@ -117,14 +117,14 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
                 $"Next.js (App Router) fetch client for the {operation.MethodName} operation."));
     }
 
-    /// <summary>Импортирует типы транспорта, модели и схемы проверки операции.</summary>
-    /// <param name="operation">Операция, для которой создаются импорты.</param>
-    /// <param name="operationFileName">Исходное имя файла операции.</param>
-    /// <param name="fileOrganization">Настроенная структура выходных файлов.</param>
-    /// <param name="hasParameters">Требуется ли сгенерированный тип параметров.</param>
-    /// <param name="hasResultType">Требуется ли сгенерированный тип объединения результатов.</param>
-    /// <param name="isCacheable">Использует ли операция теги кэша Next.js.</param>
-    /// <returns>Импорты, необходимые операции клиента транспорта.</returns>
+    /// <summary>Imports the request and response types, validators and Next.js cache helpers for one operation.</summary>
+    /// <param name="operation">The operation whose imports are generated.</param>
+    /// <param name="operationFileName">The operation module's original base name.</param>
+    /// <param name="fileOrganization">The configured output layout.</param>
+    /// <param name="hasParameters">Whether a generated parameter type is needed.</param>
+    /// <param name="hasResultType">Whether a generated result union is needed.</param>
+    /// <param name="isCacheable">Whether the operation uses Next.js cache tags.</param>
+    /// <returns>The imports required by this client operation.</returns>
     private IReadOnlyList<ImportNode> BuildImports(
         IrOperation operation,
         string operationFileName,
@@ -160,6 +160,7 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
         }
 
         // Validation runtime imports (z / v / Type / Value), driven by the generated expressions.
+        imports.AddRange(TypeScriptClientValidation.Imports(_validation, fileOrganization, operation, TypeScriptResponseParsing.Enabled(operation, _options)));
         imports.AddRange(_validation.RuntimeImports(
             ClientInlineConstructedTypes(operation),
             hasParams: operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0,
@@ -189,7 +190,9 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
 
         if (_validation.IsEnabled)
         {
-            AddParamsSchemaImports(imports, operation, operationFileName);
+            var schemas = TypeScriptParamsSchemasAstBuilder.SchemaNames(operation, _namingConverter.ToPascalCase(operation.MethodName));
+            if (schemas.Count > 0)
+                imports.Add(new ImportNode(schemas, $"./{operationFileName}.params.schema"));
 
             foreach (var modelName in Validation.ClientResponseSchemas.ModelSchemaNames(operation, includeAlternatives: true))
                 imports.Add(new ImportNode(
@@ -211,21 +214,6 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
             imports.Add(uuidImport);
 
         return imports.ToImmutable();
-    }
-
-    private void AddParamsSchemaImports(ImmutableList<ImportNode>.Builder imports, IrOperation operation, string operationFileName)
-    {
-        var opName = _namingConverter.ToPascalCase(operation.MethodName);
-        var names = new List<IdentifierNode>();
-        if (operation.PathParameters.Count > 0)
-            names.Add(new IdentifierNode($"{opName}RouteParamsSchema"));
-        if (operation.QueryParameters.Count > 0)
-            names.Add(new IdentifierNode($"{opName}QueryParamsSchema"));
-        if (names.Count > 0)
-            imports.Add(new ImportNode(
-                items: names.ToImmutableList(),
-                from: $"./{operationFileName}.params.schema",
-                kind: ImportKind.Named));
     }
 
     private static IReadOnlyCollection<IrType> ClientInlineConstructedTypes(IrOperation operation) =>
@@ -374,7 +362,7 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
         var sources = TypeScriptParameterSources.Create(operation);
 
         if (_validation.IsEnabled)
-            AddValidationParsingStatements(operation, sources, statements);
+            TypeScriptClientValidation.AddRequest(_validation, operation, _namingConverter.ToPascalCase(operation.MethodName), sources, statements);
 
         if (operation.RequestBody is { IsForm: true } requestBody && sources.BodySource != null)
         {
@@ -460,7 +448,7 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
         AddStatusResultBranches(operation, statements, includeHeaders, parsingPolicy);
         statements.Add(BuildFallbackResult(operation, includeHeaders));
         if (parsingPolicy)
-            TypeScriptResponseParsing.WrapResult(statements, bodyStart, includeHeaders);
+            TypeScriptResponseParsing.WrapResult(statements, bodyStart, includeHeaders, _validation.DetailedValidation);
 
         return new BlockNode(statements.ToImmutableList());
     }
@@ -475,53 +463,6 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
         var pathExpression = TypeScriptRequestPath.BuildUrl(operation, sources.RouteSource);
         return TypeScriptQueryString.AppendQueryToUrl(
             operation, pathExpression, sources.QuerySource, sources.QuerySourceMayBeUndefined, statements);
-    }
-
-    /// <summary>Validates present parameter groups while preserving optional request-body absence.</summary>
-    /// <param name="operation">The operation whose request is generated.</param>
-    /// <param name="sources">The current raw or validated parameter group expressions.</param>
-    /// <param name="statements">The endpoint statements receiving validation or request construction.</param>
-    private void AddValidationParsingStatements(IrOperation operation, TypeScriptParameterSources sources, List<StatementNode> statements)
-    {
-        var opName = _namingConverter.ToPascalCase(operation.MethodName);
-
-        if (operation.PathParameters.Count > 0 && sources.RouteSource != null)
-        {
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedRoute"), type: null,
-                initializer: _validation.ValidateNamed($"{opName}RouteParamsSchema", sources.RouteSource)));
-            sources.RouteSource = Id("parsedRoute");
-        }
-
-        if (operation.QueryParameters.Count > 0 && sources.QuerySource != null)
-        {
-            var queryInput = sources.QuerySourceMayBeUndefined
-                ? new BinaryExpressionNode(sources.QuerySource, BinaryOperator.NullishCoalescing, EmptyObject())
-                : sources.QuerySource;
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedQuery"), type: null,
-                initializer: _validation.ValidateNamed($"{opName}QueryParamsSchema", queryInput)));
-            sources.QuerySource = Id("parsedQuery");
-            sources.QuerySourceMayBeUndefined = false;
-        }
-
-        if (operation.RequestBody != null
-            && Validation.ValidationTypes.IsValidatable(operation.RequestBody.Type)
-            && sources.BodySource != null)
-        {
-            statements.Add(new VariableDeclarationStatementNode(
-                new IdentifierNode("parsedBody"), type: null,
-                initializer: sources.BodySourceMayBeUndefined
-                    ? new ConditionalExpressionNode(
-                        new BinaryExpressionNode(sources.BodySource, BinaryOperator.NotEqual, Id("undefined")),
-                        _validation.Validate(operation.RequestBody.Type, sources.BodySource),
-                        Id("undefined"))
-                    : _validation.Validate(operation.RequestBody.Type, sources.BodySource)));
-            sources.BodySource = Id("parsedBody");
-        }
-
-        if (statements.Count > 0)
-            statements.Add(new BlankLineStatementNode());
     }
 
     /// <summary>
@@ -557,7 +498,8 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
                 ? new CallExpressionNode(_exactJsonNumbers ? TypeScriptExactJson.Runtime("stringify") : Member(Id("JSON"), "stringify"),
                     ImmutableList.Create<ExpressionNode>(sources.BodySource))
                 : new CastExpressionNode(Simple("string", isPrimitive: true),
-                    new CastExpressionNode(Simple("unknown", isPrimitive: true), sources.BodySource, useAsOperator: true), useAsOperator: true);
+                    new CastExpressionNode(Simple("unknown", isPrimitive: true),
+                        TypeScriptRawBody.Encode(operation.RequestBody, sources.BodySource), useAsOperator: true), useAsOperator: true);
 
             if (sources.BodySourceMayBeUndefined)
                 props.Add(SpreadProperty(new ConditionalExpressionNode(
@@ -716,11 +658,8 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
             return Id("undefined");
         if (!_validation.IsEnabled || !Validation.ValidationTypes.IsValidatable(response.Type!))
             return responseData;
-        if (response.Type is IrModelReference modelRef)
-            return _validation.ValidateNamed($"{modelRef.ModelName}Schema", responseData);
-        return _validation.ValidateNamed(
-            Validation.ClientResponseSchemas.ResultSchemaName(_namingConverter, operation.MethodName, response.StatusCode),
-            responseData);
+        var schema = Validation.ClientResponseSchemas.SchemaName(_namingConverter, operation, response);
+        return TypeScriptClientValidation.Response(_validation, operation, schema, responseData, Member(Id("response"), "status"));
     }
 
     private string BuildSchemaImportPath(string modelName, FileOrganization fileOrganization)

@@ -19,9 +19,13 @@ namespace ValIO.Generators.TypeScript.TypeBox.Ast.Builders;
 /// </summary>
 public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
 {
+    /// <summary>Maps schema identifiers to their generated file names.</summary>
     private readonly INamingConverter _namingConverter;
+    /// <summary>Builds all schema expressions for this document.</summary>
     private readonly TypeBoxAstBuilder _builder;
+    /// <summary>The output directory used in generated file documentation.</summary>
     private readonly string _modelsPath;
+    /// <summary>The effective UUID validation mode used for import selection.</summary>
     private readonly string _uuidFormat;
 
     /// <summary>Creates a schema source builder bound to one finalized document context.</summary>
@@ -75,7 +79,7 @@ public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
 
         var schemaName = GetSchemaName(irEnum.Name);
 
-        // Переиспользуем {Name}Values из модели enum: Type.Union(...map(Type.Literal)).
+        // Use the enum values from the model module as the sole source of wire literals.
         return new SourceFileNode(
             imports: BuildEnumImports(irEnum, separateModels),
             declarations: ImmutableList<DeclarationNode>.Empty
@@ -89,10 +93,12 @@ public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
             fileDocumentation: SchemaFileHeader(irEnum.OriginalName, irEnum.Name));
     }
 
+    /// <summary>Builds file documentation using stable module names and the public type name.</summary>
+    /// <param name="originalName">The model name before affix application.</param>
+    /// <param name="typeName">The generated public name.</param>
+    /// <returns>The file header.</returns>
     private CommentNode SchemaFileHeader(string originalName, string typeName)
     {
-        // Имя файла/модуля — от исходного (до affix) имени, чтобы путь не менялся.
-        // Текст описания ссылается на идентификатор и сохраняет affix-имя.
         var fileBase = _namingConverter.ToCamelCase(originalName);
         return TypeScriptDoc.FileHeader(
             $"{fileBase}.schema.ts",
@@ -100,6 +106,10 @@ public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
             $"TypeBox validation schema for {typeName}.");
     }
 
+    /// <summary>Imports the enum literals from the adjacent model module.</summary>
+    /// <param name="irEnum">The enum declaration.</param>
+    /// <param name="separateModels">The module layout, with adjacent enum values in both layouts.</param>
+    /// <returns>The runtime and static typing imports.</returns>
     private IReadOnlyList<ImportNode> BuildEnumImports(IrEnum irEnum, bool separateModels)
     {
         var imports = ImmutableList.CreateBuilder<ImportNode>();
@@ -117,6 +127,9 @@ public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
         return imports.ToImmutable();
     }
 
+    /// <summary>Derives a stable exported binding from a declaration name.</summary>
+    /// <param name="name">The public model or enum name.</param>
+    /// <returns>The schema identifier.</returns>
     private static string GetSchemaName(string name) => $"{name}Schema";
 
     /// <summary>Builds runtime imports and dependencies for the model's complete schema.</summary>
@@ -128,8 +141,10 @@ public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
     {
         var imports = ImmutableList.CreateBuilder<ImportNode>();
         imports.AddRange(BuildTypeBoxImports());
-        if ((model.ScalarType is { } scalar && TypeBoxInstanceAst.RequiresRegistry(scalar))
-            || model.Properties.Any(property => TypeBoxInstanceAst.RequiresRegistry(property.Type))
+        if (TypeBoxRuleAst.RequiresRegistry(model.Constraints)
+            || (model.ScalarType is { } scalar && TypeBoxInstanceAst.RequiresRegistry(scalar))
+            || model.Properties.Any(property => TypeBoxInstanceAst.RequiresRegistry(property.Type)
+                || TypeBoxRuleAst.RequiresRegistry(property.Constraints))
             || model.Composition?.Types.Any(TypeBoxInstanceAst.RequiresRegistry) == true)
             imports.Add(new ImportNode([new IdentifierNode("Kind"), new IdentifierNode("TypeRegistry")],
                 "@sinclair/typebox", ImportKind.Named));
@@ -160,6 +175,8 @@ public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
         return imports.ToImmutable();
     }
 
+    /// <summary>Separates runtime schema constructors from TypeBox's type-only helper.</summary>
+    /// <returns>The common imports for each schema module.</returns>
     private static IReadOnlyList<ImportNode> BuildTypeBoxImports()
     {
         return ImmutableList<ImportNode>.Empty
@@ -174,6 +191,10 @@ public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
                 isTypeOnly: true));
     }
 
+    /// <summary>Infers the exported output type from the generated schema.</summary>
+    /// <param name="name">The public model name.</param>
+    /// <param name="schemaName">The binding containing the schema.</param>
+    /// <returns>The static type alias declaration.</returns>
     private static TypeAliasDeclarationNode BuildStaticTypeAlias(string name, string schemaName)
     {
         return new TypeAliasDeclarationNode(
@@ -185,6 +206,9 @@ public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
                 ("typedef", $"{{Static<typeof {schemaName}>}} {name}SchemaOutput")));
     }
 
+    /// <summary>Includes model descriptions only when supplied by the contract.</summary>
+    /// <param name="description">Optional OpenAPI documentation.</param>
+    /// <returns>The generated JSDoc or null.</returns>
     private static CommentNode? BuildDocumentation(string? description)
     {
         return string.IsNullOrWhiteSpace(description)
@@ -192,9 +216,15 @@ public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
             : new CommentNode(description, CommentKind.JSDoc);
     }
 
+    /// <summary>Collects named schema dependencies including nested scalar alias members.</summary>
+    /// <param name="model">The schema owner.</param>
+    /// <returns>Referenced schema names excluding the model's own recursive binding.</returns>
     private static IReadOnlyList<string> ExtractDependencies(IrModel model)
     {
         var dependencies = new HashSet<string>(StringComparer.Ordinal);
+
+        if (model.ScalarType is { } scalar)
+            ExtractDependenciesFromType(scalar, model.Name, dependencies);
 
         foreach (var property in model.Properties)
             ExtractDependenciesFromType(property.Type, model.Name, dependencies);
@@ -208,6 +238,10 @@ public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
         return dependencies.ToList();
     }
 
+    /// <summary>Collects named schema dependencies through wrappers and composition.</summary>
+    /// <param name="type">The current type.</param>
+    /// <param name="currentModelName">The local recursive binding to exclude.</param>
+    /// <param name="dependencies">The unique names collected for this file.</param>
     private static void ExtractDependenciesFromType(IrType type, string currentModelName, HashSet<string> dependencies)
     {
         switch (type)
@@ -239,6 +273,11 @@ public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
         }
     }
 
+    /// <summary>Resolves an imported schema relative to the importing module.</summary>
+    /// <param name="currentFileName">The importing module stem.</param>
+    /// <param name="dependencyFileName">The referenced module stem.</param>
+    /// <param name="schemasPath">The output directory when using per-model folders.</param>
+    /// <returns>The relative module specifier.</returns>
     private string CalculateImportPath(string? currentFileName, string dependencyFileName, string? schemasPath)
     {
         if (!string.IsNullOrEmpty(schemasPath) && !string.IsNullOrEmpty(currentFileName))
@@ -252,6 +291,11 @@ public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
         return $"./{dependencyFileName}.schema";
     }
 
+    /// <summary>Builds a relative module path without retaining shared directory segments.</summary>
+    /// <param name="fromPath">The source directory.</param>
+    /// <param name="toPath">The target directory.</param>
+    /// <param name="fileName">The extensionless module file.</param>
+    /// <returns>The normalized import path.</returns>
     private static string CalculateRelativePath(string fromPath, string toPath, string fileName)
     {
         fromPath = NormalizePath(fromPath);
@@ -282,6 +326,9 @@ public sealed class TypeBoxSchemaSourceFileBuilder : AstBuilderBase
         return $"{relativePath}/{fileName}";
     }
 
+    /// <summary>Uses forward slashes for TypeScript module paths on every host.</summary>
+    /// <param name="path">The input directory or module path.</param>
+    /// <returns>The path with normalized separators.</returns>
     private static string NormalizePath(string path) =>
         path.Replace('\\', '/').Replace("//", "/").TrimEnd('/');
 }

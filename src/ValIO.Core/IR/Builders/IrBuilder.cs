@@ -57,7 +57,7 @@ public class IrBuilder
     /// <param name="affixOptions">Optional name affixes applied before dependency extraction.</param>
     /// <returns>The complete IR, including inline models and type dependencies.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="document"/> is null.</exception>
-    /// <exception cref="InvalidOperationException">Distinct component schemas produce the same sanitized IR name.</exception>
+    /// <exception cref="InvalidOperationException">Names collide, a schema cannot be translated, or value aliases form a cycle.</exception>
     public IrDocument BuildFromOpenApi(
         OpenApiDocument document,
         ICollection<string>? warnings = null,
@@ -100,6 +100,7 @@ public class IrBuilder
         var dependencyBuilder = new IrTypeDependencyGraphBuilder();
         SignalRContractReader.ValidateReferences(signalRHubs, allModels, allEnums, dependencyBuilder);
         var typeDependencies = dependencyBuilder.Build(allModels, allEnums);
+        ValidateValueAliases(allModels, typeDependencies);
 
         return new IrDocument
         {
@@ -110,6 +111,38 @@ public class IrBuilder
             SignalRHubs = signalRHubs,
             TypeDependencies = typeDependencies
         };
+    }
+
+    /// <summary>Guards language backends that expand aliases recursively to obtain their wire representations.</summary>
+    /// <remarks>References through object properties are allowed because an object creates a nominal type boundary.</remarks>
+    /// <param name="models">All declarations after applying name affixes.</param>
+    /// <param name="graph">The resolved dependencies of those declarations.</param>
+    /// <exception cref="InvalidOperationException">A cycle consists entirely of value aliases.</exception>
+    private static void ValidateValueAliases(IReadOnlyList<IrModel> models, IrTypeDependencyGraph graph)
+    {
+        var pending = models.Where(model => model.ScalarType is not null).Select(model => model.Name)
+            .ToHashSet(StringComparer.Ordinal);
+        var active = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var model in models)
+            VisitValueAlias(model.Name, graph, pending, active);
+    }
+
+    /// <summary>Checks an expansion path once and stops at ordinary object and enum references.</summary>
+    /// <param name="name">The next referenced declaration.</param>
+    /// <param name="graph">The declarations and their dependencies.</param>
+    /// <param name="pending">The aliases that have not completed verification.</param>
+    /// <param name="active">The aliases currently being expanded.</param>
+    /// <exception cref="InvalidOperationException">The expansion reaches an alias already on this path.</exception>
+    private static void VisitValueAlias(string name, IrTypeDependencyGraph graph, HashSet<string> pending, HashSet<string> active)
+    {
+        if (!pending.Contains(name))
+            return;
+        if (!active.Add(name))
+            throw new InvalidOperationException($"Recursive value alias '{name}' cannot be expanded without an object boundary.");
+        foreach (var dependency in graph.Dependencies[name])
+            VisitValueAlias(dependency, graph, pending, active);
+        active.Remove(name);
+        pending.Remove(name);
     }
 
     /// <summary>Reserves component names and rejects ambiguous sanitized declarations before constructing any IR.</summary>
@@ -185,13 +218,14 @@ public class IrBuilder
         return models;
     }
     
-    /// <summary>Builds the owned properties, scalar value, or composition of a named model.</summary>
+    /// <summary>Builds the owned properties, value alias, or composition of a named model.</summary>
     /// <param name="name">The allocated IR identifier.</param>
     /// <param name="schema">The source definition or component reference.</param>
     /// <param name="document">The document used to resolve referenced schemas.</param>
     /// <param name="parentModelName">The optional containing model for inline declarations.</param>
     /// <param name="propertyContext">The optional inline naming context.</param>
     /// <returns>The named model and its declared value shape.</returns>
+    /// <exception cref="InvalidOperationException">The schema or a nested value cannot be translated.</exception>
     private IrModel BuildModel(string name, IOpenApiSchema schema, OpenApiDocument document, string? parentModelName = null, PropertyContext? propertyContext = null)
     {
         var resolvedSchema = _schemaResolver.ResolveSchema(schema);
@@ -230,10 +264,17 @@ public class IrBuilder
         }
         
         var composition = ExtractComposition(schema, document, propertyContext);
-        var scalarType = composition is null && resolvedSchema.Type is { } type &&
-            (type & (JsonSchemaType.Object | JsonSchemaType.Array)) == 0 &&
-            resolvedSchema.Enum?.Count is not > 0
-            ? BuildType(resolvedSchema, document, propertyContext)
+        var underlying = resolvedSchema.Type & ~JsonSchemaType.Null;
+        var isArray = underlying == JsonSchemaType.Array && resolvedSchema.Items is not null;
+        var isDictionary = (underlying is null or JsonSchemaType.Object) && resolvedSchema.AdditionalProperties is not null;
+        var isScalar = underlying.HasValue && (underlying & (JsonSchemaType.Object | JsonSchemaType.Array)) == 0;
+        var valueType = properties.Count == 0 && composition is null && resolvedSchema.Enum is not { Count: > 0 }
+            && (isScalar || isArray || isDictionary)
+            ? BuildType(resolvedSchema, document, propertyContext ?? new PropertyContext
+            {
+                ParentModelName = name,
+                PropertyName = name + (isArray ? "Item" : "Value")
+            })
             : null;
         
         return new IrModel
@@ -242,7 +283,8 @@ public class IrBuilder
             Description = schema.Description,
             Properties = properties,
             Composition = composition,
-            ScalarType = scalarType,
+            ScalarType = valueType,
+            Constraints = ExtractConstraints(schema),
             OriginalSchema = schema
         };
     }
@@ -452,58 +494,114 @@ public class IrBuilder
     }
     
     /// <summary>
-    /// Extracts validation bounds independently of the process culture.
+    /// Extracts validation and initialization metadata independently of the process culture.
     /// </summary>
     /// <param name="schema">The schema declaring constraints.</param>
-    /// <param name="includeDefault">Whether to include a default value for property or parameter initialization.</param>
+    /// <param name="includeDefault">Whether this use site owns initialization metadata.</param>
+    /// <param name="followWrappers">Whether to inherit annotations from an unambiguous wrapped value.</param>
+    /// <param name="visiting">The current wrapper path, used to stop recursive component references.</param>
     /// <returns>The declared constraints, or null when none are present.</returns>
-    private IrPropertyConstraints? ExtractConstraints(IOpenApiSchema schema, bool includeDefault = true)
+    /// <exception cref="InvalidOperationException">A decimal bound is not exact or the divisor is nonpositive.</exception>
+    private static IrPropertyConstraints? ExtractConstraints(IOpenApiSchema schema, bool includeDefault = true,
+        bool followWrappers = true, HashSet<IOpenApiSchema>? visiting = null)
     {
+        IrPropertyConstraints? inherited = null;
+        if (followWrappers && WrappedValue(schema) is { } member)
+        {
+            visiting ??= new HashSet<IOpenApiSchema>(ReferenceEqualityComparer.Instance);
+            if (visiting.Add(schema))
+                inherited = ExtractConstraints(member, includeDefault, visiting: visiting);
+        }
+
         var hasConstraints = !string.IsNullOrEmpty(schema.Minimum) ||
                             !string.IsNullOrEmpty(schema.Maximum) ||
                             !string.IsNullOrEmpty(schema.ExclusiveMinimum) ||
                             !string.IsNullOrEmpty(schema.ExclusiveMaximum) ||
+                            schema.MultipleOf.HasValue ||
                             schema.MinLength.HasValue ||
                             schema.MaxLength.HasValue ||
-                            !string.IsNullOrEmpty(schema.Pattern) ||
+                            schema.Pattern != null ||
+                            schema.MinItems.HasValue ||
+                            schema.MaxItems.HasValue ||
+                            schema.UniqueItems.HasValue ||
+                            schema.MinProperties.HasValue ||
+                            schema.MaxProperties.HasValue ||
                             (includeDefault && schema.Default != null);
-        
+
         if (!hasConstraints)
-            return null;
-        
+            return inherited;
+        if (schema.MultipleOf is <= 0m)
+            throw new InvalidOperationException("OpenAPI multipleOf must be a positive decimal.");
+
+        // The use site supplies its own annotations first. Conjunctive predicates are also
+        // retained separately on the individual IR arms by BuildType.
         return new IrPropertyConstraints
         {
-            Min = ReadNumericBound(schema.Minimum, schema.Format),
-            Max = ReadNumericBound(schema.Maximum, schema.Format),
-            ExclusiveMin = ReadNumericBound(schema.ExclusiveMinimum, schema.Format),
-            ExclusiveMax = ReadNumericBound(schema.ExclusiveMaximum, schema.Format),
-            MinLength = schema.MinLength,
-            MaxLength = schema.MaxLength,
-            Pattern = schema.Pattern,
-            DefaultValue = includeDefault ? ExtractDefaultValue(schema.Default) : null
+            Min = TighterBound(ReadNumericBound(schema.Minimum, schema.Format), inherited?.Min, lower: true),
+            Max = TighterBound(ReadNumericBound(schema.Maximum, schema.Format), inherited?.Max, lower: false),
+            ExclusiveMin = TighterBound(ReadNumericBound(schema.ExclusiveMinimum, schema.Format), inherited?.ExclusiveMin, lower: true),
+            ExclusiveMax = TighterBound(ReadNumericBound(schema.ExclusiveMaximum, schema.Format), inherited?.ExclusiveMax, lower: false),
+            MultipleOf = schema.MultipleOf ?? inherited?.MultipleOf,
+            MinLength = TighterBound(schema.MinLength, inherited?.MinLength, lower: true),
+            MaxLength = TighterBound(schema.MaxLength, inherited?.MaxLength, lower: false),
+            Pattern = schema.Pattern ?? inherited?.Pattern,
+            MinItems = TighterBound(schema.MinItems, inherited?.MinItems, lower: true),
+            MaxItems = TighterBound(schema.MaxItems, inherited?.MaxItems, lower: false),
+            UniqueItems = inherited?.UniqueItems == true ? true : schema.UniqueItems ?? inherited?.UniqueItems,
+            MinProperties = TighterBound(schema.MinProperties, inherited?.MinProperties, lower: true),
+            MaxProperties = TighterBound(schema.MaxProperties, inherited?.MaxProperties, lower: false),
+            DefaultValue = includeDefault && schema.Default != null
+                ? ExtractDefaultValue(schema.Default)
+                : inherited?.DefaultValue,
+            IsExplicitNullDefault = includeDefault && (schema.Default != null
+                ? JsonNullSentinel.IsJsonNullSentinel(schema.Default)
+                : inherited?.IsExplicitNullDefault == true)
         };
     }
 
-    /// <summary>Preserves decimal bounds without rounding and retains legacy handling for other formats.</summary>
+    /// <summary>Combines bounds from a value and its wrapper without weakening either declaration.</summary>
+    /// <typeparam name="T">The domain of the two bounds.</typeparam>
+    /// <param name="local">The bound on the enclosing schema.</param>
+    /// <param name="inherited">The bound on the wrapped value.</param>
+    /// <param name="lower">Whether the larger value is more restrictive.</param>
+    /// <returns>The stricter declared bound, or null if both were omitted.</returns>
+    private static T? TighterBound<T>(T? local, T? inherited, bool lower) where T : struct, IComparable<T>
+    {
+        if (local is not { } a || inherited is not { } b)
+            return local ?? inherited;
+        return (a.CompareTo(b) > 0) == lower ? a : b;
+    }
+
+    /// <summary>Finds the single value behind a reference wrapper or a nullable alternative.</summary>
+    /// <param name="schema">The enclosing schema.</param>
+    /// <returns>The sole non-null arm, or null when an arm cannot describe the entire value.</returns>
+    private static IOpenApiSchema? WrappedValue(IOpenApiSchema schema)
+    {
+        if (schema.AllOf is { Count: > 0 } allOf)
+            return allOf.Count == 1 && schema.Properties is not { Count: > 0 } ? allOf[0] : null;
+        var alternatives = schema.OneOf is { Count: > 0 } ? schema.OneOf : schema.AnyOf;
+        return alternatives switch
+        {
+            [var value] => value,
+            [var left, var right] when OpenApiNullability.IsNullOnly(left) => right,
+            [var left, var right] when OpenApiNullability.IsNullOnly(right) => left,
+            _ => null
+        };
+    }
+
+    /// <summary>Preserves numeric bounds without rounding, overflow or underflow in the shared decimal IR.</summary>
     /// <param name="text">The original OpenAPI numeric bound, if declared.</param>
     /// <param name="format">The format of the schema containing the bound.</param>
-    /// <returns>The parsed bound, or null if none was declared or the legacy format is out of range.</returns>
-    /// <exception cref="InvalidOperationException">A declared decimal bound cannot be represented exactly.</exception>
+    /// <returns>The exact bound, or null if none was declared.</returns>
+    /// <exception cref="InvalidOperationException">A declared numeric bound cannot be represented exactly.</exception>
     private static decimal? ReadNumericBound(string? text, string? format)
     {
         if (string.IsNullOrEmpty(text))
             return null;
 
-        if (string.Equals(format?.Trim(), "decimal", StringComparison.OrdinalIgnoreCase))
-        {
-            return ExactDecimal.TryParse(text, out var exact)
-                ? exact
-                : throw new InvalidOperationException($"OpenAPI decimal bound '{text}' is not exactly representable.");
-        }
-
-        return decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number)
-            ? number
-            : null;
+        return ExactDecimal.TryParse(text, out var exact)
+            ? exact
+            : throw new InvalidOperationException($"OpenAPI {format?.Trim() ?? "numeric"} bound '{text}' is not exactly representable.");
     }
     
     /// <summary>
@@ -511,7 +609,7 @@ public class IrBuilder
     /// </summary>
     /// <param name="defaultValue">The source default node.</param>
     /// <returns>The extracted value, or null for absent or explicit JSON null.</returns>
-    private object? ExtractDefaultValue(JsonNode? defaultValue)
+    private static object? ExtractDefaultValue(JsonNode? defaultValue)
     {
         if (defaultValue == null || JsonNullSentinel.IsJsonNullSentinel(defaultValue))
             return null;
@@ -628,14 +726,14 @@ public class IrBuilder
         var type = BuildTypeCore(schema, document, propertyContext);
         if (schema is IOpenApiReferenceHolder<OpenApiSchema, IOpenApiSchema, JsonSchemaReference> referenceHolder &&
             !string.IsNullOrEmpty(referenceHolder.Reference?.Id))
-            return type;
+            return type.WithConstraints(ExtractConstraints(schema, includeDefault: false));
 
         var resolvedSchema = _schemaResolver.ResolveSchema(schema);
         if ((type is IrArrayType or IrDictionaryType or IrModelReference) && SchemaAllowsJsonNull(resolvedSchema))
             type = IrCompositionNormalizer.WrapNullable(type);
 
         // Defaults belong to property and parameter initialization, never to alternative match predicates.
-        var constraints = ExtractConstraints(resolvedSchema, includeDefault: false);
+        var constraints = ExtractConstraints(resolvedSchema, includeDefault: false, followWrappers: type is IrNullableType);
         if (constraints == null)
             return type;
 
@@ -643,8 +741,28 @@ public class IrBuilder
         if (type.Constraints == null || type.Constraints == constraints)
             return constrained;
 
+        // Keep a wrapped component reference nominal when a single set of keywords can
+        // represent both declarations. Independent patterns and steps still need two arms.
+        if (type is IrModelReference &&
+            (type.Constraints.Pattern is null || constraints.Pattern is null || type.Constraints.Pattern == constraints.Pattern) &&
+            (type.Constraints.MultipleOf is null || constraints.MultipleOf is null || type.Constraints.MultipleOf == constraints.MultipleOf))
+            return type.WithConstraints(ExtractConstraints(resolvedSchema, includeDefault: false));
+
         // A collapsed child and its enclosing schema contribute independent conjunctive predicates.
         return new IrIntersectionType { Types = [type, constrained] };
+    }
+
+    /// <summary>Preserves initialization metadata on values without a separate property or parameter descriptor.</summary>
+    /// <param name="schema">The schema for a body, response header, array element, or dictionary value.</param>
+    /// <param name="document">The document containing referenced declarations.</param>
+    /// <param name="propertyContext">The optional inline naming context.</param>
+    /// <returns>The structural type with annotations for this use site and all underlying validation predicates.</returns>
+    /// <exception cref="InvalidOperationException">The schema cannot be translated into a supported IR type.</exception>
+    private IrType BuildValueType(IOpenApiSchema schema, OpenApiDocument document, PropertyContext? propertyContext = null)
+    {
+        var type = BuildType(schema, document, propertyContext);
+        var constraints = ExtractConstraints(schema);
+        return constraints is null || constraints == type.Constraints ? type : type.WithConstraints(constraints);
     }
 
     /// <summary>Builds the structural type while recursive child translations retain their own validation metadata.</summary>
@@ -701,57 +819,39 @@ public class IrBuilder
             return IrCompositionNormalizer.NormalizeUnion(members, nullable, kind);
         }
 
-        // AllOf -> Intersection (проверяем до проверки Type). Нормализуем: single-element allOf
-        // (паттерн Swashbuckle UseAllOfToExtendReferenceSchemas: {allOf:[{$ref}],nullable:true})
-        // схлопывается в сам тип, sibling nullable восстанавливается как IrNullableType.
+        // A single-reference allOf collapses when it has no sibling object fields.
         if (resolvedSchema.AllOf?.Count > 0)
         {
             var members = resolvedSchema.AllOf.Select(s => BuildType(s, document, propertyContext)).ToList();
+            if (resolvedSchema.Properties is { Count: > 0 })
+                members.Add(BuildAllOfSiblingProperties(resolvedSchema, document, propertyContext));
             var nullable = SchemaAllowsJsonNull(resolvedSchema);
             return IrCompositionNormalizer.NormalizeIntersection(members, nullable);
         }
         
-        // Если Type не указан, но есть Properties - это объект
-        if (!resolvedSchema.Type.HasValue)
+        // A declared field still needs its own type, defaults and required flag when the
+        // object also permits other keys. Only pure additional-property schemas are maps.
+        if (resolvedSchema.Type is null ||
+            (resolvedSchema.Type & (JsonSchemaType.Object | JsonSchemaType.Array)) == JsonSchemaType.Object)
         {
-            // Если есть Properties, это объект с полями
-            if (resolvedSchema.Properties != null && resolvedSchema.Properties.Count > 0)
+            if (resolvedSchema.Properties is { Count: > 0 })
             {
-                // Проверяем, является ли это словарем (есть AdditionalProperties и это не false)
-                // В OpenAPI AdditionalProperties может быть IOpenApiAny (boolean) или IOpenApiSchema
-                if (resolvedSchema.AdditionalProperties != null)
-                {
-                    // Если это IOpenApiSchema, это словарь
-                    if (resolvedSchema.AdditionalProperties is IOpenApiSchema schemaValue)
-                    {
-                        var keyType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
-                        var valueType = BuildType(schemaValue, document, propertyContext);
-                        return new IrDictionaryType { KeyType = keyType, ValueType = valueType };
-                    }
-                    
-                    // Если это не IOpenApiSchema, это может быть boolean false
-                    // В этом случае это объект с фиксированными свойствами, не словарь
-                    // Продолжаем обработку как inline объект ниже
-                }
-                
-                // Это inline объект с фиксированными свойствами
-                // Создаем inline модель с правильным именем на основе контекста
                 var inlineModelName = GenerateInlineModelNameFromContext(propertyContext);
                 var inlineModel = BuildModel(inlineModelName, resolvedSchema, document, propertyContext?.ParentModelName, propertyContext);
                 _inlineModels.Add(inlineModelName, inlineModel);
                 return new IrModelReference { ModelName = inlineModelName };
             }
-            
-            // Если есть AdditionalProperties, это словарь
-            if (resolvedSchema.AdditionalProperties != null)
+
+            if (resolvedSchema.Type is null && resolvedSchema.AdditionalProperties is null)
+                return new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Any };
+
+            return new IrDictionaryType
             {
-                var keyType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
-                var valueType = BuildType(resolvedSchema.AdditionalProperties, document, propertyContext);
-                return new IrDictionaryType { KeyType = keyType, ValueType = valueType };
-            }
-            
-            // Если ничего нет, возвращаем any
-            return new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Any };
+                KeyType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String },
+                ValueType = resolvedSchema.AdditionalProperties is { } value
+                    ? BuildValueType(value, document, propertyContext)
+                    : new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Any }
+            };
         }
         
         // Составной JSON Schema type: null + несколько примитивов / null + один примитив
@@ -782,49 +882,29 @@ public class IrBuilder
             var items = resolvedSchema.Items!;
             var elementType = WithContext(
                 new SchemaBuildContext(_ctx) { PropertyPath = SuffixLastSegment(_ctx.PropertyPath, "[]") },
-                () => BuildType(items, document, propertyContext));
+                () => BuildValueType(items, document, propertyContext));
             return new IrArrayType { ElementType = elementType };
-        }
-        
-        // Object - проверяем, является ли это словарем или объектом с фиксированными свойствами
-        if (resolvedSchema.Type.Value.HasFlag(JsonSchemaType.Object))
-        {
-            // Словарь: object с AdditionalProperties (не false) - это словарь
-            // additionalProperties: false означает, что это НЕ словарь, а объект с фиксированными свойствами
-            if (resolvedSchema.AdditionalProperties != null)
-            {
-                // Если это IOpenApiSchema, это словарь
-                if (resolvedSchema.AdditionalProperties is IOpenApiSchema schemaValue)
-                {
-                    var keyType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
-                    var valueType = BuildType(schemaValue, document);
-                    return new IrDictionaryType { KeyType = keyType, ValueType = valueType };
-                }
-                
-                // Если это не IOpenApiSchema, это может быть boolean false
-                // В этом случае это объект с фиксированными свойствами, не словарь
-                // Продолжаем обработку ниже
-            }
-            
-            // Если есть Properties, это объект с фиксированными полями
-            // Для inline объектов (не в components/schemas) создаем отдельную модель
-            if (resolvedSchema.Properties != null && resolvedSchema.Properties.Count > 0)
-            {
-                // Это inline объект - создаем для него модель с правильным именем на основе контекста
-                var inlineModelName = GenerateInlineModelNameFromContext(propertyContext);
-                var inlineModel = BuildModel(inlineModelName, resolvedSchema, document, propertyContext?.ParentModelName, propertyContext);
-                _inlineModels.Add(inlineModelName, inlineModel);
-                return new IrModelReference { ModelName = inlineModelName };
-            }
-            
-            // Пустой объект без Properties и AdditionalProperties
-            var emptyValueType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Any };
-            var emptyKeyType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
-            return new IrDictionaryType { KeyType = emptyKeyType, ValueType = emptyValueType };
         }
         
         var typeStr = resolvedSchema.Type?.ToString() ?? "null";
         throw new InvalidOperationException($"Unknown schema type: {typeStr} — at {_ctx.Describe()}");
+    }
+
+    /// <summary>Retains the object properties declared alongside the allOf keyword in a value schema.</summary>
+    /// <param name="schema">The schema with sibling properties and required names.</param>
+    /// <param name="document">The containing document used to resolve property types.</param>
+    /// <param name="propertyContext">The source property or body context for naming the declaration.</param>
+    /// <returns>A reference to the sibling properties as a separate intersection arm.</returns>
+    private IrModelReference BuildAllOfSiblingProperties(IOpenApiSchema schema, OpenApiDocument document, PropertyContext? propertyContext)
+    {
+        var name = GenerateInlineModelNameFromContext(propertyContext);
+        _inlineModels.Add(name, new IrModel
+        {
+            Name = name,
+            Properties = ExtractProperties(schema, document, name),
+            Constraints = ExtractConstraints(schema)
+        });
+        return new IrModelReference { ModelName = name };
     }
     
     /// <summary>Reads explicit type and legacy OpenAPI nullable annotations.</summary>
@@ -1211,6 +1291,7 @@ public class IrBuilder
     /// <param name="name">The normalized enum type name.</param>
     /// <param name="schema">The source enum schema and its optional x-enum-descriptions extension.</param>
     /// <returns>The language-independent enum declaration.</returns>
+    /// <exception cref="InvalidOperationException">A declared numeric assertion cannot be represented exactly.</exception>
     private IrEnum BuildEnum(string name, IOpenApiSchema schema)
     {
         var values = new List<IrEnumValue>();
@@ -1246,6 +1327,7 @@ public class IrBuilder
             Description = schema.Description,
             Values = values,
             BaseType = baseType,
+            Constraints = ExtractConstraints(schema),
             OriginalSchema = schema
         };
     }
@@ -1425,7 +1507,7 @@ public class IrBuilder
                     Type = responseType,
                     ContentTypes = response.Content?.Keys.ToArray() ?? [],
                     MediaTypes = ExtractResponseMediaTypes(response, statusCode, responseType, document, completeMediaTypes),
-                    Headers = ExtractResponseHeaders(response),
+                    Headers = ExtractResponseHeaders(response, statusCode, document, completeMediaTypes),
                     Description = response.Description
                 });
             }
@@ -1584,9 +1666,10 @@ public class IrBuilder
         }
     }
 
-    /// <summary>
-    /// Разрешает schema параметра из components/parameters при $ref, если parameter.Schema == null.
-    /// </summary>
+    /// <summary>Looks up a reusable parameter whose schema was not resolved by the reader.</summary>
+    /// <param name="parameter">The parameter reference to resolve.</param>
+    /// <param name="document">The owning document.</param>
+    /// <returns>The component's direct or media schema, or null when it has none.</returns>
     private static IOpenApiSchema? ResolveParameterSchemaFromReference(IOpenApiParameter parameter, OpenApiDocument document)
     {
         if (parameter.Schema != null) return null;
@@ -1599,7 +1682,7 @@ public class IrBuilder
         if (string.IsNullOrEmpty(refId) || !document.Components.Parameters.TryGetValue(refId, out var resolved))
             return null;
 
-        return resolved.Schema;
+        return resolved.Schema ?? resolved.Content?.Values.FirstOrDefault()?.Schema;
     }
 
     /// <summary>
@@ -1613,8 +1696,10 @@ public class IrBuilder
     {
         var name = _namingConverter.SanitizeIdentifier(parameter.Name ?? "param");
         var defaultSchema = new OpenApiSchema { Type = JsonSchemaType.String };
-        var schema = parameter.Schema ?? ResolveParameterSchemaFromReference(parameter, document) ?? defaultSchema;
+        var schema = parameter.Schema ?? parameter.Content?.Values.FirstOrDefault()?.Schema
+            ?? ResolveParameterSchemaFromReference(parameter, document) ?? defaultSchema;
         var type = BuildType(schema, document);
+        var constraints = ExtractConstraints(schema);
         var isRequired = parameter.Required;
         
         return new IrParameter
@@ -1627,9 +1712,8 @@ public class IrBuilder
             // Parameter-level description wins; otherwise fall back to the parameter's schema description
             // (some OpenAPI emitters put it there). Then the default comes from the parameter's schema.
             Description = !string.IsNullOrWhiteSpace(parameter.Description) ? parameter.Description : schema.Description,
-            DefaultValue = ExtractDefaultValue(schema.Default),
-            // Reuse the same constraint extraction as model properties so params carry lengths/ranges/patterns.
-            Constraints = ExtractConstraints(schema),
+            DefaultValue = constraints?.DefaultValue,
+            Constraints = constraints,
             Style = NormalizeParameterStyle(parameter),
             Explode = parameter.Explode,
         };
@@ -1644,6 +1728,16 @@ public class IrBuilder
         var style = parameter.Style ?? (parameter.In is ParameterLocation.Query or ParameterLocation.Cookie
             ? ParameterStyle.Form
             : ParameterStyle.Simple);
+        return TranslateStyle(style, parameter.Name);
+    }
+
+    /// <summary>Shares the reader-to-IR style mapping between parameters and response headers.</summary>
+    /// <param name="style">The explicit or default serialization style.</param>
+    /// <param name="name">The wire name used for diagnostics.</param>
+    /// <returns>The equivalent serialization style.</returns>
+    /// <exception cref="InvalidOperationException">The style is absent from the shared IR vocabulary.</exception>
+    private static IrParameterStyle TranslateStyle(ParameterStyle style, string? name)
+    {
         return style switch
         {
             ParameterStyle.Matrix => IrParameterStyle.Matrix,
@@ -1654,7 +1748,7 @@ public class IrBuilder
             ParameterStyle.PipeDelimited => IrParameterStyle.PipeDelimited,
             ParameterStyle.DeepObject => IrParameterStyle.DeepObject,
             ParameterStyle.Cookie => IrParameterStyle.Cookie,
-            _ => throw new InvalidOperationException($"Parameter '{parameter.Name}' has unsupported serialization style '{style}'."),
+            _ => throw new InvalidOperationException($"Parameter '{name}' has unsupported serialization style '{style}'."),
         };
     }
     
@@ -1673,18 +1767,19 @@ public class IrBuilder
         
         var schema = content?.Schema;
         
-        var isForm = contentType == "multipart/form-data" || contentType == "application/x-www-form-urlencoded";
+        var mediaType = IrRequestBody.NormalizeMediaType(contentType);
+        var isMultipart = mediaType == "multipart/form-data";
+        var isForm = isMultipart || mediaType == "application/x-www-form-urlencoded";
         var propertyContext = isForm && !string.IsNullOrEmpty(operationId)
             ? new PropertyContext { IsForm = true, OperationId = operationId }
             : null;
 
-        var type = schema != null
-            ? WithContext(
-                new SchemaBuildContext(_ctx) { Role = SchemaRole.RequestBody, ContentType = contentType },
-                () => contentType == "multipart/form-data"
-                    ? BuildMultipartRequestType(schema, document, propertyContext)
-                    : BuildType(schema, document, propertyContext))
-            : new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
+        var type = WithContext(
+            new SchemaBuildContext(_ctx) { Role = SchemaRole.RequestBody, ContentType = contentType },
+            () => isMultipart && schema != null
+                ? BuildMultipartRequestType(schema, document, propertyContext)
+                : BuildMediaValue(schema, contentType, document, propertyContext))
+            ?? new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
         
         return new IrRequestBody
         {
@@ -1705,7 +1800,7 @@ public class IrBuilder
     {
         var declarations = MultipartDeclarations(schema, new HashSet<IOpenApiSchema>(ReferenceEqualityComparer.Instance)).ToArray();
         if (!declarations.Any(declaration => declaration.Properties?.Values.Any(ContainsMultipartFile) == true))
-            return BuildType(schema, document, propertyContext);
+            return BuildValueType(schema, document, propertyContext);
 
         var name = GenerateInlineModelNameFromContext(propertyContext);
         var fields = declarations.SelectMany(declaration => ExtractProperties(declaration, document, name, multipart: true)).ToArray();
@@ -1713,15 +1808,19 @@ public class IrBuilder
         if (duplicate is not null)
             throw new InvalidOperationException($"Multipart field '{duplicate.Key}' is declared more than once — at {_ctx.Describe()}");
 
+        var constraints = ExtractConstraints(schema);
         _inlineModels.Add(name, new IrModel
         {
             Name = name,
             Description = schema.Description ?? _schemaResolver.ResolveSchema(schema).Description,
             Properties = fields,
+            Constraints = constraints,
             OriginalSchema = schema
         });
-        var type = new IrModelReference { ModelName = name };
-        return SchemaAllowsJsonNull(_schemaResolver.ResolveSchema(schema)) ? IrCompositionNormalizer.WrapNullable(type) : type;
+        IrType type = new IrModelReference { ModelName = name };
+        if (SchemaAllowsJsonNull(_schemaResolver.ResolveSchema(schema)))
+            type = IrCompositionNormalizer.WrapNullable(type);
+        return type.WithConstraints(constraints);
     }
 
     /// <summary>Enumerates top-level field declarations before flattening the multipart form.</summary>
@@ -1772,29 +1871,70 @@ public class IrBuilder
         IrArrayType array when schema.Items is { } item => new IrArrayType(array)
         {
             ElementType = LowerMultipartFile(
-                array.ElementType is IrModelReference ? BuildType(_schemaResolver.ResolveSchema(item), document) : array.ElementType,
+                array.ElementType is IrModelReference ? BuildValueType(_schemaResolver.ResolveSchema(item), document) : array.ElementType,
                 _schemaResolver.ResolveSchema(item), document)
         },
         IrNullableType nullable => new IrNullableType(nullable) { InnerType = LowerMultipartFile(nullable.InnerType, schema, document) },
         _ => type
     };
     
-    /// <summary>Extracts the existing payload type without changing the response representation selected by earlier generators.</summary>
+    /// <summary>Infers raw body types from their media declaration and preserves constraints on an explicit schema.</summary>
+    /// <param name="schema">The optional request or response schema.</param>
+    /// <param name="contentType">The unmodified media declaration.</param>
+    /// <param name="document">The containing document.</param>
+    /// <param name="propertyContext">The optional naming context for a form.</param>
+    /// <returns>The translated payload, or null when the declaration supplies no type information.</returns>
+    /// <exception cref="InvalidOperationException">A declared schema cannot be translated.</exception>
+    private IrType? BuildMediaValue(IOpenApiSchema? schema, string? contentType, OpenApiDocument document,
+        PropertyContext? propertyContext = null)
+    {
+        var media = IrRequestBody.NormalizeMediaType(contentType);
+        if (schema is null)
+            return media switch
+            {
+                "application/octet-stream" => BuildPrimitiveType(JsonSchemaType.String, "binary"),
+                "text/plain" => BuildPrimitiveType(JsonSchemaType.String, null),
+                _ => null
+            };
+
+        var type = BuildValueType(schema, document, propertyContext);
+        if (media != "application/octet-stream")
+            return type;
+        if (type is IrModelReference && schema is OpenApiSchemaReference)
+        {
+            var target = _schemaResolver.ResolveSchema(schema);
+            if ((target.Type & ~JsonSchemaType.Null) == JsonSchemaType.String &&
+                target.Enum is not { Count: > 0 } && string.IsNullOrWhiteSpace(target.Format))
+                type = BuildValueType(target, document, propertyContext).WithConstraints(type.Constraints);
+        }
+        return AsRawBinary(type);
+    }
+
+    /// <summary>Interprets an unformatted string in an octet stream as bytes through presence wrappers.</summary>
+    /// <param name="type">The value translated from the media schema.</param>
+    /// <returns>The binary representation, preserving constraints and any explicit non-string format.</returns>
+    private static IrType AsRawBinary(IrType type) => type switch
+    {
+        IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String, Format: null } text =>
+            new IrPrimitiveType(text) { PrimitiveKind = IrPrimitiveKind.Binary, Format = "binary" },
+        IrNullableType nullable => new IrNullableType(nullable) { InnerType = AsRawBinary(nullable.InnerType) },
+        IrOptionalType optional => new IrOptionalType(optional) { InnerType = AsRawBinary(optional.InnerType) },
+        _ => type
+    };
+
+    /// <summary>Extracts the payload of the first declared response representation.</summary>
     /// <param name="response">The OpenAPI response for the current status.</param>
     /// <param name="statusCode">The declared response status.</param>
     /// <param name="document">The OpenAPI document used to resolve the payload schema.</param>
-    /// <returns>The type of the first representation, if it has a schema.</returns>
+    /// <returns>The type explicitly declared by the schema or inferred from a raw media declaration.</returns>
     private IrType? ExtractResponseType(IOpenApiResponse response, string statusCode, OpenApiDocument document)
     {
         var content = response.Content?.FirstOrDefault();
         var schema = content.HasValue ? content.Value.Value?.Schema : null;
 
-        if (schema == null)
-            return null;
-
         return WithContext(
             new SchemaBuildContext(_ctx) { Role = SchemaRole.Response, StatusCode = statusCode, ContentType = content?.Key },
-            () => BuildType(schema, document));
+            () => BuildMediaValue(schema, content?.Key, document));
     }
 
     /// <summary>Retains each response representation without changing the primary body selected by existing generators.</summary>
@@ -1823,9 +1963,12 @@ public class IrBuilder
                 foreach (var (name, representation) in content.Skip(1))
                 {
                     var schema = representation?.Schema;
-                    var type = schema is null ? null : ReferenceEquals(primary.Value?.Schema, schema)
+                    var sameEncoding = (IrRequestBody.NormalizeMediaType(name) == "application/octet-stream") ==
+                                       (IrRequestBody.NormalizeMediaType(primary.Key) == "application/octet-stream");
+                    var type = schema is not null && sameEncoding && ReferenceEquals(primary.Value?.Schema, schema)
                         ? primaryType
-                        : WithContext(new SchemaBuildContext(responseContext) { ContentType = name }, () => BuildType(schema, document));
+                        : WithContext(new SchemaBuildContext(responseContext) { ContentType = name },
+                            () => BuildMediaValue(schema, name, document));
                     media.Add(new IrResponseMediaType { Name = name, Type = type, InlineSchema = schema as OpenApiSchema });
                 }
             });
@@ -1834,17 +1977,44 @@ public class IrBuilder
         return media;
     }
 
-    /// <summary>Extracts status-specific response headers while retaining their wire spelling.</summary>
+    /// <summary>Extracts typed response headers without consuming inline names reserved for operation bodies.</summary>
     /// <param name="response">The OpenAPI response supplying the header declarations.</param>
+    /// <param name="statusCode">The declared status used in diagnostics.</param>
+    /// <param name="document">The owning document used for reference resolution.</param>
+    /// <param name="completeMediaTypes">Deferred translations run after the primary representations are allocated.</param>
     /// <returns>The declared headers, excluding Content-Type which is defined by the response content keys.</returns>
-    private static IReadOnlyList<IrResponseHeader> ExtractResponseHeaders(IOpenApiResponse response) =>
-        response.Headers?.Where(header => !string.Equals(header.Key, "Content-Type", StringComparison.OrdinalIgnoreCase))
-            .Select(header => new IrResponseHeader
+    private IReadOnlyList<IrResponseHeader> ExtractResponseHeaders(IOpenApiResponse response, string statusCode,
+        OpenApiDocument document, List<Action> completeMediaTypes)
+    {
+        if (response.Headers is not { Count: > 0 } declarations)
+            return [];
+
+        var headers = new List<IrResponseHeader>(declarations.Count);
+        var context = new SchemaBuildContext(_ctx) { Role = SchemaRole.Response, StatusCode = statusCode };
+        completeMediaTypes.Add(() =>
+        {
+            foreach (var (name, header) in declarations)
             {
-                Name = header.Key,
-                Description = header.Value.Description ?? header.Value.Schema?.Description,
-                IsRequired = header.Value.Required,
-            }).ToArray() ?? [];
+                if (string.Equals(name, "Content-Type", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var schema = header.Schema ?? header.Content?.Values.FirstOrDefault()?.Schema;
+                headers.Add(new IrResponseHeader
+                {
+                    Name = name,
+                    Description = header.Description ?? schema?.Description,
+                    IsRequired = header.Required,
+                    Style = TranslateStyle(header.Style ?? ParameterStyle.Simple, name),
+                    Explode = header.Explode,
+                    ContentType = header.Schema is null ? header.Content?.Keys.FirstOrDefault() : null,
+                    Type = schema is null ? null : WithContext(
+                        new SchemaBuildContext(context) { PropertyPath = ["headers", name] },
+                        () => BuildValueType(schema, document, new PropertyContext { PropertyName = name }))
+                });
+            }
+        });
+        return headers;
+    }
     
     /// <summary>
     /// Reserves an inline model name without overwriting another inline or declared type.

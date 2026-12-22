@@ -1,0 +1,155 @@
+openapi: 3.1.0
+info: { title: Composed contracts, version: "1" }
+paths:
+  /result:
+    get:
+      operationId: readResult
+      responses:
+        '200':
+          description: A stored cat.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Cat' }
+        '204':
+          description: No data.
+        '409':
+          description: A specific conflict.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Cat' }
+        '4XX':
+          description: Other client errors.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Dog' }
+        default:
+          description: All remaining responses.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Dog' }
+  /choices:
+    post:
+      operationId: choose
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: integer
+                - type: boolean
+      responses:
+        '200':
+          description: A typed alternative
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/Cat'
+                  - $ref: '#/components/schemas/Dog'
+components:
+  schemas:
+    Cat:
+      type: object
+      required: [lives]
+      properties:
+        lives: { type: integer, minimum: 0 }
+        name: { type: string }
+    Dog:
+      type: object
+      required: [trained]
+      properties:
+        trained: { type: boolean }
+        name: { type: string }
+    Animal:
+      oneOf:
+        - $ref: '#/components/schemas/Cat'
+        - $ref: '#/components/schemas/Dog'
+    Both:
+      anyOf:
+        - $ref: '#/components/schemas/Cat'
+        - $ref: '#/components/schemas/Dog'
+    Tagged:
+      required: [species]
+      properties:
+        species: { type: string }
+      oneOf:
+        - $ref: '#/components/schemas/Cat'
+        - $ref: '#/components/schemas/Dog'
+      discriminator:
+        propertyName: species
+        mapping:
+          feline: '#/components/schemas/Cat'
+          canine: '#/components/schemas/Dog'
+    ByField:
+      oneOf:
+        - type: object
+          required: [kind]
+          properties:
+            kind: { type: string, enum: [small] }
+        - type: object
+          required: [kind]
+          properties:
+            kind: { type: string, const: large }
+    Identity:
+      type: object
+      required: [code]
+      properties:
+        code: { type: string }
+    Profile:
+      allOf:
+        - $ref: '#/components/schemas/Identity'
+        - $ref: '#/components/schemas/Cat'
+        - type: object
+          required: [alias]
+          properties:
+            code: { type: [string, "null"] }
+            alias: { type: [string, "null"] }
+    Scalar:
+      oneOf:
+        - type: integer
+        - type: string
+    Ambiguous:
+      oneOf:
+        - type: integer
+        - type: number
+    Repeated:
+      oneOf:
+        - type: integer
+        - type: integer
+    Nullable:
+      oneOf:
+        - type: string
+        - type: "null"
+    Bucket:
+      type: object
+      required: [item, entries, detail, mixed]
+      properties:
+        item:
+          oneOf:
+            - type: boolean
+            - type: string
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/Scalar'
+        detail:
+          allOf:
+            - $ref: '#/components/schemas/Identity'
+            - $ref: '#/components/schemas/Dog'
+        mixed:
+          anyOf:
+            - type: array
+              items: { $ref: '#/components/schemas/Cat' }
+            - type: integer
+        optional:
+          $ref: '#/components/schemas/Nullable'
+        letters:
+          oneOf:
+            - type: "null"
+            - { type: string, const: A }
+            - { type: string, const: B }
+    PetWithIdentity:
+      allOf:
+        - $ref: '#/components/schemas/Identity'
+        - $ref: '#/components/schemas/Animal'

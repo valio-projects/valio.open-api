@@ -47,6 +47,10 @@ public abstract class SwiftAstVisitorBase<TResult> : BaseAstVisitor<TResult>, IS
 
     /// <inheritdoc />
     public virtual TResult VisitSwiftArrayExpression(SwiftArrayExpressionNode node) => VisitDefault(node);
+
+    /// <inheritdoc/>
+    public virtual TResult VisitSwiftDictionaryExpression(SwiftDictionaryExpressionNode node) => VisitDefault(node);
+
     public abstract TResult VisitSwiftParameter(SwiftParameterNode node);
 
     // IAstVisitor — shared.

@@ -23,7 +23,7 @@ internal static class TypeScriptResponseParsing
     /// <param name="options">The TypeScript generation settings.</param>
     /// <returns>True when a body-bearing operation opts into diagnostics or strict errors.</returns>
     internal static bool Enabled(IrOperation operation, TypeScriptGenerationOptions? options) =>
-        options is { ThrowOnResponseParseError: true } or { EmitResponseParseErrorHook: true }
+        options is { ThrowOnResponseParseError: true } or { EmitResponseParseErrorHook: true } or { DetailedValidation: true }
         && !operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
         && operation.Responses.Any(response => response.Type is not null);
 
@@ -122,7 +122,8 @@ internal static class TypeScriptResponseParsing
     /// <param name="statements">The operation including its full result dispatch.</param>
     /// <param name="bodyStart">The first statement of the body decoding and result dispatch.</param>
     /// <param name="includeHeaders">Whether the result exposes the native response headers.</param>
-    internal static void WrapResult(List<StatementNode> statements, int bodyStart, bool includeHeaders)
+    /// <param name="detailedValidation">Whether to discard parser payloads and propagate structural diagnostics.</param>
+    internal static void WrapResult(List<StatementNode> statements, int bodyStart, bool includeHeaders, bool detailedValidation)
     {
         var body = statements.GetRange(bodyStart, statements.Count - bodyStart);
         statements.RemoveRange(bodyStart, body.Count);
@@ -135,7 +136,8 @@ internal static class TypeScriptResponseParsing
         statements.Add(new TryCatchStatementNode(new BlockNode(body), [
             new CatchClauseNode(new BlockNode([
                 new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot,
-                    Call(Id("wasValioResponseParseErrorHandled"), error)), new BlockNode([new ThrowStatementNode(error)])),
+                    Call(Id("wasValioResponseParseErrorHandled"), error)), new BlockNode([new ThrowStatementNode(
+                        detailedValidation ? Call(Id("valioResponseFailure"), error) : error)])),
                 new ReturnStatementNode(TypeScriptResponseHeaders.Attach(fallback, includeHeaders))
             ]), exceptionVariable: new IdentifierNode("error"))
         ]));
@@ -160,7 +162,7 @@ internal static class TypeScriptResponseParsing
         ]);
         var headerReader = new ArrowFunctionExpressionNode([new(new IdentifierNode("name"), type: null)], readHeader);
         var args = new List<ExpressionNode> { context, Str(operation.OriginalMethodName), headerReader,
-            new LiteralExpressionNode(options.ThrowOnResponseParseError, LiteralKind.Boolean) };
+            new LiteralExpressionNode(options.ThrowOnResponseParseError || options.DetailedValidation, LiteralKind.Boolean) };
         if (options.EmitResponseParseErrorHook)
             args.Add(new MemberAccessExpressionNode(Id("options"), new IdentifierNode("onResponseParseError"), useOptionalChaining: true));
         statements.Add(Local("parseResponse", Call(Id("createValioResponseParser"), args.ToArray())));

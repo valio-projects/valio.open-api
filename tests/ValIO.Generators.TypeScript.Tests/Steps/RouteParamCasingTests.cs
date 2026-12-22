@@ -20,9 +20,8 @@ namespace ValIO.Generators.TypeScript.Tests.Steps;
 [TestFixture]
 public class RouteParamCasingTests
 {
-    // ${<source>.DictionaryId} — interpolation present, regardless of source
-    // (parsedRoute / params / params.route).
-    private const string InterpolatedFieldPattern = @"\$\{[^}]*DictionaryId\}";
+    /// <summary>Matches component-encoded field interpolation independently of the route source object.</summary>
+    private const string InterpolatedFieldPattern = @"\$\{encodeURIComponent\(String\([^}]*DictionaryId\)\)\}";
 
     // The bug signature: the camelCase path token left un-substituted.
     private const string LiteralPlaceholder = "{dictionaryId}";
