@@ -2,6 +2,7 @@ extends SceneTree
 ## Real TCP loopback tests for the standalone transport, with no external server or dependencies.
 
 const Transport := preload("res://addons/valio/valio_http.gd")
+const Codec := preload("res://addons/valio/valio_codec.gd")
 signal _resume
 
 var _server := TCPServer.new()
@@ -29,6 +30,7 @@ func _run() -> void:
 	await _test_request()
 	await _test_forms()
 	await _test_responses()
+	_test_failure_diagnostics()
 	await _test_duration()
 	await _test_validation()
 	await _test_lifecycle()
@@ -194,6 +196,29 @@ func _test_duration() -> void:
 	_check(samples.size() == 4 and samples[2] > 0 and samples[3] >= samples[1] + samples[2]
 			and response.duration_ms == samples[3], "final duration includes response middleware before observers")
 	_client.clear_handlers()
+
+
+func _test_failure_diagnostics() -> void:
+	var failure := Transport.TransportFailure
+	var mapped := {
+		HTTPRequest.RESULT_CANT_CONNECT: failure.CONNECT,
+		HTTPRequest.RESULT_CANT_RESOLVE: failure.DNS,
+		HTTPRequest.RESULT_CONNECTION_ERROR: failure.CONNECTION_LOST,
+		HTTPRequest.RESULT_TLS_HANDSHAKE_ERROR: failure.TLS,
+		HTTPRequest.RESULT_NO_RESPONSE: failure.NO_RESPONSE,
+		HTTPRequest.RESULT_CHUNKED_BODY_SIZE_MISMATCH: failure.INCOMPLETE_BODY,
+		HTTPRequest.RESULT_BODY_DECOMPRESS_FAILED: failure.DECOMPRESSION,
+	}
+	for result: int in mapped:
+		var reply := Codec.decode(result, 0, [], [])
+		_check(reply.error == "NETWORK" and reply.engine_result == result
+				and reply.transport_failure == mapped[result], "separate Godot failure diagnostic")
+	var forbidden := Codec.decode(HTTPRequest.RESULT_SUCCESS, 403, ["cOnTeNt-TyPe: application/problem+json"], "{".to_utf8_buffer())
+	_check(forbidden.error == "INVALID_RESPONSE" and forbidden.http_failure() == Transport.HttpFailure.FORBIDDEN,
+			"malformed body keeps forbidden status category")
+	var limited := Codec.decode(HTTPRequest.RESULT_SUCCESS, 429, ["Retry-After: Fri, 31 Dec 2032 10:30:45 GMT"], [])
+	_check(limited.http_failure() == Transport.HttpFailure.RATE_LIMITED
+			and limited.header_value("retry-after") == "Fri, 31 Dec 2032 10:30:45 GMT", "rate limit and complete header value")
 
 
 func _test_validation() -> void:

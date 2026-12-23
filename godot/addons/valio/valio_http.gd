@@ -32,6 +32,9 @@ var body_size_limit: int:
 var bearer_token_provider: Callable:
 	get: return _policy.bearer_token_provider
 	set(value): _policy.bearer_token_provider = value
+## Optional synchronous browser observer for the configured API. Returns true only for an
+## enforced connect-src violation against that API. The browser does not disclose CORS reasons.
+var web_csp_blocked: Callable
 
 
 func _enter_tree() -> void:
@@ -119,19 +122,40 @@ func _dispatch(message: Codec.Message, http: HTTPRequest) -> void:
 	var call := _pending[http]
 	var result := http.request_raw(message.url, message.headers, call.request.method, message.body)
 	if result != OK:
-		call.finish(Response.new("NETWORK", "transport.connection", "START_FAILED"))
+		var reply := Response.new("NETWORK", "transport.connection", "START_FAILED")
+		if result == ERR_INVALID_PARAMETER:
+			reply.error = "INVALID_REQUEST"
+		reply.start_error = result
+		reply.transport_failure = TransportFailure.START_FAILED
+		call.finish(reply)
 
 
 func _abort(http: HTTPRequest, code: String) -> void:
 	if _pending.has(http):
 		http.cancel_request()
-		_pending[http].finish(Response.new(code, "transport.timeout" if code == "TIMEOUT" else ""))
+		var reply := Response.new(code)
+		if code == "TIMEOUT":
+			reply.transport_failure = TransportFailure.TIMEOUT
+			reply.validation.add("transport.timeout", "TIMEOUT")
+		_pending[http].finish(reply)
 
 
 func _on_completed(result: int, status: int, response_headers: PackedStringArray,
 		body: PackedByteArray, http: HTTPRequest) -> void:
 	if _pending.has(http):
-		_pending[http].accept(Codec.decode(result, status, response_headers, body))
+		var reply := Codec.decode(result, status, response_headers, body)
+		if OS.has_feature("web") and status == 0 and reply.error == "NETWORK":
+			reply.transport_failure = _browser_failure()
+		_pending[http].accept(reply)
+
+
+func _browser_failure() -> TransportFailure:
+	if web_csp_blocked.is_valid() and web_csp_blocked.get_argument_count() == 0 and web_csp_blocked.call() == true:
+		return TransportFailure.WEB_CSP_BLOCKED
+	var navigator := JavaScriptBridge.get_interface("navigator")
+	if navigator != null and navigator.onLine == false:
+		return TransportFailure.WEB_OFFLINE
+	return TransportFailure.WEB_REJECTED
 
 
 func _finish(_response: Response, http: HTTPRequest) -> void:

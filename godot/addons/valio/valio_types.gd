@@ -4,6 +4,21 @@ extends RefCounted
 const Form := preload("valio_form.gd")
 const Validation := preload("valio_validation.gd")
 
+## Diagnostics independent of the legacy response error and the actual HTTP status.
+enum TransportFailure {
+	NONE, START_FAILED, CONNECT, DNS, CONNECTION_LOST, TLS, NO_RESPONSE,
+	INCOMPLETE_BODY, BODY_LIMIT, DECOMPRESSION, FILE_ACCESS, REDIRECT_LIMIT,
+	TIMEOUT, ENGINE_FAILURE, WEB_REJECTED, WEB_OFFLINE, WEB_CSP_BLOCKED,
+}
+
+## Status categories remain available even when the response body could not be decoded.
+enum HttpFailure {
+	NONE, REDIRECT, BAD_REQUEST, AUTHENTICATION_REQUIRED, FORBIDDEN, NOT_FOUND,
+	METHOD_NOT_ALLOWED, REQUEST_TIMEOUT, CONFLICT, GONE, PRECONDITION_FAILED,
+	PAYLOAD_TOO_LARGE, UNSUPPORTED_MEDIA_TYPE, UNPROCESSABLE_CONTENT, RATE_LIMITED,
+	CLIENT_ERROR, SERVER_ERROR, BAD_GATEWAY, SERVICE_UNAVAILABLE, GATEWAY_TIMEOUT,
+}
+
 ## A typed call. Middleware operates on a private copy for each send.
 class Request extends RefCounted:
 	var method: HTTPClient.Method
@@ -45,6 +60,12 @@ class Response extends RefCounted:
 	var ok := false
 	## HTTP status, or zero when no HTTP response was received.
 	var status := 0
+	## Godot HTTPRequest completion result, or -1 before dispatch and on local cancellation.
+	var engine_result := -1
+	## Godot request_raw return code when the call failed to start.
+	var start_error: Error = OK
+	## Stable diagnosis from the transport, with a browser hint when available.
+	var transport_failure: TransportFailure = TransportFailure.NONE
 	## Parsed JSON, binary bytes, or null. Generated clients preserve this value on HTTP errors.
 	var data: Variant
 	## Error payload decoded by the generated client against the matching non-2xx schema.
@@ -73,10 +94,44 @@ class Response extends RefCounted:
 
 	## Normalized response media type, without optional parameters such as charset.
 	func media_type() -> String:
-		for header in headers:
-			if header.get_slice(":", 0).strip_edges().to_lower() == "content-type":
-				return header.get_slice(":", 1).get_slice(";", 0).strip_edges().to_lower()
+		return header_value("content-type").get_slice(";", 0).strip_edges().to_lower()
+
+	## First wire value for a case-insensitive header name, or empty when unavailable.
+	func header_value(name: String) -> String:
+		var normalized := name.to_lower()
+		for header: String in headers:
+			var separator := header.find(":")
+			if separator >= 0 and header.left(separator).strip_edges().to_lower() == normalized:
+				return header.substr(separator + 1).strip_edges()
 		return ""
+
+	## Classifies the wire status independently of media type, HTTPRequest result and OpenAPI schema.
+	func http_failure() -> HttpFailure:
+		match status:
+			400: return HttpFailure.BAD_REQUEST
+			401: return HttpFailure.AUTHENTICATION_REQUIRED
+			403: return HttpFailure.FORBIDDEN
+			404: return HttpFailure.NOT_FOUND
+			405: return HttpFailure.METHOD_NOT_ALLOWED
+			408: return HttpFailure.REQUEST_TIMEOUT
+			409: return HttpFailure.CONFLICT
+			410: return HttpFailure.GONE
+			412, 428: return HttpFailure.PRECONDITION_FAILED
+			413: return HttpFailure.PAYLOAD_TOO_LARGE
+			415: return HttpFailure.UNSUPPORTED_MEDIA_TYPE
+			422: return HttpFailure.UNPROCESSABLE_CONTENT
+			429: return HttpFailure.RATE_LIMITED
+			502: return HttpFailure.BAD_GATEWAY
+			503: return HttpFailure.SERVICE_UNAVAILABLE
+			504: return HttpFailure.GATEWAY_TIMEOUT
+			_:
+				if status >= 500 and status < 600:
+					return HttpFailure.SERVER_ERROR
+				if status >= 400 and status < 500:
+					return HttpFailure.CLIENT_ERROR
+				if status >= 300 and status < 400 and status != 304:
+					return HttpFailure.REDIRECT
+				return HttpFailure.NONE
 
 	## Checks whether a generated client may decode the payload for the actual HTTP status.
 	func can_decode() -> bool:

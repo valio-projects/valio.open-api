@@ -50,6 +50,9 @@ func request(method: HTTPClient.Method, path: String, query: Dictionary = {},
 func _copy(reply: Response) -> Response:
 	var copy := Response.new(reply.error)
 	copy.status = reply.status
+	copy.engine_result = reply.engine_result
+	copy.start_error = reply.start_error
+	copy.transport_failure = reply.transport_failure
 	copy.ok = reply.ok
 	copy.duration_ms = reply.duration_ms
 	copy.has_error_data = reply.has_error_data

@@ -7,6 +7,7 @@ const Types := preload("valio_types.gd")
 const Request := Types.Request
 const Response := Types.Response
 const Validation := Types.Validation
+const Failure := Types.TransportFailure
 
 ## Serialized request data used only while starting an HTTPRequest.
 class Message extends RefCounted:
@@ -83,18 +84,22 @@ static func encode(request: Request, base_url: String, defaults: Dictionary, tok
 static func decode(result: int, status: int, response_headers: PackedStringArray,
 		body: PackedByteArray) -> Response:
 	var response := Response.new()
+	response.engine_result = result
 	response.status = status
 	response.headers = response_headers
 	response.raw = body
 	match result:
 		HTTPRequest.RESULT_TIMEOUT:
 			response.error = "TIMEOUT"
+			response.transport_failure = Failure.TIMEOUT
 			response.validation.add("transport.timeout", "TIMEOUT")
 		HTTPRequest.RESULT_BODY_SIZE_LIMIT_EXCEEDED:
 			response.error = "BODY_TOO_LARGE"
+			response.transport_failure = Failure.BODY_LIMIT
 			response.validation.add("response.body", "BODY_TOO_LARGE")
 		HTTPRequest.RESULT_REDIRECT_LIMIT_REACHED:
 			response.error = "HTTP_ERROR"
+			response.transport_failure = Failure.REDIRECT_LIMIT
 			response.validation.add("response.status", "REDIRECT_DISABLED")
 		HTTPRequest.RESULT_SUCCESS:
 			if status < 200 or status >= 300:
@@ -102,9 +107,25 @@ static func decode(result: int, status: int, response_headers: PackedStringArray
 			_decode_body(response)
 		_:
 			response.error = "NETWORK"
+			response.transport_failure = _network_failure(result)
 			response.validation.add("transport.connection", "NETWORK")
 	response.ok = response.error.is_empty()
 	return response
+
+
+## Godot can report additional diagnostics even when no HTTP status was received.
+static func _network_failure(result: int) -> Failure:
+	match result:
+		HTTPRequest.RESULT_CANT_CONNECT: return Failure.CONNECT
+		HTTPRequest.RESULT_CANT_RESOLVE: return Failure.DNS
+		HTTPRequest.RESULT_CONNECTION_ERROR: return Failure.CONNECTION_LOST
+		HTTPRequest.RESULT_TLS_HANDSHAKE_ERROR: return Failure.TLS
+		HTTPRequest.RESULT_NO_RESPONSE: return Failure.NO_RESPONSE
+		HTTPRequest.RESULT_CHUNKED_BODY_SIZE_MISMATCH: return Failure.INCOMPLETE_BODY
+		HTTPRequest.RESULT_BODY_DECOMPRESS_FAILED: return Failure.DECOMPRESSION
+		HTTPRequest.RESULT_DOWNLOAD_FILE_CANT_OPEN, HTTPRequest.RESULT_DOWNLOAD_FILE_WRITE_ERROR:
+			return Failure.FILE_ACCESS
+		_: return Failure.ENGINE_FAILURE
 
 
 static func _decode_body(response: Response) -> void:

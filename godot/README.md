@@ -150,6 +150,10 @@ For a non-2xx response, the generated client leaves the transport payload in `da
 
 `duration_ms` measures elapsed time from the start of the transport pipeline through request middleware, token acquisition, network I/O and response middleware. All response callbacks see the elapsed time measured before the first `after_response` callback. Status and error observers see the final duration. The measurement excludes these observers and generated model conversion. Calls rejected before the pipeline starts report zero.
 
+`http_failure()` classifies the received status even when the response body does not match OpenAPI. For example, a malformed body can produce `INVALID_RESPONSE` while the status category remains `FORBIDDEN` or `RATE_LIMITED`. Use `header_value("Retry-After")` if the caller needs the original retry hint.
+
+`transport_failure` and `engine_result` distinguish timeouts, DNS, TLS, incomplete bodies and other failures commonly reported as `NETWORK`. In a web build, `WEB_REJECTED` means the browser withheld the response. CORS, network faults and browser filtering can look the same from the game. A JavaScript host can set `http.web_csp_blocked` to a synchronous callable that reports an enforced `connect-src` restriction for the configured API. A report-only event must leave it false. These fields do not contain URLs, credentials or response bodies.
+
 Godot's JSON parser reads numbers as floating-point values. For exact integer identifiers outside ±(2⁵³ − 1), use strings in the API contract or decode `raw` with an appropriate parser.
 
 | `error` | Meaning |

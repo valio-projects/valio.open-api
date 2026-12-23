@@ -188,6 +188,11 @@ internal sealed class GodotResponseDecoderAstBuilder(
             checks.Add(new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot, Is(value, "PackedByteArray")),
                 new BlockNode([Expr(Invoke(validation, "add", path, Str("TYPE_MISMATCH"), Str("PackedByteArray"))), invalid])));
         }
+        else if (reader.Type == null && !reader.Bytes)
+        {
+            checks.Add(new IfStatementNode(Is(value, "PackedByteArray"),
+                new BlockNode([Expr(Invoke(validation, "add", path, Str("TYPE_MISMATCH"), Str("JSON"))), invalid])));
+        }
         else if (reader.Type != null && json.DecodeInPlace(reader.Type, value, [invalid], path) is { } conversion)
         {
             if (reader.Bytes)

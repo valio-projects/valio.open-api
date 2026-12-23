@@ -192,6 +192,24 @@ public sealed class ClientTests
             .And.Contain("UNSUPPORTED_MEDIA_TYPE").And.Contain("if not response.has_body():");
     }
 
+    /// <summary>Rejects binary payloads for untyped JSON while allowing declared binary alternatives.</summary>
+    /// <returns>A task completing after the generated decoders have been inspected.</returns>
+    [Test]
+    public async Task UntypedJsonRejectsBinaryWithoutBlockingBinaryAlternatives()
+    {
+        var context = Context(new IrOperation(Operation())
+        {
+            Responses = [
+                new() { StatusCode = "400", ContentTypes = ["application/json"] },
+                new() { StatusCode = "404", ContentTypes = ["application/json", "application/octet-stream"] }
+            ]
+        });
+        await GenerateAsync(context);
+        var decoder = context.GeneratedFiles.Single(file => file.RelativePath == "response_decoder.gd").Content;
+        decoder.Should().Contain("if decoded is PackedByteArray:")
+            .And.Contain("validation.add(\"response.body\", \"TYPE_MISMATCH\", \"JSON\")", Exactly.Once());
+    }
+
     /// <summary>Validates parameter-local constraints and avoids collisions with client diagnostic locals.</summary>
     /// <returns>A task that completes after rendering checks for both HTTP parameter locations.</returns>
     [Test]
