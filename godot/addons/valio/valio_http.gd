@@ -91,8 +91,10 @@ func send(source: Request) -> Response:
 		return Response.new("INVALID_REQUEST", "request", "REQUIRED", "Request")
 	var call := Pipeline.new(source, _policy)
 	var http := HTTPRequest.new()
+	var deadline := Timer.new()
+	http.add_child(deadline)
 	_pending[http] = call
-	call.completed.connect(_finish.bind(http), CONNECT_ONE_SHOT)
+	call.completed.connect(_finish.bind(http, deadline), CONNECT_ONE_SHOT)
 	if not is_finite(timeout) or timeout <= 0.0:
 		call.finish(Response.new("INVALID_REQUEST", "transport.timeout", "OUT_OF_RANGE", "positive seconds"))
 		return call.response
@@ -105,12 +107,12 @@ func send(source: Request) -> Response:
 	http.process_mode = Node.PROCESS_MODE_ALWAYS
 	http.request_completed.connect(_on_completed.bind(http), CONNECT_ONE_SHOT)
 	call.prepared.connect(_dispatch.bind(http), CONNECT_ONE_SHOT)
-	var deadline := Timer.new()
 	deadline.ignore_time_scale = true
 	deadline.one_shot = true
 	deadline.timeout.connect(_abort.bind(http, "TIMEOUT"))
-	http.add_child(deadline)
 	add_child(http)
+	if call.response != null:
+		return call.response
 	deadline.start(timeout)
 	call.start()
 	if call.response != null:
@@ -142,24 +144,38 @@ func _abort(http: HTTPRequest, code: String) -> void:
 
 func _on_completed(result: int, status: int, response_headers: PackedStringArray,
 		body: PackedByteArray, http: HTTPRequest) -> void:
-	if _pending.has(http):
-		var reply := Codec.decode(result, status, response_headers, body)
-		if OS.has_feature("web") and status == 0 and reply.error == "NETWORK":
-			reply.transport_failure = _browser_failure()
-		_pending[http].accept(reply)
+	var call := _pending.get(http) as Pipeline
+	if call == null:
+		return
+	var reply := Codec.decode(result, status, response_headers, body)
+	if OS.has_feature("web") and status == 0 and reply.error == "NETWORK":
+		reply.transport_failure = _browser_failure()
+	call.accept(reply)
 
 
 func _browser_failure() -> TransportFailure:
-	if web_csp_blocked.is_valid() and web_csp_blocked.get_argument_count() == 0 and web_csp_blocked.call() == true:
-		return TransportFailure.WEB_CSP_BLOCKED
+	if _can_call(web_csp_blocked, 0):
+		var blocked: Variant = web_csp_blocked.call()
+		if blocked is bool and blocked:
+			return TransportFailure.WEB_CSP_BLOCKED
 	var navigator := JavaScriptBridge.get_interface("navigator")
 	if navigator != null and navigator.onLine == false:
 		return TransportFailure.WEB_OFFLINE
 	return TransportFailure.WEB_REJECTED
 
 
-func _finish(_response: Response, http: HTTPRequest) -> void:
+func _finish(_response: Response, http: HTTPRequest, deadline: Timer) -> void:
 	var call := _pending[http]
 	_pending.erase(http)
+	deadline.stop()
+	var timeout_handler := _abort.bind(http, "TIMEOUT")
+	if deadline.timeout.is_connected(timeout_handler):
+		deadline.timeout.disconnect(timeout_handler)
+	var response_handler := _on_completed.bind(http)
+	if http.request_completed.is_connected(response_handler):
+		http.request_completed.disconnect(response_handler)
+	var dispatch_handler := _dispatch.bind(http)
+	if call.prepared.is_connected(dispatch_handler):
+		call.prepared.disconnect(dispatch_handler)
 	http.queue_free()
 	call.notify_handlers()

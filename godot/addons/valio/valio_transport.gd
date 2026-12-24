@@ -17,6 +17,26 @@ const Form := preload("valio_form.gd")
 static func encode_path_segment(value: Variant) -> String:
 	return Parameters.encode_path_segment(value)
 
+## Checks callback lifetime and arity, including trailing defaults on named methods.
+static func _can_call(handler: Callable, count: int) -> bool:
+	if not handler.is_valid() or handler.get_unbound_arguments_count() > count:
+		return false
+	var receiver := handler.get_object()
+	if receiver != null and receiver.is_queued_for_deletion():
+		return false
+	var declared := handler.get_argument_count()
+	if declared == count:
+		return true
+	if receiver == null or declared < count:
+		return false
+	var method_name := handler.get_method()
+	if receiver.has_method(method_name):
+		for method: Dictionary in receiver.get_method_list():
+			if method.name == method_name:
+				return declared - method.default_args.size() <= count
+	return false
+
+
 ## Sends a single call. Implementations must resolve to one Response, including on failure.
 ## [param path] is already escaped. [param query] and [param request_headers] use wire names.
 ## [param body] may be JSON, Form, bytes or null for a request without a body.

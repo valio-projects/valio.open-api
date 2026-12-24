@@ -6,6 +6,7 @@ const Request := Types.Request
 const Response := Types.Response
 const Policy := preload("valio_policy.gd")
 const Codec := preload("valio_codec.gd")
+const Transport := preload("valio_transport.gd")
 
 signal prepared(message: Codec.Message)
 signal completed(response: Response)
@@ -35,9 +36,11 @@ func _init(source: Request, policy: Policy) -> void:
 
 ## Runs request middleware in order and resolves credentials immediately before encoding.
 func start() -> void:
+	if response != null:
+		return
 	var anonymous := request.skip_auth
 	for handler in _before:
-		if not handler.is_valid() or handler.get_argument_count() != 1:
+		if not Transport._can_call(handler, 1):
 			finish(Response.new("INVALID_REQUEST", "transport.before_request", "INVALID_HANDLER", "one argument"))
 			return
 		await handler.call(request)
@@ -47,7 +50,7 @@ func start() -> void:
 	request.skip_auth = anonymous
 	var token := ""
 	if not anonymous and not _provider.is_null():
-		if not _provider.is_valid() or _provider.get_argument_count() != 0:
+		if not Transport._can_call(_provider, 0):
 			finish(Response.new("INVALID_REQUEST", "transport.bearer_token_provider", "INVALID_HANDLER", "no arguments"))
 			return
 		var supplied: Variant = await _provider.call()
@@ -67,9 +70,11 @@ func start() -> void:
 
 ## Processes the decoded response once, in registration order.
 func accept(reply: Response) -> void:
+	if response != null:
+		return
 	reply.duration_ms = Time.get_ticks_msec() - _started_ms
 	for handler in _after:
-		if not handler.is_valid() or handler.get_argument_count() != 2:
+		if not Transport._can_call(handler, 2):
 			reply.error = "INVALID_RESPONSE"
 			reply.validation.add("transport.after_response", "INVALID_HANDLER", "two arguments")
 			break
@@ -87,6 +92,14 @@ func finish(reply: Response) -> void:
 	reply.duration_ms = Time.get_ticks_msec() - _started_ms
 	response = reply
 	completed.emit(response)
+	# A callback may still be awaiting application code after the call has settled.
+	request = null
+	_headers.clear()
+	_provider = Callable()
+	_before.clear()
+	_after.clear()
+	_errors.clear()
+	_statuses.clear()
 
 
 ## Dispatches synchronous status and error observers after removal from the active set.
@@ -95,9 +108,9 @@ func notify_handlers() -> void:
 		return
 	if response.status > 0:
 		for handler: Callable in _statuses.get(response.status, []):
-			if handler.is_valid() and handler.get_argument_count() == 2:
+			if Transport._can_call(handler, 2):
 				handler.call(request, response)
 	if not response.ok:
 		for handler in _errors:
-			if handler.is_valid() and handler.get_argument_count() == 2:
+			if Transport._can_call(handler, 2):
 				handler.call(request, response)

@@ -15,7 +15,7 @@ Generated clients depend on the abstract [valio_transport.gd](addons/valio/valio
 | `transportPath` | `res://addons/valio/valio_transport.gd` | Sets the abstract transport preload in generated clients. |
 | `generateContracts` | `true` | Adds per-operation request, parameter and response types alongside direct methods. |
 
-If you relocate the runtime, set `transportPath` to the new location of `valio_transport.gd` and update the application preload of `valio_http.gd` below.
+If you relocate the runtime, set `transportPath` to the new location of `valio_transport.gd` and update the application preloads below. The two absolute preloads in [valio_optional.gd](addons/valio/valio_optional.gd) must also point to the relocated validation and scalar scripts.
 
 ## Generated client
 
@@ -61,6 +61,8 @@ func _make_client() -> ApiClient:
 ```
 
 Only GETs with matching paths and encoded query values can share a call. A request body, custom request headers or another HTTP method bypass sharing. Each waiter gets its own mutable payload. Completed responses are discarded. Call `reads.invalidate()` before changing the user, locale, service or authorization policy. This stops sharing prior calls. Use `http.cancel_all()` as well to cancel those calls.
+
+`include_path(path)` must return the boolean `true` synchronously to enable sharing. An unset or incompatible predicate, `null`, or a value such as `1` sends each call separately. The wrapper checks the source transport before and after the predicate. A freed source or one queued for deletion returns `CANCELLED`. If the source returns a null response, both shared and direct calls through this wrapper report `INVALID_RESPONSE` with `MISSING_RESPONSE` at `response`.
 
 ## Middleware and authentication
 
@@ -112,6 +114,28 @@ Each call snapshots the request, default headers, token provider and handler lis
 
 `clear_handlers()` resets middleware and status/error observers for future calls. Set `bearer_token_provider = Callable()` to remove the supplier. Avoid recording headers, bodies, query values or tokens in diagnostics.
 
+### Callback validation
+
+The runtime checks each callable immediately before invocation. Its receiver must still be alive and outside the deletion queue. The check accounts for bound arguments and trailing defaults on named methods. Keep the parameter types compatible with the supplied arguments. The arity check alone cannot verify their types.
+
+```gdscript
+## Both registrations accept the one Request supplied by before_request.
+func configure_labels() -> void:
+    http.before_request(_label)
+    http.before_request(_label.bind("store"))
+
+func _label(req: Transport.Request, name: String = "default") -> void:
+    req.context[name] = true
+```
+
+| Hook | Runtime arguments | Effect of an incompatible callable |
+| --- | --- | --- |
+| `before_request` | `req` | Stops before dispatch with `INVALID_REQUEST` and `INVALID_HANDLER` at `transport.before_request`. |
+| `bearer_token_provider` | None | A configured provider that cannot be called yields `INVALID_REQUEST` and `INVALID_HANDLER` at `transport.bearer_token_provider`. A return value other than `String` or `StringName`, including `null`, yields `TYPE_MISMATCH` there. |
+| `after_response` | `req, reply` | Stops response middleware with `INVALID_RESPONSE` and `INVALID_HANDLER` at `transport.after_response`. The decoded reply retains its HTTP status. |
+| `on_status`, `on_error` | `req, reply` | Skips that observer and continues with the remaining observers. |
+| `web_csp_blocked` | None | Falls back to the browser's offline or rejected classification. Only a synchronous boolean `true` confirms a policy block. |
+
 ## Request contract
 
 - `base_url` accepts an absolute HTTP or HTTPS URL with an optional path prefix. Supply the route as a leading slash and encoded path segments. Supply query parameters separately.
@@ -121,6 +145,12 @@ Each call snapshots the request, default headers, token provider and handler lis
 - Use `null` to omit the body. A `PackedByteArray` sends bytes unchanged with a default type of `application/octet-stream`. Other supported values are JSON primitives, arrays and dictionaries with string keys. JSON defaults to `application/json` and uses UTF-8. To send a literal JSON null, pass `"null".to_utf8_buffer()` and an explicit JSON content type.
 - Every call owns a separate Godot `HTTPRequest`. The default response size limit is 4 MiB. The 12-second real-time deadline covers middleware, token acquisition and network I/O. It continues during pause and when game time stops. Set `body_size_limit` and `timeout` before sending to change these defaults.
 - `http.cancel_all()`, changing `base_url` and removing the transport from the scene tree complete pending calls with `CANCELLED`. A call outside the tree returns `CANCELLED` immediately. Reattach the node to send more requests. Cancellation skips observers and any remaining middleware. Code already running in an application callback may resume independently. Its late return cannot dispatch a cancelled request or deliver a second response.
+
+### Deadlines and cleanup
+
+Set `http.timeout` to a finite, positive number of seconds and `http.body_size_limit` to a nonnegative byte count. Invalid settings fail before middleware with `INVALID_REQUEST` and `OUT_OF_RANGE` at `transport.timeout` or `transport.body_size_limit`. An elapsed deadline returns `TIMEOUT`, sets `transport_failure` to `Transport.TransportFailure.TIMEOUT`, and records a `TIMEOUT` issue at `transport.timeout`. Error observers run on a deadline expiry and are skipped on cancellation.
+
+Each call completes once, even if cancellation occurs while Godot is attaching the HTTP node or awaiting middleware. On completion the transport drops the pending entry, stops its timer, disconnects deadline, dispatch and HTTP completion callbacks, and queues the HTTP node and its timer for deletion. After completion notifications the pipeline releases its request, header copy, provider and per-call handler lists. A suspended application callback can still hold its own arguments. Guard any application-side effects that might run after cancellation.
 
 ### Form bodies
 
@@ -183,6 +213,63 @@ func validate_upload(form: Transport.Form) -> Transport.Validation:
 
 Generated decoders use `value` for the decoded model. Serialization uses `payload` and `has_payload` to distinguish a valid null from a missing result. These fields can contain application data. A result retains at most 64 issues, and `enter(path)` rejects nesting beyond 64 levels with `MAX_DEPTH`. Pair each successful entry with `leave()`. A union branch created by `fork()` inherits the current depth with a fresh result. Use `merge(child)` to copy child issues without changing their paths.
 
+## Optional and nullable scalar fields
+
+Use [valio_optional.gd](addons/valio/valio_optional.gd) when reading a dictionary where omission and an explicit JSON null mean different things. Choose a wrapper with `new(source, key, required = false, nullable = true, coerce = false)`. Each wrapper reads the key once. The `required` flag controls whether the key must exist. The `nullable` flag independently controls whether a present key may hold null.
+
+| Input | `state()` | Effect of `write_to(target, validation, parent)` |
+| --- | --- | --- |
+| Optional key absent | `Optional.State.MISSING` | Removes the key, including any stale value in a reused dictionary. |
+| Allowed null | `Optional.State.NULL_VALUE` | Writes the key with a null value. |
+| Accepted scalar | `Optional.State.VALUE` | Writes the decoded value, including `0`, `false` or `""`. |
+| Required key absent, forbidden null or rejected scalar | `Optional.State.INVALID` | Returns `false` and leaves the target unchanged for this field. The respective issue codes are `REQUIRED`, `NULL_NOT_ALLOWED` and `TYPE_MISMATCH`. |
+
+`has_value()` is true only for `VALUE`. The typed `value_or(fallback)` returns the fallback for every other state without changing the state. Check `validate(validation, parent)` before using a fallback if malformed input must fail. The parent path defaults to `$`. Each call to `write_to` already validates its field, so choose one validation pass to avoid duplicate issues.
+
+```gdscript
+const Optional := preload("res://addons/valio/valio_optional.gd")
+
+## Only quantity accepts a decimal string. A missing note preserves omission.
+func encode_patch(source: Dictionary) -> Transport.Validation:
+    var result := Transport.Validation.new()
+    var output := {}
+    var quantity := Optional.IntValue.new(source, "quantity", true, false, true)
+    var enabled := Optional.BoolValue.new(source, "enabled", false, false)
+    var note := Optional.TextValue.new(source, "note")
+    for field: Optional.Field in [quantity, enabled, note]:
+        field.write_to(output, result, "request.body")
+    if result.ok:
+        result.payload = output
+        result.has_payload = true
+    return result
+```
+
+`encode_patch({"quantity": "002", "enabled": false, "note": null})` produces `{"quantity": 2, "enabled": false, "note": null}`. Omitting `note` removes it from the payload. A quantity of `"2.5"` produces `TYPE_MISMATCH` at `request.body.quantity`. Building a temporary dictionary keeps partial writes out of a failed result.
+
+### Scalar conversions
+
+Enable `coerce` only for fields whose wire contract allows alternative representations. For a single value without presence tracking, [valio_scalar.gd](addons/valio/valio_scalar.gd) exposes the conversions directly and returns `null` on failure.
+
+| Wrapper | Default input | Additional input with `coerce = true` |
+| --- | --- | --- |
+| `IntValue` | Signed 64-bit integer or finite integral float in ±(2⁵³ − 1). | Decimal text within the signed 64-bit range. Fractional digits must all be zero. Conversion preserves integer precision. |
+| `FloatValue` | Finite float or integer in ±(2⁵³ − 1). | Decimal text within the same magnitude limit. A nonzero value that underflows to zero is rejected. |
+| `BoolValue` | Boolean. | Numeric zero or one, or trimmed strings `"0"`, `"1"`, `"true"`, `"false"` ignoring letter case. |
+| `TextValue` | String with its original spelling, including leading zeros and whitespace. | None. |
+| `UtcValue` | Trimmed UTC timestamp with a valid Gregorian date, year 0001–9999, uppercase `T`, hours, minutes, seconds and `Z` or `+00:00`. Optional fractional seconds retain every digit. | None. |
+
+Decimal text allows surrounding whitespace, an optional sign and digits, optionally followed by a decimal point and more digits. Exponents, thousands separators and booleans are rejected as numeric input.
+
+```gdscript
+const Scalar := preload("res://addons/valio/valio_scalar.gd")
+
+func check_scalar_examples() -> void:
+    assert(Scalar.as_int("9223372036854775807") == 9223372036854775807)
+    assert(Scalar.as_float("1e3") == null)
+    assert(Scalar.as_bool(" FaLSe ") == false)
+    assert(Scalar.as_utc_datetime("2025-02-29T00:00:00Z") == null)
+```
+
 ## Opt-in operation metrics
 
 Keep a reference to [valio_metrics.gd](addons/valio/valio_metrics.gd) and connect it once to the generated client. Collection stays in memory. The collector does no logging or network I/O.
@@ -208,6 +295,10 @@ godot --headless --path godot --script res://tests/http_test.gd
 godot --headless --path godot --script res://tests/queries_test.gd
 godot --headless --path godot --script res://tests/validation_test.gd
 godot --headless --path godot --script res://tests/metrics_test.gd
+godot --headless --path godot --script res://tests/optional_test.gd
+godot --headless --path godot --script res://tests/callbacks_test.gd
 ```
 
 The first test starts a TCP server on an ephemeral IPv4 loopback port. It verifies wire bytes for JSON, binary and form requests, status handling, malformed error responses, token injection, anonymous calls, middleware timing and order, parallelism and cancellation. It exits with a nonzero status on failure or a stalled request. The second test uses a delayed transport to check sharing, independent diagnostics and payloads, and isolation between sessions. The third checks validation paths, decoding eligibility, nesting, branch isolation and form metadata. The fourth uses a local completion signal to check metric grouping, error filtering, capacity and reset.
+
+`optional_test.gd` exercises all five wrappers across required, optional, nullable and non-nullable inputs, including round trips and rejected values. `callbacks_test.gd` covers callable lifetimes, bound arguments, trailing defaults, predicate results, missing responses, early cancellation and cleanup while a callback is suspended.

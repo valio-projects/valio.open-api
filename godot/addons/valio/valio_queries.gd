@@ -26,20 +26,27 @@ func invalidate() -> void:
 ## Bypass calls with custom headers, bodies or nonstandard parameter values.
 func request(method: HTTPClient.Method, path: String, query: Dictionary = {},
 		request_headers: Dictionary = {}, body: Variant = null) -> Response:
-	if not is_instance_valid(_source):
+	var source := _source
+	if not is_instance_valid(source) or source.is_queued_for_deletion():
 		return Response.new("CANCELLED")
 	var parts := PackedStringArray()
-	if method != HTTPClient.METHOD_GET or body != null or not request_headers.is_empty() \
-			or not include_path.is_valid() or not include_path.call(path) \
-			or not Parameters.append_query(parts, query):
-		return await _source.request(method, path, query, request_headers, body)
+	var share := false
+	if method == HTTPClient.METHOD_GET and body == null and request_headers.is_empty() \
+			and _can_call(include_path, 1):
+		var included: Variant = include_path.call(path)
+		if not is_instance_valid(source) or source.is_queued_for_deletion():
+			return Response.new("CANCELLED")
+		share = included is bool and included and Parameters.append_query(parts, query)
+	if not share:
+		var direct := await source.request(method, path, query, request_headers, body)
+		return direct if direct != null else Response.missing()
 	var key := (path + "?" + "&".join(parts)).sha256_text()
 	if _pending.has(key):
 		var shared: Response = await _pending[key].done
 		return _copy(shared)
 	var read := _Read.new()
 	_pending[key] = read
-	var reply := await _source.request(method, path, query, request_headers, body)
+	var reply := await source.request(method, path, query, request_headers, body)
 	if reply == null:
 		reply = Response.missing()
 	if _pending.get(key) == read:
