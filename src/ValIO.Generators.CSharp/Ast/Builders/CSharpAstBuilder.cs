@@ -2627,9 +2627,28 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             var deserializeAccess = new MemberAccessExpressionNode(
                 @object: responseMessageContentAccess,
                 member: new IdentifierNode("ReadFromJsonAsync"));
-            var serializerOptions = new MemberAccessExpressionNode(
+            ExpressionNode serializerOptions = new MemberAccessExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode("JsonSerializerOptions")),
                 new IdentifierNode("Default"));
+            if (_options.AllowReadingNumbersFromString)
+            {
+                // Copy immutable defaults so the opt-in affects only this generated response read.
+                var optionsName = Local("responseJsonOptions");
+                ifStatements.Add(new VariableDeclarationStatementNode(
+                    name: new IdentifierNode(optionsName),
+                    type: new SimpleTypeNode(new IdentifierNode("JsonSerializerOptions"), isPrimitive: false),
+                    initializer: new CallExpressionNode(
+                        target: new IdentifierExpressionNode(new IdentifierNode("JsonSerializerOptions")),
+                        arguments: new[] { serializerOptions }.ToImmutableList(),
+                        isNewExpression: true)));
+                serializerOptions = new IdentifierExpressionNode(new IdentifierNode(optionsName));
+                ifStatements.Add(new ExpressionStatementNode(new BinaryExpressionNode(
+                    left: new MemberAccessExpressionNode(serializerOptions, new IdentifierNode("NumberHandling")),
+                    @operator: BinaryOperator.Assign,
+                    right: new MemberAccessExpressionNode(
+                        new IdentifierExpressionNode(new IdentifierNode("System.Text.Json.Serialization.JsonNumberHandling")),
+                        new IdentifierNode("AllowReadingFromString")))));
+            }
             var deserializeCall = new CallExpressionNode(
                 target: deserializeAccess,
                 arguments: new ExpressionNode[] { serializerOptions, cancellationTokenParam }.ToImmutableList(),

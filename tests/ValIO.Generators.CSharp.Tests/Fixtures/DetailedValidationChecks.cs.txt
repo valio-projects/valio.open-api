@@ -103,6 +103,14 @@ handler.Payload = "0";
 var zero = await client.ReadOptionalWithResponse();
 if (!zero.HasBody || !zero.TryGetBody<int>(out var value) || value != 0)
     throw new Exception("An explicit JSON zero was lost.");
+handler.Payload = "\"42\"";
+#if QUOTED_NUMBERS
+if (await client.ReadOptional() != 42 || !(await client.ReadOptionalWithResponse()).TryGetBody<int>(out var parsed) || parsed != 42)
+    throw new Exception("Detailed validation lost a quoted integer.");
+#else
+Issue(await Reject(() => client.ReadOptional()), "response.body", "TYPE_MISMATCH");
+Issue(await Reject(() => client.ReadOptionalWithResponse()), "response.body", "TYPE_MISMATCH");
+#endif
 handler.Status = HttpStatusCode.Created;
 handler.Payload = JsonSerializer.Serialize(batch);
 handler.IncludeReceipt = false;

@@ -27,13 +27,16 @@ namespace ValIO.Generators.CSharp.Tests;
 public sealed class CSharpGeneratedCompilationTests
 {
     /// <summary>Compiles the opt-in helpers with the full HTTP fixture and exercises failures before and after dispatch.</summary>
+    /// <param name="allowNumericStrings">Whether response validation and decoding accept quoted numbers.</param>
     /// <returns>The isolated runtime verification, including metadata-mode decoding and redaction.</returns>
-    [Test]
-    public async Task DetailedValidation_CompilesAndReportsOnlySafeWireIssues()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task DetailedValidation_CompilesAndReportsOnlySafeWireIssues(bool allowNumericStrings)
     {
         var options = new CSharpOptionsDescriptor().ParseOptions(new()
         {
             ["detailedValidation"] = JsonSerializer.SerializeToElement(true),
+            ["allowReadingNumbersFromString"] = JsonSerializer.SerializeToElement(allowNumericStrings),
             ["generateValidationConstants"] = JsonSerializer.SerializeToElement(true),
             ["generateValidationAttributes"] = JsonSerializer.SerializeToElement(true),
             ["externalTypes"] = JsonSerializer.SerializeToElement(new { OpenContent = "global::System.Text.Json.JsonElement" }),
@@ -62,7 +65,7 @@ public sealed class CSharpGeneratedCompilationTests
         {
             foreach (var file in context.GeneratedFiles)
                 await File.WriteAllTextAsync(Path.Combine(directory, Path.GetFileName(file.RelativePath)), file.Content);
-            await File.WriteAllTextAsync(Path.Combine(directory, "Smoke.csproj"), """
+            await File.WriteAllTextAsync(Path.Combine(directory, "Smoke.csproj"), $$"""
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
                     <OutputType>Exe</OutputType>
@@ -71,6 +74,7 @@ public sealed class CSharpGeneratedCompilationTests
                     <Nullable>enable</Nullable>
                     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
                     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+                    <DefineConstants>{{(allowNumericStrings ? "QUOTED_NUMBERS" : "STRICT_NUMBERS")}}</DefineConstants>
                     <NoWarn>1591</NoWarn>
                   </PropertyGroup>
                 </Project>
