@@ -11,6 +11,7 @@
         "runtime": "ue",
         "moduleApiMacro": "WIREPROOF_API",
         "emitHttpTelemetry": true,
+        "shareResponseHeaderRules": true,
         "blueprintCategory": "WireProof",
         "addUnrealEngineIncludesInHeaders": true
       }

@@ -84,6 +84,10 @@ public sealed partial class UETypeMapper
             case IrPrimitiveKind.String or IrPrimitiveKind.Date or IrPrimitiveKind.Time or IrPrimitiveKind.DateTime
                 when json.ValueKind == JsonValueKind.String:
                 var text = json.GetString()!;
+                // Decoders can accept whitespace and nonzero pad bits. Match the runtime's canonical alphabet and padding.
+                if (IsByteString(primitive) && text.Length != 0 &&
+                    (!json.TryGetBytesFromBase64(out var bytes) || !StringComparer.Ordinal.Equals(Convert.ToBase64String(bytes), text)))
+                    throw new NotSupportedException("The Unreal byte default must be a canonical Base64 string.");
                 if (text.Any(character => char.IsControl(character) && character is not ('\t' or '\r' or '\n')))
                     throw new NotSupportedException("The Unreal text default contains an unsupported control character.");
                 return new CallExpressionNode(new IdentifierExpressionNode(new("TEXT")), [new LiteralExpressionNode(text, LiteralKind.String)]);

@@ -4,20 +4,37 @@ IMPLEMENT_MODULE(FDefaultModuleImpl, WireProof)
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "Blueprint/UValIORequestBuilder.h"
+#include "Blueprint/ValIOBlueprintLibrary.h"
+#include "Client/ValIOClient.h"
+#include "Client/ValIOClientBuilder.h"
+#include "Interceptor/IValIOInterceptor.h"
+#include "Interceptor/ValIOInterceptorChain.h"
 #include "Misc/AutomationTest.h"
 #include "Request/ValIORequestBuilder.h"
 #include "Serialization/ValIOJsonSerializer.h"
+#include "Trace/ValIOOpenTelemetry.h"
+#include "Transport/ValIOMockTransport.h"
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
 #include "Rules/WIREPROOFRules.h"
 #include "Rules/WIREPROOFRulesLibrary.h"
 #include "Endpoints/WireProofDelete/WireProofDelete.h"
+#include "Endpoints/WireProofExport/WireProofExport.h"
+#include "Endpoints/WireProofFields/WireProofFields.h"
 #include "Endpoints/WireProofRead/WireProofRead.h"
+#include "Endpoints/WireProofText/WireProofText.h"
 #include "Endpoints/WireProofUpload/WireProofUpload.h"
 #include "Endpoints/WireProofWrite/WireProofWrite.h"
 
 namespace WireProof
 {
+	static TArray<uint8> Utf8(const FString& Text)
+	{
+		const FTCHARToUTF8 Bytes(*Text, Text.Len() + 1);
+		return TArray<uint8>(reinterpret_cast<const uint8*>(Bytes.Get()), Bytes.Length());
+	}
+
 	static FValIOResponse Reply(int32 Status, const FString& Body = {})
 	{
 		FValIOResponse Response;
@@ -26,8 +43,27 @@ namespace WireProof
 		if (!Body.IsEmpty())
 		{
 			Response.ContentType = TEXT("application/json");
-			const FTCHARToUTF8 Bytes(*Body);
-			Response.BodyBytes.Append(reinterpret_cast<const uint8*>(Bytes.Get()), Bytes.Length());
+			Response.BodyBytes = Utf8(Body);
+		}
+		return Response;
+	}
+
+	static FValIOResponse ExportReply(int32 Status)
+	{
+		auto Response = Reply(Status);
+		Response.AddHeader(TEXT("x-request-id"), TEXT("12345678-9abc-4def-8123-456789abcdef"));
+		Response.AddHeader(TEXT("X-TRACE-ID"), TEXT("a123456789abcdef"));
+		if (Status == 200)
+		{
+			Response.ContentType = TEXT("application/octet-stream");
+			Response.BodyBytes = {0, 0xff, '\r', '\n', 0x80, 0};
+		}
+		else
+		{
+			if (Status == 409) Response.AddHeader(TEXT("X-Conflict"), TEXT("pending"));
+			Response.ContentType = TEXT("application/problem+json");
+			Response.BodyBytes = Utf8(FString::Printf(
+				TEXT("{\"code\":\"NotReady\",\"title\":\"Try later\",\"status\":%d}"), Status));
 		}
 		return Response;
 	}
@@ -236,13 +272,42 @@ bool FWireProofMultipart::RunTest(const FString&)
 {
 	FWireProofUploadParams Params{};
 	Params.Route.Key = TEXT("a/b");
+	Params.Query.Folder = TEXT("a b+c&d");
+	Params.Headers.XUploadId = FGuid(0x12345678u, 0x9abc4defu, 0x81234567u, 0x89abcdefu);
 	Params.Form.File = {0, 0xff, 13, 10, 0x7f};
 	Params.Form.FileName = TEXT("proof.bin");
 	Params.Form.MimeType = TEXT("application/x-wireproof");
 	Params.Form.Caption = TEXT("x + & y");
 	const auto Request = UProbeWireProofUploadLibrary::Build(Params).Build();
 	if (!TestTrue(TEXT("Valid multipart"), Request.Validate() == EValIOErrorType::None)) return false;
-	TestEqual(TEXT("Upload route"), Request.GetFullUrl(), FString(TEXT("/v1/records/a%2Fb/file")));
+	TestEqual(TEXT("Upload route"), Request.Url, FString(TEXT("/v1/records/a%2Fb/file")));
+	TestEqual(TEXT("Upload query"), Request.GetFullUrl(), FString(TEXT("/v1/records/a%2Fb/file?folder=a%20b%2Bc%26d")));
+	TestEqual(TEXT("Upload header"), Request.GetHeader(TEXT("X-Upload-Id")), Params.Headers.XUploadId.ToString(EGuidFormats::DigitsWithHyphens));
+	const auto Receipt = WireProof::Reply(201, TEXT("{\"key\":\"12345678-9abc-4def-8123-456789abcdef\",\"size\":5}"));
+	const auto Mock = MakeShared<FValIOMockTransport>();
+	Mock->Expect([&](const FValIORequest& Input)
+	{
+		return Input.Verb == EValIOHttpVerb::Post && Input.GetFullUrl() == Request.GetFullUrl() &&
+			Input.GetHeader(TEXT("x-upload-id")) == Request.GetHeader(TEXT("X-Upload-Id")) &&
+			Input.GetContentTypeString().StartsWith(TEXT("multipart/form-data; boundary=")) && !Input.BodyBytes.IsEmpty();
+	}, Receipt);
+	const auto Client = FValIOClientBuilder().SetTransport(Mock).Build();
+	auto Pending = UProbeWireProofUploadLibrary::Send(Client, Params);
+	if (!TestTrue(TEXT("Generated multipart send"), Pending.IsReady() && Mock->VerifyExpectations().IsEmpty())) return false;
+	const auto Created = Pending.Get();
+	TestTrue(TEXT("JSON receipt for the unmodified upload"), Created.IsSuccess() && Created.StatusCode == 201 &&
+		Created.SuccessBody.Key == Params.Headers.XUploadId && Created.SuccessBody.Size == Params.Form.File.Num());
+	TestTrue(TEXT("Upload still accepts no content"), UProbeWireProofUploadLibrary::Parse(WireProof::Reply(204)).IsSuccess());
+	auto InvalidReceipt = Receipt;
+	InvalidReceipt.BodyBytes = WireProof::Utf8(TEXT("{\"key\":\"12345678-9abc-4def-8123-456789abcdef\",\"size\":-1}"));
+	const auto Rejected = UProbeWireProofUploadLibrary::Parse(InvalidReceipt);
+	TestTrue(TEXT("Invalid receipt does not partially assign its key"),
+		!Rejected.IsSuccess() && Rejected.ValidationError == TEXT("response.SuccessBody.size.minimum") &&
+		!Rejected.SuccessBody.Key.IsValid());
+	Params.Query.Folder.Reset();
+	TestTrue(TEXT("Upload validates its query before serializing multipart"),
+		UProbeWireProofUploadLibrary::Build(Params).Build().Validate() == EValIOErrorType::InvalidRequest);
+	Params.Query.Folder = TEXT("a b+c&d");
 	const auto Caption = UWIREPROOFRulesLibrary::GetWireProofUploadFormModel_CaptionRules();
 	TestTrue(TEXT("Multipart caption length exposed in Blueprint"), Caption.bHasMaxLength &&
 		Caption.MaxLength == FWIREPROOFRules::WireProofUploadFormModel_Caption_MaxLength && Caption.MaxLength == 12);
@@ -272,6 +337,175 @@ bool FWireProofMultipart::RunTest(const FString&)
 		TEXT("Content-Type: application/x-wireproof\r\n\r\n"), Params.Form.File));
 	TestTrue(TEXT("Text field"), Contains(TEXT("name=\"caption\"\r\n")) && Contains(TEXT("\r\n\r\nx + & y\r\n")));
 	TestTrue(TEXT("Closing delimiter"), Contains(TEXT("\r\n--") + Boundary + TEXT("--\r\n")));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FWireProofExportTest, "ValIO.Http.Generated.JsonToBinary",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FWireProofExportTest::RunTest(const FString&)
+{
+	const auto Read = UProbeWireProofReadLibrary::Parse(WireProof::Reply(200, WireProof::Entry()));
+	if (!TestTrue(TEXT("Export source DTO"), Read.IsSuccess())) return false;
+	FWireProofExportParams Params{};
+	Params.Body = Read.SuccessBody;
+	const auto Download = WireProof::ExportReply(200);
+	const auto Mock = MakeShared<FValIOMockTransport>();
+	Mock->Expect([](const FValIORequest& Input)
+	{
+		const auto Object = FValIOJsonSerializer::ParseObject(Input.BodyBytes);
+		uint64 Serial = 0;
+		return Input.Verb == EValIOHttpVerb::Post && Input.GetFullUrl() == TEXT("/v1/export") &&
+			Input.ContentType == EValIOContentType::Json && Object && Object->Values.Num() == 14 &&
+			Object->HasTypedField<EJson::Null>(TEXT("note")) &&
+			FValIOJsonSerializer::TryGetUInt64(Object->TryGetField(TEXT("serial")), Serial) && Serial == MAX_uint64;
+	}, Download);
+	const auto Client = FValIOClientBuilder().SetTransport(Mock).Build();
+	auto Pending = UProbeWireProofExportLibrary::Send(Client, Params);
+	if (!TestTrue(TEXT("Generated client sent the JSON representation"),
+		Pending.IsReady() && Mock->VerifyExpectations().IsEmpty())) return false;
+	const auto Result = Pending.Get();
+	TestTrue(TEXT("Raw binary response survives the generated client without text conversion"),
+		Result.IsSuccess() && Result.StatusCode == 200 && Result.ValidationError.IsEmpty() &&
+		Result.SuccessBody == Download.BodyBytes && Result.Response.BodyBytes == Download.BodyBytes &&
+		Result.Response.GetBodyAsString().IsEmpty() && Result.Response.GetRequestId() == Params.Body.Key);
+	// The same success status can return an entirely different representation.
+	auto Receipt = WireProof::ExportReply(200);
+	Receipt.ContentType = TEXT("Application/Json; charset=utf-8");
+	Receipt.BodyBytes = WireProof::Utf8(WireProof::Entry());
+	const auto JsonReceipt = UProbeWireProofExportLibrary::Parse(Receipt);
+	TestTrue(TEXT("JSON is decoded only into its reflected receipt slot"),
+		JsonReceipt.IsSuccess() && JsonReceipt.SuccessBody.IsEmpty() &&
+		JsonReceipt.Body200AsApplicationJson.Key == Params.Body.Key && JsonReceipt.Body200AsTextPlain.IsEmpty());
+	auto Notice = WireProof::ExportReply(200);
+	Notice.ContentType = TEXT("text/plain; charset=utf-8");
+	Notice.BodyBytes = WireProof::Utf8(TEXT("ready"));
+	const auto TextNotice = UProbeWireProofExportLibrary::Parse(Notice);
+	TestTrue(TEXT("Text has a separate reflected slot"), TextNotice.IsSuccess() &&
+		TextNotice.Body200AsTextPlain == TEXT("ready") && TextNotice.SuccessBody.IsEmpty());
+	auto Unknown = WireProof::ExportReply(200);
+	Unknown.ContentType = TEXT("image/png");
+	const auto InvalidMedia = UProbeWireProofExportLibrary::Parse(Unknown);
+	TestTrue(TEXT("An unknown media type keeps its bytes without publishing a typed result"),
+		!InvalidMedia.IsSuccess() && InvalidMedia.Response.BodyBytes == Download.BodyBytes &&
+		InvalidMedia.SuccessBody.IsEmpty() && InvalidMedia.ValidationError == TEXT("response.SuccessBody.unsupported_media_type"));
+	auto Interrupted = Download;
+	Interrupted.FailureReason = EHttpFailureReason::TimedOut;
+	Interrupted.Headers.Reset();
+	const auto Partial = UProbeWireProofExportLibrary::Parse(Interrupted);
+	TestTrue(TEXT("Interrupted status bypasses header validation and typed body delivery"),
+		!Partial.IsSuccess() && Partial.StatusCode == 200 && Partial.Response.ToError().IsTimeout() &&
+		Partial.ValidationError.IsEmpty() && Partial.SuccessBody.IsEmpty() && Partial.Response.BodyBytes == Download.BodyBytes);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FWireProofHeadersTest, "ValIO.Http.Generated.StatusHeaders",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FWireProofHeadersTest::RunTest(const FString&)
+{
+	using Endpoint = UProbeWireProofExportLibrary;
+	for (const int32 Status : {200, 409, 422, 503})
+	{
+		const auto Valid = WireProof::ExportReply(Status);
+		auto ExpectRejection = [this, Status](const FValIOResponse& Input, const FString& Diagnostic)
+		{
+			const auto Result = Endpoint::Parse(Input);
+			const auto Error = Result.Response.ToError();
+			TestTrue(FString::Printf(TEXT("HTTP %d rejects %s before assigning a payload"), Status, *Diagnostic),
+				!Result.IsSuccess() && Result.StatusCode == Status && Error.StatusCode == Status &&
+				Error.Type == (Status == 200 ? EValIOErrorType::DeserializationError : EValIOErrorType::HttpError) &&
+				Result.ValidationError.Equals(Diagnostic, ESearchCase::CaseSensitive) &&
+				Result.Response.ValidationError == Diagnostic && Error.ValidationError == Diagnostic &&
+				Result.SuccessBody.IsEmpty() && Result.Body409.Code.IsEmpty() && Result.Body4XX.Code.IsEmpty() &&
+				Result.BodyDefault.Code.IsEmpty() && Result.Response.BodyBytes == Input.BodyBytes);
+		};
+		for (const FString& Header : {FString(TEXT("X-Request-Id")), FString(TEXT("X-Trace-Id"))})
+		{
+			const FString Prefix = TEXT("response.header.") + Header;
+			auto Missing = Valid;
+			Missing.Headers.Remove(Header);
+			ExpectRejection(Missing, Prefix + TEXT(".missing"));
+			auto Repeated = Valid;
+			Repeated.AddHeader(Header, Valid.GetHeader(Header));
+			ExpectRejection(Repeated, Prefix + TEXT(".repeated"));
+		}
+		auto BadGuid = Valid;
+		BadGuid.Headers.Add(TEXT("X-Request-Id"), TEXT("123456789abc4def8123456789abcdef"));
+		ExpectRejection(BadGuid, TEXT("response.header.X-Request-Id.invalid_guid"));
+		auto BadTrace = Valid;
+		BadTrace.Headers.Add(TEXT("X-Trace-Id"), TEXT("a123456789abcdeg"));
+		ExpectRejection(BadTrace, TEXT("response.header.X-Trace-Id.pattern"));
+		if (Status == 200) continue;
+
+		if (Status == 409)
+		{
+			auto MissingConflict = Valid;
+			MissingConflict.Headers.Remove(TEXT("X-Conflict"));
+			ExpectRejection(MissingConflict, TEXT("response.header.X-Conflict.missing"));
+		}
+		const auto Result = Endpoint::Parse(Valid);
+		const auto& Problem = Status == 409 ? Result.Body409 : Status == 422 ? Result.Body4XX : Result.BodyDefault;
+		TestTrue(FString::Printf(TEXT("HTTP %d selects exactly one problem field"), Status),
+			Result.Response.ToError().IsHttpError() && Result.ValidationError.IsEmpty() &&
+			Problem.Code == TEXT("NotReady") && Problem.Title == TEXT("Try later") && Problem.Status == Status &&
+			Result.Body409.Code.IsEmpty() == (Status != 409) && Result.Body4XX.Code.IsEmpty() == (Status != 422) &&
+			Result.BodyDefault.Code.IsEmpty() == (Status != 503));
+		auto BadProblem = Valid;
+		BadProblem.BodyBytes = WireProof::Utf8(TEXT("{\"code\":\"NotReady\",\"title\":\"Try later\",\"status\":399}"));
+		const TCHAR* Field = Status == 409 ? TEXT("Body409") : Status == 422 ? TEXT("Body4XX") : TEXT("BodyDefault");
+		ExpectRejection(BadProblem, FString::Printf(TEXT("response.%s.status.minimum"), Field));
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FWireProofFormAndTextTest, "ValIO.Http.Generated.FormAndText",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FWireProofFormAndTextTest::RunTest(const FString&)
+{
+	FWireProofFieldsParams Fields{};
+	Fields.Body.Tag = {TEXT("a b+c&="), TEXT(""), TEXT("\u0416")};
+	Fields.Body.Active = false;
+	Fields.Body.Count = 0;
+	const auto Form = UProbeWireProofFieldsLibrary::Build(Fields).Build();
+	TestTrue(TEXT("URL-encoded form preserves repeated names, spaces, plus, empty, false and zero"),
+		Form.Validate() == EValIOErrorType::None && Form.GetFullUrl() == TEXT("/v1/fields") &&
+		Form.GetContentTypeString() == TEXT("application/x-www-form-urlencoded") &&
+		Form.BodyBytes == WireProof::Utf8(TEXT("tag=a+b%2Bc%26%3D&tag=&tag=%D0%96&active=false&count=0")));
+	Fields.Body.Count = -1;
+	TestTrue(TEXT("Invalid form number rejected before encoding"),
+		UProbeWireProofFieldsLibrary::Build(Fields).Build().Validate() == EValIOErrorType::InvalidRequest);
+
+	FWireProofTextParams Text{};
+	Text.Body = TEXT("a+b = 1\r\n\u0416\U0001F680");
+	auto* Builder = UProbeWireProofTextLibrary::BuildRequestBuilder(Text);
+	if (!TestNotNull(TEXT("Generated Blueprint builder"), Builder)) return false;
+	const auto Request = Builder->Build();
+	TestTrue(TEXT("Raw UTF-8 text request is neither quoted nor URL-encoded"),
+		Request.Validate() == EValIOErrorType::None && Request.ContentType == EValIOContentType::PlainText &&
+		Request.GetFullUrl() == TEXT("/v1/text") && Request.BodyBytes == WireProof::Utf8(Text.Body));
+	auto Echo = WireProof::Reply(200);
+	Echo.ContentType = TEXT("text/plain; charset=utf-8");
+	Echo.BodyBytes = Request.BodyBytes;
+	const auto Summary = UProbeWireProofFieldsLibrary::Parse(Echo);
+	const auto Result = UProbeWireProofTextLibrary::Parse(Echo);
+	TestTrue(TEXT("Both generated text decoders preserve the complete value"), Summary.IsSuccess() && Result.IsSuccess() &&
+		Summary.SuccessBody.Equals(Text.Body, ESearchCase::CaseSensitive) && Result.SuccessBody.Equals(Text.Body, ESearchCase::CaseSensitive));
+	FValIOResponse WrongType = Echo;
+	WrongType.ContentType = TEXT("application/octet-stream");
+	const auto Mismatch = UProbeWireProofTextLibrary::Parse(WrongType);
+	TestTrue(TEXT("A single declared representation still rejects an explicit different type"),
+		!Mismatch.IsSuccess() && Mismatch.ValidationError == TEXT("response.header.Content-Type.unsupported_media_type") &&
+		Mismatch.SuccessBody.IsEmpty() && Mismatch.Response.BodyBytes == Echo.BodyBytes);
+	Echo.BodyBytes.Reset();
+	const auto Empty = UProbeWireProofTextLibrary::Parse(Echo);
+	TestTrue(TEXT("Zero-length text is valid"), Empty.IsSuccess() && Empty.SuccessBody.IsEmpty());
+	Echo.BodyBytes = {0xc3, 0x28};
+	const auto Invalid = UProbeWireProofTextLibrary::Parse(Echo);
+	TestTrue(TEXT("Malformed UTF-8 keeps raw diagnostics without a lossy text result"), !Invalid.IsSuccess() &&
+		Invalid.ValidationError == TEXT("response.SuccessBody.invalid_text") && Invalid.SuccessBody.IsEmpty() &&
+		Invalid.Response.GetErrorType() == EValIOErrorType::DeserializationError && Invalid.Response.BodyBytes == Echo.BodyBytes);
 	return true;
 }
 
@@ -352,6 +586,242 @@ bool FWireProofGeneratedRulesTest::RunTest(const FString&)
 	Default = 0;
 	TestTrue(TEXT("Default survives reflection"), Reflected->Name == Limit.Name &&
 		UValIOFieldRulesLibrary::TryGetDefaultInt64(*Reflected, Default) && Default == 8);
+	return true;
+}
+
+namespace WireProof
+{
+	struct FCountMiddleware final : IValIOInterceptor
+	{
+		int32 Calls = 0;
+		virtual FString GetName() const override { return TEXT("WireProof"); }
+		virtual TFuture<FValIOResponse> Intercept(FValIORequest Request, const FValIOInterceptorChain& Chain) override
+		{
+			++Calls;
+			return Chain.Proceed(MoveTemp(Request));
+		}
+	};
+
+	struct FOperation final : IValIOClientOperation
+	{
+		FValIOClientSpanStart Labels;
+		FValIOClientSpanResult Result;
+		int32 Starts = 0;
+		int32 ReportedAttempts = INDEX_NONE;
+		int32 Ends = 0;
+
+		virtual TSharedPtr<IValIOClientSpan> StartAttempt(const FValIOClientSpanStart&) override
+		{
+			++Starts;
+			return nullptr;
+		}
+
+		virtual void End(const FValIOClientSpanResult& InResult, int32 AttemptCount) override
+		{
+			++Ends;
+			Result = InResult;
+			ReportedAttempts = AttemptCount;
+		}
+	};
+
+	struct FTelemetry final : IValIOOpenTelemetryProvider
+	{
+		TArray<TSharedRef<FOperation>> Calls;
+		virtual TSharedPtr<IValIOClientOperation> StartClientCall(const FValIOClientSpanStart& Start) override
+		{
+			auto Call = MakeShared<FOperation>();
+			Call->Labels = Start;
+			Calls.Add(Call);
+			return Call;
+		}
+		virtual TSharedPtr<IValIOClientSpan> StartClientSpan(const FValIOClientSpanStart&) override { return nullptr; }
+	};
+
+	struct FSchemaProbe
+	{
+		const TSharedRef<FCountMiddleware> Middleware = MakeShared<FCountMiddleware>();
+		const TSharedRef<FTelemetry> Telemetry = MakeShared<FTelemetry>();
+		const TSharedRef<int32> Dispatches = MakeShared<int32>(0);
+
+		FValIOClientRef MakeClient() const
+		{
+			const auto Mock = MakeShared<FValIOMockTransport>();
+			Mock->Expect([Count = Dispatches](const FValIORequest&) { ++*Count; return true; }, Reply(204));
+			return FValIOClientBuilder().SetName(TEXT("WireSchema")).SetTransport(Mock)
+				.AddInterceptor(Middleware).EnableOpenTelemetry(Telemetry).Build();
+		}
+
+		void Check(FAutomationTestBase& Test, const FString& Operation, const FString& Route, int32 ExpectedCalls) const
+		{
+			Test.TestEqual(TEXT("No middleware invocation"), Middleware->Calls, 0);
+			Test.TestEqual(TEXT("No transport dispatch"), *Dispatches, 0);
+			Test.TestEqual(TEXT("One telemetry operation per rejected send"), Telemetry->Calls.Num(), ExpectedCalls);
+			for (const auto& Call : Telemetry->Calls)
+			{
+				Test.TestTrue(TEXT("Static contract labels and one local rejection without a wire attempt"),
+					Call->Labels.OperationId == Operation && Call->Labels.RouteTemplate == Route &&
+					Call->Ends == 1 && Call->Starts == 0 && Call->ReportedAttempts == 0 &&
+					Call->Result.StatusCode == 0 && Call->Result.Outcome == EValIOClientSpanOutcome::ShortCircuited &&
+					Call->Result.bLocalFailure && Call->Result.ErrorType == EValIOErrorType::InvalidRequest);
+			}
+		}
+	};
+
+	static void CheckRejection(FAutomationTestBase& Test, const FValIOResponse& Response,
+		const FGuid& Id, const FString& Operation, const FString& Diagnostic)
+	{
+		const auto Error = Response.ToError();
+		Test.TestTrue(TEXT("Local schema error retains the client, operation and request identity"),
+			Id.IsValid() && Response.StatusCode == 0 && Error.Type == EValIOErrorType::InvalidRequest &&
+			Error.RequestId == Id && Response.RequestMeta.RequestId == Id && Response.RequestMeta.RequestName == Operation &&
+			Response.RequestMeta.Tags.FindRef(TEXT("ValIO.ClientName")) == TEXT("WireSchema") &&
+			Response.RequestState.RequestId == Id && Response.RequestState.Attempt == 0 &&
+			Response.RequestState.Phase == EValIORequestPhase::InvalidRequest);
+		Test.TestTrue(TEXT("Exact diagnostic survives response and Blueprint error conversion"),
+			Response.ValidationError.Equals(Diagnostic, ESearchCase::CaseSensitive) &&
+			UValIOBlueprintLibrary::GetSchemaDiagnostic(Error).Equals(Diagnostic, ESearchCase::CaseSensitive));
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FWireProofTypedRejection, "ValIO.Http.Generated.Schema.TypedSend",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FWireProofTypedRejection::RunTest(const FString&)
+{
+	using Endpoint = UProbeWireProofReadLibrary;
+	WireProof::FSchemaProbe Probe;
+	FWireProofReadParams Params{};
+	Params.Route.Key = TEXT("private/record");
+	Params.Query.Tag = {TEXT("blue")};
+	Params.Query.ValIOOptionalPresence_Limit = EValIOFieldPresence::Value;
+	Params.Query.Limit = 3;
+	Params.Headers.Proof = TEXT("READY");
+	const FGuid Id = FGuid::NewGuid();
+	FValIOCancelHandle Cancel = [] {};
+	TArray<FValIORequestState> Seen;
+	bool bClearedBeforeObserver = false;
+	const auto Client = Probe.MakeClient();
+	auto Pending = Endpoint::SendWithRequestId(Client, Params, Id, &Cancel, [&](const FValIORequestState& State)
+	{
+		bClearedBeforeObserver = !Cancel;
+		Seen.Add(State);
+	});
+	if (!TestTrue(TEXT("Invalid query resolved synchronously"), Pending.IsReady())) return false;
+	const auto Query = Pending.Get();
+	TestTrue(TEXT("Clear the old handle before the single terminal notification and before returning"),
+		bClearedBeforeObserver && !Cancel && Seen.Num() == 1 && Seen[0].RequestId == Id &&
+		Seen[0].Phase == EValIORequestPhase::InvalidRequest && Seen[0].Attempt == 0 &&
+		Seen[0].Sequence == Query.Response.RequestState.Sequence);
+	WireProof::CheckRejection(*this, Query.Response, Id, TEXT("WireProofRead"), TEXT("request.query.limit.multiple_of"));
+	TestTrue(TEXT("Typed result exposes the query violation"),
+		!Query.IsSuccess() && Query.StatusCode == 0 && Query.ValidationError == Query.Response.ValidationError);
+
+	Params.Query.Limit = 4;
+	Params.Headers.Proof = TEXT("Mixed");
+	auto Plain = Endpoint::Send(Client, Params);
+	if (!TestTrue(TEXT("Plain Send resolved synchronously"), Plain.IsReady())) return false;
+	const auto Header = Plain.Get();
+	const auto GeneratedId = Header.Response.RequestMeta.RequestId;
+	WireProof::CheckRejection(*this, Header.Response, GeneratedId, TEXT("WireProofRead"), TEXT("request.header.Proof.pattern"));
+	TestTrue(TEXT("Plain Send generates a fresh identity and preserves the header spelling"),
+		GeneratedId != Id && !Header.IsSuccess() && Header.StatusCode == 0 &&
+		Header.ValidationError.Equals(TEXT("request.header.Proof.pattern"), ESearchCase::CaseSensitive));
+	Probe.Check(*this, TEXT("WireProofRead"), TEXT("/v1/records/{key}"), 2);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FWireProofHybridRejection, "ValIO.Http.Generated.Schema.HybridRejection",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FWireProofHybridRejection::RunTest(const FString&)
+{
+	using Endpoint = UProbeWireProofExportLibrary;
+	const auto Source = UProbeWireProofReadLibrary::Parse(WireProof::Reply(200, WireProof::Entry()));
+	if (!TestTrue(TEXT("Valid export source"), Source.IsSuccess())) return false;
+	FWireProofExportParams Params{};
+	Params.Body = Source.SuccessBody;
+	Params.Body.Samples = {1, 2, 1};
+	const FString Diagnostic = TEXT("request.body.samples.unique_items");
+	WireProof::FSchemaProbe Probe;
+	const auto Client = Probe.MakeClient();
+
+	// Execute the generated UFUNCTION thunk as a Blueprint caller does.
+	auto* Library = Endpoint::StaticClass();
+	auto* Factory = Library->FindFunctionByName(GET_FUNCTION_NAME_CHECKED(Endpoint, BuildRequestBuilder));
+	if (!TestTrue(TEXT("Blueprint builder factory"), Factory &&
+		Factory->HasAllFunctionFlags(FUNC_Static | FUNC_BlueprintCallable))) return false;
+	auto* Input = FindFProperty<FStructProperty>(Factory, TEXT("Params"));
+	auto* Output = CastField<FObjectProperty>(Factory->GetReturnProperty());
+	if (!TestTrue(TEXT("Typed builder pins"), Input && Input->Struct == FWireProofExportParams::StaticStruct() &&
+		Output && Output->PropertyClass == UValIORequestBuilder::StaticClass())) return false;
+	FStructOnScope Arguments(Factory);
+	auto* Memory = Arguments.GetStructMemory();
+	*Input->ContainerPtrToValuePtr<FWireProofExportParams>(Memory) = Params;
+	Library->GetDefaultObject()->ProcessEvent(Factory, Memory);
+	auto* Blueprint = Cast<UValIORequestBuilder>(Output->GetObjectPropertyValue_InContainer(Memory));
+	if (!TestNotNull(TEXT("Generated Blueprint wrapper"), Blueprint)) return false;
+
+	auto Native = Endpoint::Build(Params);
+	for (bool bBlueprint : { false, true })
+	{
+		const auto Before = bBlueprint ? Blueprint->Build() : Native.Build();
+		auto Request = bBlueprint ? Blueprint->SetJsonBody(WireProof::Entry())->Build()
+			: Native.SetJsonBody(WireProof::Entry()).Build();
+		Request.Url = TEXT("/v1/export");
+		const auto Id = Request.Meta.RequestId;
+		const auto Preflight = UValIOBlueprintLibrary::GetRequestValidationError(Request);
+		TestTrue(bBlueprint ? TEXT("Blueprint retains the original rejection") : TEXT("C++ retains the original rejection"),
+			Before.GetSchemaError().Equals(Diagnostic, ESearchCase::CaseSensitive) &&
+			Request.GetSchemaError().Equals(Diagnostic, ESearchCase::CaseSensitive) &&
+			Request.HasValidUrl() && Request.HasBody() && Request.GetBodyError().IsEmpty() &&
+			Request.Validate() == EValIOErrorType::InvalidRequest && Preflight.Type == EValIOErrorType::InvalidRequest &&
+			UValIOBlueprintLibrary::GetSchemaDiagnostic(Preflight) == Diagnostic && Id == Before.Meta.RequestId &&
+			Preflight.RequestId == Id && Request.Meta.RequestName == TEXT("WireProofExport") &&
+			Request.TraceOperationId.ToString() == TEXT("WireProofExport") && Request.TraceRouteTemplate.ToString() == TEXT("/v1/export"));
+		auto Pending = Client->Send(MoveTemp(Request));
+		if (!TestTrue(TEXT("Hybrid rejection resolved synchronously"), Pending.IsReady())) return false;
+		const auto Response = Pending.Get();
+		WireProof::CheckRejection(*this, Response, Id, TEXT("WireProofExport"), Diagnostic);
+		const auto Typed = Endpoint::Parse(Response);
+		TestTrue(TEXT("Manual Parse preserves the input error"), !Typed.IsSuccess() &&
+			Typed.ValidationError == Diagnostic && Typed.Response.ValidationError == Diagnostic && Typed.SuccessBody.IsEmpty());
+	}
+	Probe.Check(*this, TEXT("WireProofExport"), TEXT("/v1/export"), 2);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FWireProofHybridSend, "ValIO.Http.Generated.Schema.HybridSend",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FWireProofHybridSend::RunTest(const FString&)
+{
+	using Endpoint = UProbeWireProofReadLibrary;
+	FWireProofReadParams Params{};
+	Params.Route.Key = TEXT("a/b");
+	Params.Query.Tag = {TEXT("a b"), TEXT("c+d")};
+	Params.Query.ValIOOptionalPresence_Limit = EValIOFieldPresence::Value;
+	Params.Headers.Proof = TEXT("READY");
+	auto* Builder = Endpoint::BuildRequestBuilder(Params);
+	if (!TestNotNull(TEXT("Read builder"), Builder)) return false;
+	auto Request = Builder->AddQueryParam(TEXT("cursor"), TEXT("+/="))->SetHeader(TEXT("X-View"), TEXT("compact"))->Build();
+	const auto Id = Request.Meta.RequestId;
+	TestTrue(TEXT("Valid hybrid request has no schema diagnostic"), Id.IsValid() && Request.GetSchemaError().IsEmpty() &&
+		!UValIOBlueprintLibrary::GetRequestValidationError(Request).IsError());
+	const auto Mock = MakeShared<FValIOMockTransport>();
+	Mock->Expect([Id](const FValIORequest& Input)
+	{
+		return Input.Meta.RequestId == Id && Input.Meta.RequestName == TEXT("WireProofRead") &&
+			Input.Verb == EValIOHttpVerb::Get && Input.GetFullUrl() ==
+				TEXT("/v1/records/a%2Fb?tag=a%20b&tag=c%2Bd&limit=8&cursor=%2B%2F%3D") &&
+			Input.GetHeader(TEXT("Proof")) == TEXT("READY") && Input.GetHeader(TEXT("X-View")) == TEXT("compact");
+	}, WireProof::Reply(200, WireProof::Entry()));
+	const auto Client = FValIOClientBuilder().SetTransport(Mock).Build();
+	auto Pending = Client->Send(MoveTemp(Request));
+	if (!TestTrue(TEXT("Generated and manual query/header values reached the mock"),
+		Pending.IsReady() && Mock->VerifyExpectations().IsEmpty())) return false;
+	const auto Result = Endpoint::Parse(Pending.Get());
+	TestTrue(TEXT("Typed response from hybrid request"), Result.IsSuccess() && Result.SuccessBody.Key.IsValid() &&
+		Result.Response.RequestMeta.RequestId == Id && Result.Response.RequestState.Attempt == 1 && Result.ValidationError.IsEmpty());
 	return true;
 }
 

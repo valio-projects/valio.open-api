@@ -58,18 +58,127 @@
         "operationId": "WireProofUpload",
         "tags": ["Probe"],
         "parameters": [
-          { "name": "key", "in": "path", "required": true, "schema": { "type": "string" } }
+          { "name": "key", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "folder", "in": "query", "required": true, "schema": { "type": "string", "minLength": 1 } },
+          { "name": "X-Upload-Id", "in": "header", "required": true, "schema": { "type": "string", "format": "uuid" } }
         ],
         "requestBody": {
           "required": true,
           "content": { "multipart/form-data": { "schema": { "$ref": "#/components/schemas/WireProofUploadForm" } } }
         },
-        "responses": { "204": { "description": "Uploaded" } }
+        "responses": {
+          "201": {
+            "description": "Upload receipt",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WireProofReceipt" } } }
+          },
+          "204": { "description": "Uploaded" }
+        }
+      }
+    },
+    "/v1/export": {
+      "post": {
+        "operationId": "WireProofExport",
+        "tags": ["Probe"],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WireProofEntry" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Exported bytes, a JSON receipt or a text notice",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/WireProofRequestId" },
+              "X-Trace-Id": { "$ref": "#/components/headers/WireProofTraceId" }
+            },
+            "content": {
+              "application/octet-stream": { "schema": { "type": "string", "format": "binary" } },
+              "application/json": { "schema": { "$ref": "#/components/schemas/WireProofEntry" } },
+              "text/plain": { "schema": { "type": "string" } }
+            }
+          },
+          "409": {
+            "description": "Export conflict",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/WireProofRequestId" },
+              "X-Trace-Id": { "$ref": "#/components/headers/WireProofTraceId" },
+              "X-Conflict": { "required": true, "schema": { "type": "string", "minLength": 1 } }
+            },
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/WireProofProblemDetails" } } }
+          },
+          "4XX": { "$ref": "#/components/responses/WireProofProblem" },
+          "default": { "$ref": "#/components/responses/WireProofProblem" }
+        }
+      }
+    },
+    "/v1/fields": {
+      "post": {
+        "operationId": "WireProofFields",
+        "tags": ["Probe"],
+        "requestBody": {
+          "required": true,
+          "content": { "application/x-www-form-urlencoded": { "schema": { "$ref": "#/components/schemas/WireProofFieldsForm" } } }
+        },
+        "responses": {
+          "200": { "description": "Summary", "content": { "text/plain": { "schema": { "type": "string" } } } }
+        }
+      }
+    },
+    "/v1/text": {
+      "post": {
+        "operationId": "WireProofText",
+        "tags": ["Probe"],
+        "requestBody": {
+          "required": true,
+          "content": { "text/plain": { "schema": { "type": "string" } } }
+        },
+        "responses": {
+          "200": { "description": "Echo", "content": { "text/plain": { "schema": { "type": "string" } } } }
+        }
       }
     }
   },
   "components": {
+    "headers": {
+      "WireProofRequestId": { "required": true, "schema": { "type": "string", "format": "uuid" } },
+      "WireProofTraceId": { "required": true, "schema": { "type": "string", "pattern": "^[0-9a-f]{16}$" } }
+    },
+    "responses": {
+      "WireProofProblem": {
+        "description": "Export failure",
+        "headers": {
+          "X-Request-Id": { "$ref": "#/components/headers/WireProofRequestId" },
+          "X-Trace-Id": { "$ref": "#/components/headers/WireProofTraceId" }
+        },
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/WireProofProblemDetails" } } }
+      }
+    },
     "schemas": {
+      "WireProofReceipt": {
+        "type": "object",
+        "required": ["key", "size"],
+        "properties": {
+          "key": { "type": "string", "format": "uuid" },
+          "size": { "type": "integer", "format": "int32", "minimum": 0 }
+        }
+      },
+      "WireProofProblemDetails": {
+        "type": "object",
+        "required": ["code", "title", "status"],
+        "properties": {
+          "code": { "type": "string", "minLength": 1 },
+          "title": { "type": "string" },
+          "status": { "type": "integer", "format": "int32", "minimum": 400, "maximum": 599 }
+        }
+      },
+      "WireProofFieldsForm": {
+        "type": "object",
+        "required": ["tag", "active", "count"],
+        "properties": {
+          "tag": { "type": "array", "items": { "type": "string" } },
+          "active": { "type": "boolean" },
+          "count": { "type": "integer", "format": "int32", "minimum": 0 }
+        }
+      },
       "WireProofEntry": {
         "type": "object",
         "required": [

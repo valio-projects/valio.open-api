@@ -132,14 +132,9 @@ public sealed class CppOptionsDescriptor : IGeneratorOptionsDescriptor
         }
 
         // Unreal Engine options share the descriptor with the standalone profile.
-        if (rawOptions.TryGetValue("emitHttpTelemetry", out var telemetry))
-        {
-            if (telemetry.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                opts.EmitHttpTelemetry = telemetry.GetBoolean();
-            else
-                errorList.Add("Option 'emitHttpTelemetry' must be a boolean");
-        }
-        ValidateTelemetryRuntime(opts, errorList);
+        opts.EmitHttpTelemetry = UnrealFlag(rawOptions, "emitHttpTelemetry", errorList);
+        opts.ShareResponseHeaderRules = UnrealFlag(rawOptions, "shareResponseHeaderRules", errorList);
+        ValidateUnrealRuntime(opts, errorList);
 
         string? Str(string key) =>
             rawOptions.TryGetValue(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
@@ -172,7 +167,7 @@ public sealed class CppOptionsDescriptor : IGeneratorOptionsDescriptor
             return ["Invalid options type"];
 
         var errors = new List<string>();
-        ValidateTelemetryRuntime(opts, errors);
+        ValidateUnrealRuntime(opts, errors);
         if (opts.CxxStandard is not (17 or 20 or 23))
             errors.Add($"Option 'cxxStandard' must be 17, 20 or 23 (got {opts.CxxStandard})");
         if (!Enum.IsDefined(opts.TemporalBackend)) errors.Add("Unknown temporalBackend enum value");
@@ -189,11 +184,26 @@ public sealed class CppOptionsDescriptor : IGeneratorOptionsDescriptor
         return errors.AsReadOnly();
     }
 
+    /// <summary>Reads an optional, strictly boolean Unreal setting.</summary>
+    /// <param name="options">The untyped project options.</param>
+    /// <param name="key">Name of the project option.</param>
+    /// <param name="errors">The diagnostics collected by the calling entry point.</param>
+    /// <returns>False for absent or invalid options, recording a diagnostic for invalid values.</returns>
+    private static bool UnrealFlag(Dictionary<string, JsonElement> options, string key, List<string> errors)
+    {
+        if (!options.TryGetValue(key, out var value)) return false;
+        if (value.ValueKind is JsonValueKind.True or JsonValueKind.False) return value.GetBoolean();
+        errors.Add($"Option '{key}' must be a boolean");
+        return false;
+    }
+
     /// <summary>Checks profile compatibility for both raw configuration and programmatically created options.</summary>
     /// <param name="options">The effective C++ generation settings.</param>
     /// <param name="errors">The diagnostics collected by the calling entry point.</param>
-    private static void ValidateTelemetryRuntime(CppGenerationOptions options, List<string> errors)
+    private static void ValidateUnrealRuntime(CppGenerationOptions options, List<string> errors)
     {
+        if (options.ShareResponseHeaderRules && options.Runtime != CppRuntimeProfile.Ue)
+            errors.Add("Option 'shareResponseHeaderRules' requires runtime=ue");
         if (options.EmitHttpTelemetry && options.Runtime != CppRuntimeProfile.Ue)
             errors.Add("Option 'emitHttpTelemetry' requires runtime=ue");
     }
@@ -209,6 +219,12 @@ public sealed class CppOptionsDescriptor : IGeneratorOptionsDescriptor
             Kind:         OptionKind.EnumSingle,
             Choices:      RuntimeChoices,
             Group:        "General"),
+
+        new(
+            Name: "shareResponseHeaderRules",
+            Description: "Export shared scalar response header rules instead of per-status Blueprint and C++ symbols.",
+            DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool,
+            Group: "UE runtime", DependsOn: "runtime"),
 
         new(
             Name: "emitHttpTelemetry",

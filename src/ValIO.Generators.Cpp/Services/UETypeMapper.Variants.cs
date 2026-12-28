@@ -115,7 +115,7 @@ public sealed partial class UETypeMapper
         IrType value;
         if (model.Composition is { } composition)
         {
-            var branches = composition.Types.Select(type => ResolveType(type, active)).ToArray();
+            var branches = composition.Types.Select(type => ResolveType(type, active, json: true)).ToArray();
             value = new UEVariantType(model, composition.Kind == IrCompositionKind.AllOf
                 ? new IrIntersectionType { Types = branches }
                 : new IrUnionType
@@ -134,21 +134,47 @@ public sealed partial class UETypeMapper
         return value;
     }
 
-    /// <summary>Resolves aliases before deciding presence, reflection includes and JSON checks.</summary>
+    /// <summary>Resolves model values and aliases before deciding presence, reflection includes and JSON checks.</summary>
     /// <param name="type">The source schema at any nesting depth.</param>
-    /// <returns>The Unreal schema without changing the original IR document.</returns>
-    internal IrType ResolveType(IrType type) => ResolveType(type, null);
+    /// <returns>The JSON representation without changing the original IR document.</returns>
+    internal IrType ResolveType(IrType type) => ResolveType(type, null, json: true);
+
+    /// <summary>Chooses the first advertised representation, including documents with media declarations only.</summary>
+    /// <param name="response">The original or projected status declaration.</param>
+    /// <returns>The primary media name or null for a response without a declared representation.</returns>
+    internal static string? PrimaryMediaType(IrResponse response) =>
+        response.ContentTypes.Count > 0 ? response.ContentTypes[0] :
+        response.MediaTypes.Count > 0 ? response.MediaTypes[0].Name : null;
+
+    /// <summary>Recognizes JSON body representations before choosing between text and raw byte storage.</summary>
+    /// <param name="contentType">The declared media type, including any optional parameters.</param>
+    /// <returns>True for JSON, structured JSON suffixes and the historical unspecified representation.</returns>
+    internal static bool IsJsonMedia(string? contentType)
+    {
+        var media = contentType?.Split(';', 2)[0].Trim();
+        return string.IsNullOrEmpty(media) || media.Equals("application/json", StringComparison.OrdinalIgnoreCase) ||
+            media.Equals("text/json", StringComparison.OrdinalIgnoreCase) || media.EndsWith("+json", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Recognizes the Base64 wire formats accepted by the IR reader without renaming the original annotation.</summary>
+    /// <param name="type">The projected value, including any presence wrappers.</param>
+    /// <returns>True when the reflected string must pass canonical Base64 validation.</returns>
+    internal static bool IsByteString(IrType type) => ValueType(type) is IrPrimitiveType
+        { PrimitiveKind: IrPrimitiveKind.String, Format: "byte" or "byte-array" or "byte[]" };
 
     /// <summary>Projects references through wrappers and containers while retaining local constraints.</summary>
     /// <param name="type">The current schema node.</param>
     /// <param name="active">The active alias expansion path, or null once the index has been populated.</param>
     /// <param name="allowNativeEnums">Whether the caller writes an explicit enum-to-text mapping for HTTP parameters.</param>
+    /// <param name="json">Whether byte strings must retain their Base64 representation in the reflected value.</param>
     /// <returns>The equivalent schema for Unreal reflection.</returns>
     /// <exception cref="NotSupportedException">Alias expansion encounters a cycle during initialization.</exception>
-    private IrType ResolveType(IrType type, HashSet<string>? active, bool allowNativeEnums = false)
+    private IrType ResolveType(IrType type, HashSet<string>? active, bool allowNativeEnums = false, bool json = false)
     {
-        if (active is null && _valueSchemas.Count == 0 && _wireEnums.Count == 0)
-            return type;
+        // The plugin reflects TArray<uint8> as a JSON array. A byte string must remain a string
+        // through reflection, including when it occupies a collection slot or a variant branch.
+        if (json && type is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.ByteArray } bytes)
+            return new IrPrimitiveType(bytes) { PrimitiveKind = IrPrimitiveKind.String, Format = bytes.Format ?? "byte" };
         if (type is IrModelReference reference)
         {
             if (_wireEnums.TryGetValue(reference.ModelName, out var enumeration))
@@ -160,6 +186,9 @@ public sealed partial class UETypeMapper
                     return type;
                 value = ResolveDeclaration(declaration, active);
             }
+            // The same alias can serve a JSON DTO and a raw download in one module.
+            if (json)
+                value = ResolveType(value, active, json: true);
             if (reference.Constraints is null || value.Constraints == reference.Constraints)
                 return value;
             var constrained = value.WithConstraints(reference.Constraints);
@@ -183,16 +212,16 @@ public sealed partial class UETypeMapper
         }
         return type switch
         {
-            IrNullableType n => new IrNullableType(n) { InnerType = ResolveType(n.InnerType, active, allowNativeEnums) },
-            IrOptionalType o => new IrOptionalType(o) { InnerType = ResolveType(o.InnerType, active, allowNativeEnums) },
-            IrArrayType a => new IrArrayType(a) { ElementType = ResolveType(a.ElementType, active, allowNativeEnums) },
+            IrNullableType n => new IrNullableType(n) { InnerType = ResolveType(n.InnerType, active, allowNativeEnums, json) },
+            IrOptionalType o => new IrOptionalType(o) { InnerType = ResolveType(o.InnerType, active, allowNativeEnums, json) },
+            IrArrayType a => new IrArrayType(a) { ElementType = ResolveType(a.ElementType, active, allowNativeEnums, json) },
             IrDictionaryType d => new IrDictionaryType(d)
             {
-                KeyType = ResolveType(d.KeyType, active),
-                ValueType = ResolveType(d.ValueType, active)
+                KeyType = ResolveType(d.KeyType, active, json: json),
+                ValueType = ResolveType(d.ValueType, active, json: json)
             },
-            IrUnionType u => new IrUnionType(u) { Types = u.Types.Select(t => ResolveType(t, active)).ToArray() },
-            IrIntersectionType i => new IrIntersectionType(i) { Types = i.Types.Select(t => ResolveType(t, active)).ToArray() },
+            IrUnionType u => new IrUnionType(u) { Types = u.Types.Select(t => ResolveType(t, active, json: json)).ToArray() },
+            IrIntersectionType i => new IrIntersectionType(i) { Types = i.Types.Select(t => ResolveType(t, active, json: json)).ToArray() },
             _ => type
         };
     }
@@ -201,8 +230,7 @@ public sealed partial class UETypeMapper
     /// <param name="properties">The model fields in declaration order.</param>
     /// <returns>Fields with the same concrete types used by generated validation and serialization.</returns>
     internal IReadOnlyList<IrProperty> ResolveProperties(IReadOnlyList<IrProperty> properties) =>
-        _valueSchemas.Count == 0 && _wireEnums.Count == 0 ? properties :
-            properties.Select(property => _projectedProperties.GetOrAdd(property, ProjectProperty)).ToArray();
+        properties.Select(property => _projectedProperties.GetOrAdd(property, ProjectProperty)).ToArray();
 
     /// <summary>Resolves each original property independently, including inherited alias constraints.</summary>
     /// <param name="property">The member from the source document.</param>
@@ -226,8 +254,7 @@ public sealed partial class UETypeMapper
     /// <param name="operation">The unmodified operation from the document.</param>
     /// <returns>The operation used to emit its parameter header, result header and endpoint code.</returns>
     internal IrOperation ResolveOperation(IrOperation operation) =>
-        _valueSchemas.Count == 0 && _wireEnums.Count == 0 ? operation :
-            _projectedOperations.GetOrAdd(operation, ProjectOperation);
+        _projectedOperations.GetOrAdd(operation, ProjectOperation);
 
     /// <summary>Projects request and response schemas once for the owning operation.</summary>
     /// <param name="operation">The operation registered in the current document.</param>
@@ -237,12 +264,14 @@ public sealed partial class UETypeMapper
         PathParameters = operation.PathParameters.Select(ResolveParameter).ToArray(),
         QueryParameters = operation.QueryParameters.Select(ResolveParameter).ToArray(),
         HeaderParameters = operation.HeaderParameters.Select(ResolveParameter).ToArray(),
-        RequestBody = operation.RequestBody is { } body ? new IrRequestBody(body) { Type = ResolveType(body.Type) } : null,
+        RequestBody = operation.RequestBody is { } body
+            ? new IrRequestBody(body) { Type = ResolveType(body.Type, null, json: IsJsonMedia(body.ContentType)) } : null,
         Responses = operation.Responses.Select(response => new IrResponse(response)
         {
-            Type = response.Type is null ? null : ResolveType(response.Type),
+            Type = response.Type is null ? null : ResolveType(response.Type, null,
+                json: IsJsonMedia(PrimaryMediaType(response))),
             MediaTypes = response.MediaTypes.Select(media => media.Type is null
-                ? media : new IrResponseMediaType(media) { Type = ResolveType(media.Type) }).ToArray()
+                ? media : new IrResponseMediaType(media) { Type = ResolveType(media.Type, null, json: IsJsonMedia(media.Name)) }).ToArray()
         }).ToArray()
     };
 }

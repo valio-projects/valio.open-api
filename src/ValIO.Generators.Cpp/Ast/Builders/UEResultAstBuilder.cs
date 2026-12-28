@@ -1,3 +1,4 @@
+using System.Globalization;
 using ValIO.Core.Ast.Builders;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
@@ -71,38 +72,19 @@ public sealed class UEResultAstBuilder : AstBuilderBase
             specifiers: UPropertySpecifiers.ResultField(category),
             documentation: new CommentNode("@brief Raw HTTP response.\n@details Contains StatusCode, headers, body.", CommentKind.MultiLine)));
 
-        // The success payload can be absent, explicitly null or populated.
-        var successResponse = FindSuccessResponse(operation);
-        if (successResponse?.Type != null)
+        // Every representation uses the same reflected type, presence and include rules.
+        var referenced = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (name, type, documentation) in PayloadFields(operation))
         {
             fields.Add(new UPropertyFieldNode(
-                name: new IdentifierNode("SuccessBody"),
-                type: _typeMapper.MapType(successResponse.Type),
+                name: new IdentifierNode(name),
+                type: type is null ? new SimpleTypeNode(new("FString")) : _typeMapper.MapType(type),
                 specifiers: UPropertySpecifiers.ResultField(category),
-                defaultValue: _typeMapper.BuildDefaultValue(successResponse.Type),
-                documentation: new CommentNode(
-                    $"@brief Success response body.\n@details Check IsSuccess() and the body-bearing status ({successResponse.StatusCode}) before use.",
-                    CommentKind.MultiLine)));
-            requiresJsonValue |= AddPresence(fields, category, "SuccessBody", successResponse.Type);
-        }
-
-        // Distinct success payloads and every declared error use their own reflected slots.
-        var otherResponses = operation.Responses.Where(response => !response.StatusCode.StartsWith('2') ||
-            response.Type != null && ResponseField(operation, response) != "SuccessBody").ToArray();
-        foreach (var r in otherResponses)
-        {
-            var fieldName = _naming.ResultBodyFieldName(r.StatusCode);
-            var bodyType = r.Type != null ? _typeMapper.MapType(r.Type) : new SimpleTypeNode(new IdentifierNode("FString"));
-            fields.Add(new UPropertyFieldNode(
-                name: new IdentifierNode(fieldName),
-                type: bodyType,
-                specifiers: UPropertySpecifiers.ResultField(category),
-                defaultValue: r.Type is null ? null : _typeMapper.BuildDefaultValue(r.Type),
-                documentation: new CommentNode(
-                    $"@brief Response body for {r.StatusCode}.\n@details Valid when StatusCode is {r.StatusCode}.{(string.IsNullOrWhiteSpace(r.Description) ? "" : $" {r.Description}")}",
-                    CommentKind.MultiLine)));
-            if (r.Type is { } type)
-                requiresJsonValue |= AddPresence(fields, category, fieldName, type);
+                defaultValue: type is null ? null : _typeMapper.BuildDefaultValue(type),
+                documentation: new CommentNode(documentation, CommentKind.MultiLine)));
+            if (type is null) continue;
+            requiresJsonValue |= AddPresence(fields, category, name, type);
+            CppTypeReferenceCollector.CollectOriginalNames(type, referenced);
         }
 
         fields.Add(new UPropertyFieldNode(
@@ -134,12 +116,6 @@ public sealed class UEResultAstBuilder : AstBuilderBase
             includes.Add(new("Serialization/ValIOJsonValue.h"));
 
         // Container element types and nullable wrappers need their declarations before UHT sees the field.
-        var referenced = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (successResponse?.Type is { } successType)
-            CppTypeReferenceCollector.CollectOriginalNames(successType, referenced);
-        foreach (var response in otherResponses)
-            if (response.Type is { } otherType)
-                CppTypeReferenceCollector.CollectOriginalNames(otherType, referenced);
         foreach (var (name, original) in referenced)
         {
             var path = enumNames.Contains(name)
@@ -156,6 +132,37 @@ public sealed class UEResultAstBuilder : AstBuilderBase
             headerComment: _options.Copyright != null ? new CommentNode(_options.Copyright, CommentKind.MultiLine) : null,
             includes: includes,
             declarations: new AstNode[] { structNode });
+    }
+
+    /// <summary>Enumerates the existing status fields and any representations requiring separate storage.</summary>
+    /// <param name="operation">The operation with its projected Unreal payload schemas.</param>
+    /// <returns>Each reflected field once, with a null schema for raw text without a declared type.</returns>
+    private IEnumerable<(string Name, IrType? Type, string Documentation)> PayloadFields(IrOperation operation)
+    {
+        if (FindSuccessResponse(operation) is { } success)
+            yield return ("SuccessBody", success.Type,
+                $"@brief Success response body.\n@details Check IsSuccess() and the body-bearing status ({success.StatusCode}) before use.");
+
+        foreach (var response in operation.Responses)
+        {
+            var status = response.StatusCode;
+            var target = ResponseField(operation, response);
+            if (target != "SuccessBody" && (response.Type is not null || !status.StartsWith('2')))
+            {
+                var description = string.IsNullOrWhiteSpace(response.Description) ? "" : $" {response.Description}";
+                yield return (target, response.Type,
+                    $"@brief Response body for {status}.\n@details Valid when StatusCode is {status}.{description}");
+            }
+
+            if (response.MediaTypes.Count < 2) continue;
+            for (var index = 0; index < response.MediaTypes.Count; index++)
+            {
+                var field = MediaField(response, target, index);
+                if (field == target) continue;
+                var media = response.MediaTypes[index];
+                yield return (field, media.Type, $"@brief Response body for {status} with content type {media.Name}.");
+            }
+        }
     }
 
     /// <summary>Exposes the decoded payload state without requiring a sentinel value in the native field.</summary>
@@ -205,13 +212,61 @@ public sealed class UEResultAstBuilder : AstBuilderBase
         return _naming.ResultBodyFieldName(response.StatusCode);
     }
 
+    /// <summary>Selects the result property used by both the reflected header and the negotiated response decoder.</summary>
+    /// <param name="response">The status declaration with each media type projected independently.</param>
+    /// <param name="target">The primary property selected for this status.</param>
+    /// <param name="index">The zero-based index of the representation in the declaration.</param>
+    /// <returns>The primary property for compatible payloads, otherwise a status and media specific property.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The representation index is outside the declaration.</exception>
+    internal static string MediaField(IrResponse response, string target, int index)
+    {
+        var media = response.MediaTypes[index];
+        if (response.Type is null ? media.Type is null : media.Type is { } type && CompatiblePayload(response.Type, type))
+            return target;
+
+        // UHT compares names without case. Rank colliding MIME spellings by name, not declaration order.
+        var stem = MediaStem(media.Name);
+        var rank = 1;
+        for (var other = 0; other < response.MediaTypes.Count; other++)
+        {
+            if (other == index) continue;
+            var name = response.MediaTypes[other].Name;
+            if (!stem.Equals(MediaStem(name), StringComparison.OrdinalIgnoreCase)) continue;
+            var order = StringComparer.OrdinalIgnoreCase.Compare(name, media.Name);
+            if (order == 0) order = string.CompareOrdinal(name, media.Name);
+            if (order < 0 || order == 0 && other < index) rank++;
+        }
+        var prefix = target == "SuccessBody" ? "Body" + response.StatusCode : target;
+        var field = prefix + "As" + stem;
+        return rank == 1 ? field : field + "_" + rank.ToString(CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>Converts the parameter-free MIME type into a legal Unreal identifier component.</summary>
+    /// <param name="name">The original media type including optional parameters.</param>
+    /// <returns>The same component for every spelling that differs only in casing or parameters.</returns>
+    private static string MediaStem(string name) =>
+        UEContractRules.Identifier(name.Split(';', 2)[0].Trim().ToLowerInvariant(), "Media");
+
     /// <summary>Determines whether two representations can share one reflected result slot.</summary>
     /// <param name="primary">The schema used to declare the field.</param>
     /// <param name="actual">The schema selected for this status and media type.</param>
     /// <returns>True when the same value and presence layout can retain both payloads.</returns>
     internal static bool CompatiblePayload(IrType primary, IrType actual) =>
-        primary.Equals(actual) || IrTypeComparer.AreSemanticallyEqual(primary.WithConstraints(null),
-            actual.WithConstraints(null), ignorePresence: false);
+        primary.Equals(actual) || IrTypeComparer.AreSemanticallyEqual(Storage(primary.WithConstraints(null)),
+            Storage(actual.WithConstraints(null)), ignorePresence: false);
+
+    /// <summary>Normalizes only Base64 aliases while retaining the original public format metadata.</summary>
+    /// <param name="schema">A projected response schema.</param>
+    /// <returns>Its comparable storage type, preserving optionals, nullable wrappers and raw bytes.</returns>
+    private static IrType Storage(IrType schema) => schema switch
+    {
+        IrPrimitiveType primitive when UETypeMapper.IsByteString(primitive) => new IrPrimitiveType(primitive) { Format = "byte" },
+        IrNullableType optional => new IrNullableType(optional) { InnerType = Storage(optional.InnerType) },
+        IrOptionalType optional => new IrOptionalType(optional) { InnerType = Storage(optional.InnerType) },
+        IrArrayType array => new IrArrayType(array) { ElementType = Storage(array.ElementType) },
+        IrDictionaryType map => new IrDictionaryType(map) { KeyType = Storage(map.KeyType), ValueType = Storage(map.ValueType) },
+        _ => schema
+    };
 
     /// <summary>Finds the response providing the existing success field's type.</summary>
     /// <param name="operation">The normalized operation contract.</param>

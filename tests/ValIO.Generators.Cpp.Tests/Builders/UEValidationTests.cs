@@ -17,7 +17,7 @@ public sealed class UEValidationTests
     /// <summary>References the fixture's response and request model.</summary>
     private static readonly IrModelReference Record = new() { ModelName = "Record" };
 
-    /// <summary>Verifies that each request limit returns a completed failure before the transport is called.</summary>
+    /// <summary>Verifies that each request limit produces its own diagnostic before formatting any wire values.</summary>
     [Test, SetCulture("ru-RU")]
     public void RequestArgumentsFailIndependentlyBeforeDispatch()
     {
@@ -26,13 +26,15 @@ public sealed class UEValidationTests
             .And.Contain("if (Params.Route.Id > 100)")
             .And.Contain("if (Params.Query.Score <= 0.25)")
             .And.Contain("if (Params.Query.Score >= 9.75)")
-            .And.Contain("if (!FMath::IsFinite(Params.Query.Score))")
-            .And.Contain("if (Params.Headers.Trace.Contains(TEXT(\"\\r\")))")
-            .And.Contain("if (Params.Headers.Trace.Contains(TEXT(\"\\n\")))")
+            .And.Contain(" = FMath::IsFinite(Params.Query.Score);")
+            .And.Contain(" = Params.Headers.Trace.Contains(TEXT(\"\\r\"));")
+            .And.Contain(" = Params.Headers.Trace.Contains(TEXT(\"\\n\"));")
             .And.Contain("RequestBuilder.SetHeader(TEXT(\"X-Trace\"), Params.Headers.Trace)")
             .And.Contain("RequestBuilder.AddQueryParam(TEXT(\"search.score\"), FValIOJsonSerializer::FormatNumber(Params.Query.Score))")
-            .And.Contain("if (FValIOJsonSerializer::CountCodePoints(Params.Body.Title) < 2)")
-            .And.Contain("if (FValIOJsonSerializer::CountCodePoints(Params.Body.Title) > 40)");
+            .And.Contain("FValIOJsonSerializer::CountCodePoints(Params.Body.Title)", Exactly.Once());
+        CheckOrder(source, "const int32 ParamsBodyTitleCodePoints = FValIOJsonSerializer::CountCodePoints(Params.Body.Title);",
+            "if (ParamsBodyTitleCodePoints < 2)", "return TEXT(\"request.body.title.min_length\");",
+            "if (ParamsBodyTitleCodePoints > 40)", "return TEXT(\"request.body.title.max_length\");");
         var checks = new[]
         {
             "path.id.minimum", "path.id.maximum", "query.search.score.non_finite", "query.search.score.exclusive_minimum",
@@ -44,12 +46,13 @@ public sealed class UEValidationTests
         {
             var assignment = $"return TEXT(\"request.{check}\");";
             source.Should().Contain(assignment, Exactly.Once());
-            CheckOrder(source, assignment,
-                "return MakeFulfilledPromise<FSaveResult>(Invalid).GetFuture();", "Client->Send(Request)");
+            CheckOrder(source, assignment, "const TCHAR* InputError = Validate(Params);", "if (InputError)",
+                "Invalid.MarkInvalidRequest(InputError);", "return Invalid;", "BuildPathUrl(Params.Route)",
+                "RequestBuilder.SetJsonBodyFromStruct", "Client->Send(Request)");
         }
-        CheckOrder(source, "InputError = Validate(Params);", "Invalid.ValidationError = InputError;",
-            "RequestBuilder = BuildValidated(Params);", "if (Request.BodyBytes.IsEmpty())",
-            "Invalid.ValidationError = TEXT(\"request.body.serialization\");");
+        CheckOrder(source, "::SendWithRequestId(", "RequestBuilder = Build(Params);", "Request = RequestBuilder.Build();",
+            "Request.StateObserver = MoveTemp(Observer);", "Client->SendCancellable(", "Client->Send(Request)", "ResponseFuture.Next(&Parse)");
+        source.Should().NotContain("MakeFulfilledPromise").And.NotContain("Request.BodyBytes.IsEmpty()");
     }
 
     /// <summary>Checks that native builders, Blueprint builders and dispatch share one input validation pass per call.</summary>
@@ -57,14 +60,13 @@ public sealed class UEValidationTests
     public void StandaloneBuilderCannotBypassARejectedSchema()
     {
         var source = Render(Record).Source;
-        source.Should().Contain("Validate(Params)", Exactly.Times(2))
-            .And.Contain("Invalid.MarkInvalidRequest();", Exactly.Once());
-        CheckOrder(source, "::Build(const FSaveParams& Params)", "if (Validate(Params))",
-            "Invalid.MarkInvalidRequest();", "return Invalid;", "return BuildValidated(Params);",
-            "::BuildValidated(const FSaveParams& Params)", "RequestBuilder.SetJsonBodyFromStruct",
+        source.Should().Contain("Validate(Params)", Exactly.Once()).And.Contain("RequestBuilder = Build(Params);", Exactly.Times(2))
+            .And.Contain("Invalid.MarkInvalidRequest(InputError);", Exactly.Once()).And.NotContain("BuildValidated");
+        CheckOrder(source, "::Build(const FSaveParams& Params)", "const TCHAR* InputError = Validate(Params);", "if (InputError)",
+            "SetRequestMetadata(Invalid);", "Invalid.MarkInvalidRequest(InputError);", "return Invalid;",
+            "RequestBuilder.SetJsonBodyFromStruct", "SetRequestMetadata(RequestBuilder);", "return RequestBuilder;",
             "::BuildRequestBuilder(const FSaveParams& Params)", "RequestBuilder = Build(Params);",
-            "::SendWithRequestId(", "InputError = Validate(Params);", "if (InputError)",
-            "EValIOErrorType::InvalidRequest", "RequestBuilder = BuildValidated(Params);", "Client->Send(Request)");
+            "UValIORequestBuilder::From(RequestBuilder)", "::SendWithRequestId(", "RequestBuilder = Build(Params);", "Client->Send(Request)");
     }
 
     /// <summary>Checks presence and type before accessing fields, including nullable and optional members.</summary>
@@ -72,15 +74,15 @@ public sealed class UEValidationTests
     public void ModelFieldsHaveDistinctChecksAndNoPartialOutput()
     {
         var (_, source) = Render(Record);
-        CheckOrder(source, "FSaveResult Out = {};", "Out.Response = Response;", "if (Response.IsSuccess())",
-            "Response.StatusCode == 204", "return Out;", "Response.StatusCode == 200",
-            "response.SuccessBody.empty", "response.SuccessBody.invalid_json_object",
-            "FValIOJsonSerializer::TryGetExactField(JsonObject, TEXT(\"title\"))", "response.SuccessBody.title.missing", "return Out;",
-            "response.SuccessBody.title.null", "return Out;", "response.SuccessBody.title.expected_string", "return Out;",
-            "response.SuccessBody.title.min_length", "response.SuccessBody.title.max_length",
-            "response.SuccessBody.count.missing", "response.SuccessBody.count.invalid_integer",
-            "response.SuccessBody.note.expected_string", "response.SuccessBody.detail.code.missing",
-            "FValIOJsonSerializer::JsonObjectToStruct", "response.SuccessBody.conversion", "Out.SuccessBody = MoveTemp(DecodedBody);");
+        CheckOrder(source, "FSaveResult Out = {};", "Out.Response = Response;", "Out.ValidationError = Response.ValidationError;",
+            "const bool bIsResponseSuccess = Response.IsSuccess();",
+            "if (bIsResponseSuccess)", "if (Response.StatusCode == 204)", "return Out;", "if (Response.StatusCode == 200)",
+            RejectBody("empty"), RejectBody("invalid_json_object"),
+            "FValIOJsonSerializer::TryGetExactField(JsonObject, TEXT(\"title\"))", RejectBody("title.missing"),
+            RejectBody("title.null"), RejectBody("title.expected_string"), RejectBody("title.min_length"), RejectBody("title.max_length"),
+            RejectBody("count.missing"), RejectBody("count.invalid_integer"),
+            RejectBody("note.expected_string"), RejectBody("detail.code.missing"),
+            "FValIOJsonSerializer::JsonObjectToStruct", RejectBody("conversion"), "Out.SuccessBody = MoveTemp(DecodedBody);");
         source.Should().NotContain("response.SuccessBody.count.null")
             .And.NotContain("response.SuccessBody.note.missing")
             .And.NotContain("GetBodyAs<FRecord>")
@@ -95,30 +97,44 @@ public sealed class UEValidationTests
         CheckOrder(source, "Params.Body.Detail.Code", "request.body.detail.code.max_length",
             "for (const auto& RequestItem0 : Params.Body.Details)", "RequestItem0.Code", "request.body.details[].code.max_length",
             "for (const auto& RequestItem0 : Params.Body.Limits)", "RequestItem0.Value < 1", "request.body.limits{}.minimum");
-        CheckOrder(source, "response.SuccessBody.details[].code.max_length", "response.SuccessBody.limits.expected_object",
-            "response.SuccessBody.limits{}.invalid_value", "response.SuccessBody.limits{}.expected_number",
-            "response.SuccessBody.limits{}.minimum", "return Out;", "FValIOJsonSerializer::JsonObjectToStruct");
-        source.Should().Contain("JsonObjectField4ObjectField1 = FValIOJsonSerializer::TryGetExactField(JsonObjectField4Object,")
-            .And.Contain("JsonObjectField5ItemObjectField1 = FValIOJsonSerializer::TryGetExactField(JsonObjectField5ItemObject,")
+        CheckOrder(source, RejectBody("details[].code.max_length"), RejectBody("limits.expected_object"),
+            RejectBody("limits{}.invalid_value"), RejectBody("limits{}.expected_number"),
+            RejectBody("limits{}.minimum"), "FValIOJsonSerializer::JsonObjectToStruct");
+        source.Should().Contain("JsonFieldDetailCode = FValIOJsonSerializer::TryGetExactField(JsonFieldDetailObject, TEXT(\"code\"))")
+            .And.Contain("JsonFieldDetailsItemCode = FValIOJsonSerializer::TryGetExactField(JsonFieldDetailsItemObject, TEXT(\"code\"))")
+            .And.Contain("FValIOJsonSerializer::TryGetInt32(JsonFieldLimitsValue, JsonFieldLimitsValueInteger)")
+            .And.NotContain("JsonObjectField")
             .And.NotContain("->TryGetField(")
             .And.NotContain("Pair.Key");
     }
 
-    /// <summary>Ensures reflected collections do not instantiate a UStruct-only codec on the array itself.</summary>
+    /// <summary>Checks reflected array decoding and distinct diagnostic paths for each status using a shared DTO decoder.</summary>
     [Test]
     public void ArrayElementsAndErrorResponsesKeepSeparatePaths()
     {
         var (header, source) = Render(new IrArrayType { ElementType = Record });
         header.Should().Contain("Record.h").And.Contain("TArray<FRecord> SuccessBody;");
-        CheckOrder(source, "Response.GetBodyAsJsonValue()", "response.SuccessBody.expected_array", "for (const auto& JsonValueItem : JsonValue->AsArray())",
-            "response.SuccessBody[].expected_object", "response.SuccessBody[].title.missing",
+        CheckOrder(source, "URecordsSaveLibraryDecodeDetail(const FValIOResponse& Response, FDetail& Destination)",
+            "FValIOJsonSerializer::TryGetExactField(JsonObject, TEXT(\"code\"))", "return TEXT(\".code.missing\");",
+            "FValIOJsonSerializer::JsonObjectToStruct(JsonObject, FDetail::StaticStruct(), &DecodedBody)",
+            "return TEXT(\".conversion\");", "Destination = MoveTemp(DecodedBody);", "return nullptr;");
+        CheckOrder(source, "const bool bHasHttpError = Response.GetErrorType() == EValIOErrorType::HttpError;",
+            "if (bIsResponseSuccess)", "Response.GetBodyAsJsonValue()", RejectBody("expected_array"),
+            "for (const auto& JsonValueItem : JsonValue->AsArray())",
+            "return ValIO::RejectResponse(Out, TEXT(\"response.SuccessBody[].expected_object\"));",
+            "return ValIO::RejectResponse(Out, TEXT(\"response.SuccessBody[].title.missing\"));",
             "FindFProperty<FProperty>(Out.StaticStruct(), TEXT(\"SuccessBody\"))",
             "FValIOJsonSerializer::JsonValueToProperty(JsonValue, BodyProperty, &DecodedBody)",
-            "Out.SuccessBody = MoveTemp(DecodedBody);", "if (Response.StatusCode >= 300)",
-            "if (Response.GetErrorType() == EValIOErrorType::HttpError)", "if (Response.StatusCode == 404)",
-            "response.Body404.code.missing", "if (Response.StatusCode / 100 == 4)", "response.Body4XX.code.missing",
-            "response.BodyDefault.code.missing");
-        source.Should().NotContain("GetBodyAs<TArray").And.NotContain("FJsonObjectConverter::JsonValueToUProperty");
+            "Out.SuccessBody = MoveTemp(DecodedBody);", "if (bHasHttpError)", "if (Response.StatusCode == 404)",
+            "DecodeError = URecordsSaveLibraryDecodeDetail(Response, Out.Body404);",
+            "return ValIO::FinishDecode(Out, TEXT(\"response.Body404\"), DecodeError);",
+            "if (Response.StatusCode / 100 == 4)",
+            "DecodeError = URecordsSaveLibraryDecodeDetail(Response, Out.Body4XX);",
+            "return ValIO::FinishDecode(Out, TEXT(\"response.Body4XX\"), DecodeError);",
+            "DecodeError = URecordsSaveLibraryDecodeDetail(Response, Out.BodyDefault);",
+            "return ValIO::FinishDecode(Out, TEXT(\"response.BodyDefault\"), DecodeError);");
+        source.Should().Contain("return TEXT(\".code.missing\");", Exactly.Once())
+            .And.NotContain("GetBodyAs<TArray").And.NotContain("FJsonObjectConverter::JsonValueToUProperty");
     }
 
     /// <summary>Checks that typed scalar failures return individually while binary and HEAD responses bypass JSON.</summary>
@@ -131,7 +147,8 @@ public sealed class UEValidationTests
                 "response.SuccessBody.invalid_integer", "response.SuccessBody.conversion");
         Render(new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Binary }).Source.Should()
             .Contain("Out.SuccessBody = Response.BodyBytes;").And.NotContain("response.SuccessBody.invalid_json");
-        Render(Record, "HEAD").Source.Should().NotContain("Response.GetBodyAsJson()").And.NotContain("MarkDeserializationError()");
+        Render(Record, "HEAD").Source.Should().NotContain("Response.GetBodyAs").And.NotContain("Response.BodyBytes")
+            .And.NotContain("JsonObjectToStruct").And.NotContain("MarkDeserializationError").And.NotContain("ValIO::RejectResponse");
     }
 
     /// <summary>Checks that int64 bounds use the parsed integer without passing it through double precision.</summary>
@@ -144,6 +161,12 @@ public sealed class UEValidationTests
             "JsonValueInteger < 9007199254740993", "response.SuccessBody.minimum",
             "FValIOJsonSerializer::JsonValueToProperty", "Out.SuccessBody = MoveTemp(DecodedBody);");
     }
+
+    /// <summary>Requires a body failure to return through the plugin's typed response adapter.</summary>
+    /// <param name="diagnostic">The relative field path and failed check.</param>
+    /// <returns>The complete return statement for the success body.</returns>
+    private static string RejectBody(string diagnostic) =>
+        $"return ValIO::RejectResponse(Out, TEXT(\"response.SuccessBody.{diagnostic}\"));";
 
     /// <summary>Checks that earlier failure branches precede dependent reads and final assignments.</summary>
     /// <param name="source">The generated endpoint implementation.</param>

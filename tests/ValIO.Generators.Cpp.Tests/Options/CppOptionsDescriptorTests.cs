@@ -193,6 +193,27 @@ public class CppOptionsDescriptorTests
             options.EmitHttpTelemetry.Should().BeFalse();
     }
 
+    /// <summary>Opts into new shared names explicitly without removing getters from older clients.</summary>
+    [Test]
+    public void HeaderRuleSharingRequiresAnExplicitUnrealBoolean()
+    {
+        const string key = "shareResponseHeaderRules";
+        var defaults = (CppGenerationOptions)_descriptor.ParseOptions([], out var errors)!;
+        errors.Should().BeEmpty();
+        defaults.ShareResponseHeaderRules.Should().BeFalse();
+        var raw = new Dictionary<string, JsonElement> { [key] = JsonSerializer.SerializeToElement(true) };
+        Parse(raw).ShareResponseHeaderRules.Should().BeTrue();
+        raw["runtime"] = JsonSerializer.SerializeToElement("std");
+        var wrongRuntime = (CppGenerationOptions)_descriptor.ParseOptions(raw, out errors)!;
+        errors.Should().ContainSingle(message => message.Contains(key));
+        _descriptor.ValidateOptions(wrongRuntime).Should().Equal(errors);
+        raw[key] = JsonSerializer.SerializeToElement("true");
+        _descriptor.ParseOptions(raw, out errors);
+        errors.Should().Equal("Option 'shareResponseHeaderRules' must be a boolean");
+        _descriptor.GetOptionDescriptions().Should().ContainSingle(option =>
+            option.Name == key && option.DefaultValue == "false" && option.DependsOn == "runtime");
+    }
+
     /// <summary>Checks definition-only generation has a typed option that is visible in configuration metadata.</summary>
     [Test]
     public void EmitSerializers_ParsesBooleanAndRejectsOtherKinds()

@@ -39,8 +39,10 @@ public sealed class UEFieldPresenceTests
         source.Should().Contain("#include \"Serialization/ValIOTemporal.h\"")
             .And.Contain($"FValIOTemporal::IsValid(Params.Body, TEXT(\"{format}\"))")
             .And.Contain($"FValIOTemporal::IsValid(JsonValue->AsString(), TEXT(\"{format}\"))");
-        InOrder(source, "request.body." + suffix, "return MakeFulfilledPromise", "Client->Send(Request)");
-        InOrder(source, "response.SuccessBody." + suffix, "Out.Response.MarkDeserializationError()", "Out.SuccessBody = MoveTemp");
+        InOrder(source, "request.body." + suffix, "InputError = Validate(Params);", "Invalid.MarkInvalidRequest(InputError);",
+            "return Invalid;", "RequestBuilder.SetJsonBodyFromProperty(", "::SendWithRequestId(", "Client->Send(Request)");
+        InOrder(source, $"return ValIO::RejectResponse(Out, TEXT(\"response.SuccessBody.{suffix}\"));",
+            "FValIOJsonSerializer::JsonValueToProperty", "Out.SuccessBody = MoveTemp(DecodedBody);");
     }
 
     /// <summary>Requires canonical GUID text without treating the all-zero value as an absent field.</summary>
@@ -158,12 +160,17 @@ public sealed class UEFieldPresenceTests
             ElementType = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer, Constraints = new() { Min = -20, Max = 20 } }
         };
         var (_, _, source) = Render(samples);
-        InOrder(source, "Params.Body.Num() <", "request.body.min_items", "Params.Body.Num() >", "request.body.max_items",
+        source.Should().Contain("Params.Body.Num()", Exactly.Once()).And.Contain("JsonValue->AsArray().Num()", Exactly.Once());
+        InOrder(source, "const int32 ParamsBodyCount = Params.Body.Num();",
+            "if (ParamsBodyCount < 1)", "request.body.min_items", "if (ParamsBodyCount > 4)", "request.body.max_items",
             "HasUniqueItems(FindFProperty<FProperty>(Params.StaticStruct(), TEXT(\"Body\")), &Params.Body)",
             "request.body.unique_items", "request.body[].minimum", "request.body[].maximum");
-        InOrder(source, "JsonValue->AsArray().Num() <", "response.SuccessBody.min_items", "JsonValue->AsArray().Num() >",
+        InOrder(source, "const int32 JsonValueCount = JsonValue->AsArray().Num();",
+            "if (JsonValueCount < 1)", "response.SuccessBody.min_items", "if (JsonValueCount > 4)",
             "response.SuccessBody.max_items", "HasUniqueItems(JsonValue)", "response.SuccessBody.unique_items",
             "response.SuccessBody[].minimum", "response.SuccessBody[].maximum");
+        source.Should().Contain("const bool bJsonValueHasUniqueItems = FValIOJsonSerializer::HasUniqueItems(JsonValue);")
+            .And.Contain("if (!bJsonValueHasUniqueItems)").And.NotContain("if (true &&");
         Render(samples.WithConstraints(new() { UniqueItems = false })).Source.Should().NotContain("HasUniqueItems(");
     }
 
@@ -183,11 +190,18 @@ public sealed class UEFieldPresenceTests
         var (_, _, source) = Render(type, model: model);
         source.Should().Contain("1 + (Params.Body.ValIOOptionalNullablePresenceX_6E6F7465_Note == EValIOFieldPresence::Missing ? 0 : 1)")
             .And.Contain("request.body.min_properties").And.Contain("request.body.max_properties");
-        InOrder(source, "JsonObject->Values.Num() <", "response.SuccessBody.min_properties",
-            "JsonObject->Values.Num() >", "response.SuccessBody.max_properties", "JsonObjectToStruct");
+        source.Should().Contain("JsonObject->Values.Num()", Exactly.Once());
+        InOrder(source, "const int32 JsonObjectValuesCount = JsonObject->Values.Num();",
+            "if (JsonObjectValuesCount < 1)", "response.SuccessBody.min_properties",
+            "if (JsonObjectValuesCount > 2)", "response.SuccessBody.max_properties", "JsonObjectToStruct");
         var map = new IrDictionaryType { KeyType = Text, ValueType = Any, Constraints = type.Constraints };
         var mapped = Render(map).Source;
-        mapped.Should().Contain("Params.Body.Num() <").And.Contain("JsonValueObject->Values.Num() >");
+        mapped.Should().Contain("Params.Body.Num()", Exactly.Once()).And.Contain("JsonValueObject->Values.Num()", Exactly.Once());
+        InOrder(mapped, "const int32 ParamsBodyCount = Params.Body.Num();",
+            "if (ParamsBodyCount < 1)", "request.body.min_properties", "if (ParamsBodyCount > 2)", "request.body.max_properties");
+        InOrder(mapped, "const int32 JsonValueObjectValuesCount = JsonValueObject->Values.Num();",
+            "if (JsonValueObjectValuesCount < 1)", "response.SuccessBody.min_properties",
+            "if (JsonValueObjectValuesCount > 2)", "response.SuccessBody.max_properties");
     }
 
     /// <summary>Ensures allOf inheritance keeps each declaration's object bounds on the emitted keys.</summary>
@@ -221,8 +235,11 @@ public sealed class UEFieldPresenceTests
             Constraints = new() { MinLength = 1, MaxItems = 5, Min = 9007199254740993m, MultipleOf = 2 }
         };
         var (_, _, source) = Render(type);
-        InOrder(source, "Candidate->Type == EJson::String", "CountCodePoints(Candidate->AsString())",
-            "Candidate->Type == EJson::Array", "Candidate->AsArray().Num() >", "Candidate->Type == EJson::Number",
+        InOrder(source, "Candidate->Type == EJson::String",
+            "const int32 CandidateCodePoints = FValIOJsonSerializer::CountCodePoints(Candidate->AsString());",
+            "if (CandidateCodePoints < 1)", "return false;", "Candidate->Type == EJson::Array",
+            "const int32 CandidateCount = Candidate->AsArray().Num();", "if (CandidateCount > 5)", "return false;",
+            "Candidate->Type == EJson::Number",
             "TryGetInt64(Candidate, SignedValue)", "IsMultipleOf(Candidate,", "TryGetUInt64(Candidate, UnsignedValue)",
             "TryGetDouble(Candidate, CandidateNumber)");
     }
@@ -261,15 +278,30 @@ public sealed class UEFieldPresenceTests
             new() { Name = "X-Note", Type = Text.WithConstraints(new() { MaxLength = 12 }) },
             new() { Name = "X-Date", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Date } }
         ]);
-        InOrder(source, "Out.Response = Response;", "Response.IsSuccess() || Response.GetErrorType() == EValIOErrorType::HttpError",
-            "Response.StatusCode == 200", "Response.GetHeaderValues(TEXT(\"X-Sequence\"))",
-            "response.header.X-Sequence.missing", "Out.Response.MarkDeserializationError()", "return Out;",
-            "response.header.X-Sequence.repeated", "MakeShared<FJsonValueNumberString>(HeaderValues0[0])",
+        InOrder(source, "Out.Response = Response;", "const bool bIsResponseSuccess = Response.IsSuccess();",
+            "const bool bHasHttpError = Response.GetErrorType() == EValIOErrorType::HttpError;",
+            "if (bIsResponseSuccess || bHasHttpError)", "if (Response.StatusCode == 200)",
+            "ValuesHeaderXSequence = Response.GetHeaderValues(TEXT(\"X-Sequence\"))",
+            "bIsValuesHeaderXSequenceEmpty = ValuesHeaderXSequence.IsEmpty();", "if (bIsValuesHeaderXSequenceEmpty)",
+            "return ValIO::RejectResponse(Out, TEXT(\"response.header.X-Sequence.missing\"));",
+            "const int32 ValuesHeaderXSequenceCount = ValuesHeaderXSequence.Num();", "if (ValuesHeaderXSequenceCount != 1)",
+            "return ValIO::RejectResponse(Out, TEXT(\"response.header.X-Sequence.repeated\"));",
+            "MakeShared<FJsonValueNumberString>(ValuesHeaderXSequence[0])",
             "TryGetUInt64(HeaderValue, HeaderValueInteger)", "response.header.X-Sequence.minimum",
             "response.header.X-Enabled.expected_boolean", "MakeShared<FJsonValueBoolean>",
-            "MakeShared<FJsonValueString>(HeaderValues2[0])", "response.header.X-Note.max_length",
-            "response.header.X-Date.invalid_date", "Response.GetBodyAsJsonValue()");
-        source.Should().NotContain("response.header.X-Note.missing").And.NotContain("response.header.X-Enabled.missing");
+            "bReadHeaderXNote = Response.TryReadSingleHeader(TEXT(\"X-Note\"), false, WireHeaderXNote, Out.ValidationError);",
+            "if (!bReadHeaderXNote)", "return ValIO::RejectResponse(Out, Out.ValidationError);",
+            "bIsWireHeaderXNoteSet = WireHeaderXNote.IsSet();", "if (bIsWireHeaderXNoteSet)",
+            "const int32 WireHeaderXNoteCodePoints = FValIOJsonSerializer::CountCodePoints(WireHeaderXNote.GetValue());",
+            "if (WireHeaderXNoteCodePoints < 0)", "response.header.X-Note.invalid_unicode",
+            "if (WireHeaderXNoteCodePoints > 12)", "response.header.X-Note.max_length",
+            "bReadHeaderXDate = Response.TryReadSingleHeader(TEXT(\"X-Date\"), false, WireHeaderXDate, Out.ValidationError);",
+            "if (!bReadHeaderXDate)", "return ValIO::RejectResponse(Out, Out.ValidationError);",
+            "bIsWireHeaderXDateSet = WireHeaderXDate.IsSet();", "if (bIsWireHeaderXDateSet)",
+            "FValIOTemporal::IsValid(WireHeaderXDate.GetValue(), TEXT(\"date\"))", "response.header.X-Date.invalid_date",
+            "if (bIsResponseSuccess)", "Response.GetBodyAsJsonValue()");
+        source.Should().Contain("CountCodePoints(WireHeaderXNote.GetValue())", Exactly.Once())
+            .And.NotContain("response.header.X-Note.missing").And.NotContain("response.header.X-Enabled.missing");
     }
 
     /// <summary>Combines repeated simple array fields before checking the size, uniqueness and individual members.</summary>
@@ -285,7 +317,7 @@ public sealed class UEFieldPresenceTests
             new() { Name = "X-Indices", Type = array },
             new() { Name = "X-Shape", Type = new IrArrayType { ElementType = new IrDictionaryType { KeyType = Text, ValueType = Text } } }
         ]);
-        InOrder(source, "Response.GetHeaderValues(TEXT(\"X-Indices\"))", "for (const auto& Line : HeaderValues0)",
+        InOrder(source, "ValuesHeaderXIndices = Response.GetHeaderValues(TEXT(\"X-Indices\"))", "for (const auto& Line : ValuesHeaderXIndices)",
             "Line.ParseIntoArray(HeaderParts, TEXT(\",\"), false)", "Part.TrimStartAndEnd()", "HeaderItems.Add(HeaderItem)",
             "MakeShared<FJsonValueArray>(MoveTemp(HeaderItems))", "response.header.X-Indices.max_items",
             "HasUniqueItems(HeaderValue)", "response.header.X-Indices.unique_items",
@@ -323,7 +355,7 @@ public sealed class UEFieldPresenceTests
             "HeaderKey.Equals(TEXT(\"state\"), ESearchCase::CaseSensitive)", "MakeShared<FJsonValueNumberString>(HeaderText)",
             "HeaderObject->SetField(HeaderKey, HeaderMember)", "response.header.X-Info.unexpected_key",
             "MakeShared<FJsonValueObject>(HeaderObject)", "response.header.X-Info.modified.missing",
-            "response.header.X-Info.modified.invalid_date", "HeaderValueObjectField2Enum != 404",
+            "response.header.X-Info.modified.invalid_date", "JsonFieldStateEnum != 404",
             "response.header.X-Info.state.enum_value");
         source.Should().Contain("response.header.X-Info.malformed_object").And.NotContain("response.header.X-Info.unsupported_type");
     }
@@ -339,8 +371,8 @@ public sealed class UEFieldPresenceTests
         ]);
         InOrder(source, "Response.GetHeaderValues(TEXT(\"X-Labels\"))", "HeaderObject->HasField(HeaderKey)",
             "HeaderObject->SetField(HeaderKey, HeaderMember)", "response.header.X-Labels.max_properties",
-            "Response.GetHeaderValues(TEXT(\"X-Payload\"))", "response.header.X-Payload.repeated",
-            "FValIOJsonValue::TryParse(HeaderValues1[0], ParsedHeader)", "response.header.X-Payload.invalid_json",
+            "ValuesHeaderXPayload = Response.GetHeaderValues(TEXT(\"X-Payload\"))", "response.header.X-Payload.repeated",
+            "FValIOJsonValue::TryParse(ValuesHeaderXPayload[0], ParsedHeader)", "response.header.X-Payload.invalid_json",
             "response.header.X-Payload.max_properties");
         source.Should().Contain("Line.ParseIntoArray(", Exactly.Once());
     }
@@ -374,15 +406,18 @@ public sealed class UEFieldPresenceTests
         ]);
         parameters.Should().Contain("TArray<uint8> Body;");
         result.Should().Contain("FString SuccessBody;").And.Contain("TArray<uint8> Body201;");
-        InOrder(source, "Params.Body.Num() < 1", "request.body.min_length", "Params.Body.Num() > 100",
+        InOrder(source, "const int32 ParamsBodyCount = Params.Body.Num();",
+            "if (ParamsBodyCount < 1)", "request.body.min_length", "if (ParamsBodyCount > 100)",
             "request.body.max_length", "SetBinaryBody(MakeArrayView(Params.Body), TEXT(\"application/octet-stream\"))");
-        InOrder(source, "Response.StatusCode == 201", "Response.BodyBytes.Num() < 1", "response.Body201.min_length",
-            "Response.BodyBytes.Num() > 100", "response.Body201.max_length", "Out.Body201 = Response.BodyBytes;",
+        InOrder(source, "Response.StatusCode == 201", "const int32 ResponseBodyBytesCount = Response.BodyBytes.Num();",
+            "if (ResponseBodyBytesCount < 1)", "response.Body201.min_length",
+            "if (ResponseBodyBytesCount > 100)", "response.Body201.max_length", "Out.Body201 = Response.BodyBytes;",
             "Response.StatusCode == 200", "Response.GetBodyAsString()", "Out.SuccessBody = MoveTemp(DecodedText)");
-        source.Should().NotContain("GetBodyAsJsonValue()").And.NotContain("CountCodePoints(Params.Body)");
+        source.Should().Contain("Params.Body.Num()", Exactly.Once()).And.Contain("Response.BodyBytes.Num()", Exactly.Once())
+            .And.NotContain("GetBodyAsJsonValue()").And.NotContain("CountCodePoints(Params.Body)");
     }
 
-    /// <summary>Selects compatible representations by content type and rejects an incompatible result losslessly.</summary>
+    /// <summary>Dispatches compatible text and JSON to one slot and raw bytes to a distinct reflected field.</summary>
     [Test]
     public void MultipleRepresentationsUseTheSelectedMediaTypeOrFailExplicitly()
     {
@@ -395,12 +430,10 @@ public sealed class UEFieldPresenceTests
                 new() { Name = "application/octet-stream", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Binary } }
             ]
         }]);
-        InOrder(source, "FString ResponseMediaType = Response.GetContentType()", ".TrimStartAndEnd();",
-            "ResponseMediaType.Split(TEXT(\";\"), &Mime, nullptr)", "ResponseMediaType = Mime.TrimStartAndEnd();",
-            "ResponseMediaType.Equals(TEXT(\"application/json\"), ESearchCase::IgnoreCase)", "Response.GetBodyAsJsonValue()",
-            "ResponseMediaType.Equals(TEXT(\"text/plain\"), ESearchCase::IgnoreCase)", "Response.GetBodyAsString()",
-            "response.SuccessBody.max_length", "ResponseMediaType.Equals(TEXT(\"application/octet-stream\"), ESearchCase::IgnoreCase)",
-            "response.SuccessBody.incompatible_media_type", "response.SuccessBody.unsupported_media_type");
+        InOrder(source, "Response.MatchesContentType(TEXT(\"application/json\"))", "Response.GetBodyAsJsonValue()",
+            "Response.MatchesContentType(TEXT(\"text/plain\"))", "Response.GetBodyAsString()",
+            "response.SuccessBody.max_length", "Response.MatchesContentType(TEXT(\"application/octet-stream\"))",
+            "Out.Body200AsApplicationOctetStream = Response.BodyBytes;", "response.SuccessBody.unsupported_media_type");
         source.Should().NotContain("Out.SuccessBody = Response.BodyBytes;");
     }
 
@@ -416,16 +449,17 @@ public sealed class UEFieldPresenceTests
         var ok = new IrResponse { StatusCode = "200", Type = payload, ContentTypes = ["application/json"] };
         var (_, profileResult, profile) = Render(payload, model: envelope, verb: "GET", responses: [ok]);
         profileResult.Should().Contain("return Response.IsSuccess();");
-        InOrder(profile, "Out.StatusCode = Response.StatusCode;", "Out.Response = Response;", "if (Response.IsSuccess())",
+        InOrder(profile, "Out.StatusCode = Response.StatusCode;", "Out.Response = Response;",
+            "const bool bIsResponseSuccess = Response.IsSuccess();", "if (bIsResponseSuccess)",
             "if (Response.StatusCode == 200)", "response.SuccessBody.result.missing", "Out.SuccessBody = MoveTemp(DecodedBody);",
-            "else", "Out.ValidationError = TEXT(\"response.unexpected_status\");", "Out.Response.MarkDeserializationError();",
-            "return Out;");
+            "return Out;", "return ValIO::RejectResponse(Out, TEXT(\"response.unexpected_status\"));", "return Out;");
         profile.Should().NotContain("Response.StatusCode == 204");
 
         var (_, _, history) = Render(payload, model: envelope, verb: "GET", responses: [ok, new() { StatusCode = "204" }]);
-        InOrder(history, "Out.Response = Response;", "if (Response.IsSuccess())", "if (Response.StatusCode == 204)",
-            "return Out;", "else", "if (Response.StatusCode == 200)", "Out.SuccessBody = MoveTemp(DecodedBody);",
-            "response.unexpected_status", "Out.Response.MarkDeserializationError();");
+        InOrder(history, "Out.Response = Response;", "const bool bIsResponseSuccess = Response.IsSuccess();",
+            "if (bIsResponseSuccess)", "if (Response.StatusCode == 204)",
+            "return Out;", "if (Response.StatusCode == 200)", "Out.SuccessBody = MoveTemp(DecodedBody);",
+            "return Out;", "return ValIO::RejectResponse(Out, TEXT(\"response.unexpected_status\"));");
     }
 
     /// <summary>Checks bodyless operations and makes an explicit status override wider schema declarations.</summary>
@@ -434,8 +468,9 @@ public sealed class UEFieldPresenceTests
     {
         var empty = new IrResponse { StatusCode = "204" };
         var (_, _, revoke) = Render(Text, responses: [empty]);
-        InOrder(revoke, "if (Response.IsSuccess())", "if (Response.StatusCode == 204)", "return Out;", "else",
-            "response.unexpected_status", "Out.Response.MarkDeserializationError();");
+        InOrder(revoke, "const bool bIsResponseSuccess = Response.IsSuccess();", "if (bIsResponseSuccess)",
+            "if (Response.StatusCode == 204)", "return Out;",
+            "return ValIO::RejectResponse(Out, TEXT(\"response.unexpected_status\"));");
         revoke.Should().NotContain("Response.GetBodyAs");
 
         var (_, _, range) = Render(Text, responses: [empty, new() { StatusCode = "2XX", Type = Text }]);
@@ -444,8 +479,10 @@ public sealed class UEFieldPresenceTests
         range.Should().NotContain("response.unexpected_status");
 
         var (_, _, fallback) = Render(Text, responses: [empty, new() { StatusCode = "default", Type = Text }]);
-        InOrder(fallback, "if (Response.IsSuccess())", "if (Response.StatusCode == 204)", "return Out;",
-            "Out.BodyDefault = MoveTemp(DecodedBody);", "if (Response.StatusCode >= 300)");
+        InOrder(fallback, "const bool bIsResponseSuccess = Response.IsSuccess();",
+            "const bool bHasHttpError = Response.GetErrorType() == EValIOErrorType::HttpError;",
+            "if (bIsResponseSuccess)", "if (Response.StatusCode == 204)", "return Out;",
+            "Out.BodyDefault = MoveTemp(DecodedBody);", "if (bHasHttpError)", "Out.BodyDefault = MoveTemp(DecodedBody);");
         fallback.Should().NotContain("response.unexpected_status");
     }
 
@@ -475,8 +512,13 @@ public sealed class UEFieldPresenceTests
             new() { StatusCode = "2XX", Headers = [new() { Name = "X-Range", IsRequired = true }] },
             new() { StatusCode = "204", Headers = [new() { Name = "X-Exact", IsRequired = true }] }
         ]);
-        InOrder(source, "Response.StatusCode == 204", "response.header.X-Exact.missing", "Response.StatusCode / 100 == 2",
-            "response.header.X-Range.missing", "response.header.X-Fallback.missing");
+        InOrder(source, "if (bIsResponseSuccess || bHasHttpError)",
+            "if (Response.StatusCode / 100 != 2)", "Response.GetHeaderValues(TEXT(\"X-Fallback\"))",
+            "return ValIO::RejectResponse(Out, TEXT(\"response.header.X-Fallback.missing\"));",
+            "Response.StatusCode == 204 ? false : Response.StatusCode / 100 == 2", "Response.GetHeaderValues(TEXT(\"X-Range\"))",
+            "return ValIO::RejectResponse(Out, TEXT(\"response.header.X-Range.missing\"));",
+            "if (Response.StatusCode == 204)", "Response.GetHeaderValues(TEXT(\"X-Exact\"))",
+            "return ValIO::RejectResponse(Out, TEXT(\"response.header.X-Exact.missing\"));");
         source.Should().NotContain("GetBodyAs").And.NotContain("BodyBytes");
     }
 
@@ -492,7 +534,9 @@ public sealed class UEFieldPresenceTests
         InOrder(source, "Params.ValIOOptionalNullablePresence_Body != EValIOFieldPresence::Missing",
             "Params.ValIOOptionalNullablePresence_Body != EValIOFieldPresence::Null",
             "SetJsonBodyFromProperty", "SetJsonBody(TEXT(\"null\"))");
-        InOrder(source, "if (Request.ContentType != EValIOContentType::None)", "request.body.serialization");
+        InOrder(source, "SetJsonBody(TEXT(\"null\"))", "::SendWithRequestId(", "RequestBuilder = Build(Params);",
+            "Request = RequestBuilder.Build();", "Client->Send(Request)");
+        source.Should().NotContain("Request.ContentType").And.NotContain("Request.BodyBytes.IsEmpty()");
         InOrder(source, "Response.BodyBytes.IsEmpty()", "return Out;", "Response.GetBodyAsJsonValue()", "JsonValue->IsNull()",
             "Out.ValIOOptionalNullablePresence_SuccessBody = EValIOFieldPresence::Null;", "return Out;",
             "Out.SuccessBody = MoveTemp(DecodedBody);", "Out.ValIOOptionalNullablePresence_SuccessBody = EValIOFieldPresence::Value;");
@@ -639,7 +683,7 @@ public sealed class UEFieldPresenceTests
                 Type = new IrNullableType { InnerType = Text }, IsRequired = false }]
         };
         var (_, _, source) = Render(new IrModelReference { ModelName = model.Name }, model: model, contentType: media);
-        InOrder(source, "request.body.note.null_not_representable", "Invalid.MarkInvalidRequest()",
+        InOrder(source, "request.body.note.null_not_representable", "Invalid.MarkInvalidRequest(InputError);", "return Invalid;",
             "Params.Body.ValIOOptionalNullablePresenceX_6E6F7465_Note != EValIOFieldPresence::Missing",
             $"{writer}(TEXT(\"note\"), Params.Body.Note)");
         source.Should().NotContain("Params.Body.Note.IsEmpty()").And.NotContain($"{writer}(TEXT(\"note\"), TEXT(\"null\"))");
@@ -669,10 +713,11 @@ public sealed class UEFieldPresenceTests
             .And.Contain("bool URecordsSaveLibraryMatches1(", Exactly.Once())
             .And.Contain("(URecordsSaveLibraryMatches1(Candidate) ? 1 : 0)", Exactly.Times(2))
             .And.Contain("return Matches == 1;").And.NotContain("Internationalization/Regex.h");
-        InOrder(source, "Params.Body.GetValue()", "!URecordsSaveLibraryMatches0(RequestJson0)",
-            "request.body.one_of", "SetJsonBodyFromProperty");
-        InOrder(source, "GetBodyAsJsonValue()", "!URecordsSaveLibraryMatches0(JsonValue)",
-            "response.SuccessBody.one_of", "JsonValueToProperty", "Out.SuccessBody = MoveTemp(DecodedBody)");
+        InOrder(source, "Params.Body.GetValue()", "const bool bRequestJson0MatchesSchema = URecordsSaveLibraryMatches0(RequestJson0);",
+            "if (!bRequestJson0MatchesSchema)", "return TEXT(\"request.body.one_of\");", "SetJsonBodyFromProperty");
+        InOrder(source, "GetBodyAsJsonValue()", "const bool bJsonValueMatchesSchema = URecordsSaveLibraryMatches0(JsonValue);",
+            "if (!bJsonValueMatchesSchema)", "return ValIO::RejectResponse(Out, TEXT(\"response.SuccessBody.one_of\"));",
+            "JsonValueToProperty", "Out.SuccessBody = MoveTemp(DecodedBody)");
     }
 
     /// <summary>Verifies nested inclusive and conjunctive compositions, including overlapping numeric limits.</summary>
@@ -721,7 +766,8 @@ public sealed class UEFieldPresenceTests
             .And.NotContain("Tag.Equals(TEXT(\"Dog\")").And.NotContain("Tag.Equals(TEXT(\"CatDto\")");
         InOrder(source, "FValIOJsonSerializer::TryGetExactField(VariantObject, TEXT(\"name\"))",
             "FValIOJsonSerializer::TryGetExactField(VariantObject, TEXT(\"kind\"))",
-            "!TagValue.IsValid()", "TagValue->Type != EJson::String", "TagValue->AsString()",
+            "const bool bIsTagValueValid = TagValue.IsValid();", "if (!bIsTagValueValid)", "return false;",
+            "TagValue->Type != EJson::String", "return false;", "TagValue->AsString()",
             "Tag.Equals(TEXT(\"dog\"), ESearchCase::CaseSensitive) ? URecordsSaveLibraryMatches1(Candidate) : false",
             "Tag.Equals(TEXT(\"Cat\"), ESearchCase::CaseSensitive) ? URecordsSaveLibraryMatches2(Candidate) : false",
             "return Matches == 1;");
@@ -746,7 +792,9 @@ public sealed class UEFieldPresenceTests
         source.Should().Contain("bool URecordsSaveLibraryMatches0(", Exactly.Times(2))
             .And.Contain("bool URecordsSaveLibraryMatches2(", Exactly.Once()).And.NotContain("LibraryMatches3(");
         InOrder(source, "bool URecordsSaveLibraryMatches0(", "Candidate);", "bool URecordsSaveLibraryMatches2(",
-            "TryGetExactField(CandidateObject, TEXT(\"children\"))", "URecordsSaveLibraryMatches0(CandidateObjectField1Item)",
+            "TryGetExactField(CandidateObject, TEXT(\"children\"))", "for (const auto& JsonFieldChildrenItem : JsonFieldChildren->AsArray())",
+            "const bool bJsonFieldChildrenItemMatchesSchema = URecordsSaveLibraryMatches0(JsonFieldChildrenItem);",
+            "if (!bJsonFieldChildrenItemMatchesSchema)", "return false;",
             "bool URecordsSaveLibraryMatches0(", "return Matches == 1;");
     }
 

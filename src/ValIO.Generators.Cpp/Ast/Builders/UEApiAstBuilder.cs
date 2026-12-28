@@ -150,6 +150,8 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             includes.Add(new(UETypeMapper.JsonValueHeader));
         if (_typeMapper.Rules.Header is { } rules)
             includes.Add(new(rules));
+        if (validation.UsesSharedDecoders)
+            includes.Add(new(_typeMapper.Rules.DecoderHeader));
         if (validation.UsesPattern)
         {
             includes.Add(new("Internationalization/Internationalization.h"));
@@ -159,7 +161,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
 
         var sections = new List<CppSourceSection>
         {
-            new("JSON schema alternatives", wrapInAnonymousNamespace: true, validation.Matchers),
+            new("Response decoders and schema alternatives", wrapInAnonymousNamespace: true, validation.Matchers),
             new("Operation Library", wrapInAnonymousNamespace: false, libraryMembers),
             new("Blueprint async actions", wrapInAnonymousNamespace: false, asyncMembers)
         };
@@ -197,12 +199,12 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     /// UE-макрос TEXT("...") — явная обёртка вызовом макроса: литерал String рендерится
     /// как обычная кавыченная строка, без платформенных обёрток рендера.
     /// </summary>
-    private static ExpressionNode UeText(string value) =>
+    private static CallExpressionNode UeText(string value) =>
         new CallExpressionNode(
             new IdentifierExpressionNode(new IdentifierNode("TEXT")),
             [new LiteralExpressionNode(value, LiteralKind.String)]);
 
-    private List<CppForwardDeclarationNode> BuildForwardDeclarations()
+    private static List<CppForwardDeclarationNode> BuildForwardDeclarations()
     {
         return new List<CppForwardDeclarationNode>
         {
@@ -212,7 +214,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         };
     }
 
-    private List<CppUsingAliasNode> BuildUsingAliases()
+    private static List<CppUsingAliasNode> BuildUsingAliases()
     {
         return new List<CppUsingAliasNode>
         {
@@ -331,8 +333,8 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         {
             helpers.Add(new UFunctionDeclarationNode(new("Validate"), DiagnosticType(),
                 parameters: [ParamsArgument(paramsTypeName)], isStatic: true));
-            helpers.Add(new UFunctionDeclarationNode(new("BuildValidated"), new SimpleTypeNode(new("FValIORequestBuilder")),
-                parameters: [ParamsArgument(paramsTypeName)], isStatic: true));
+            helpers.Add(new UFunctionDeclarationNode(new("SetRequestMetadata"),
+                parameters: [MetadataArgument()], isStatic: true));
         }
         return new UClassDeclarationNode(
             name: new IdentifierNode(className),
@@ -438,6 +440,16 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             isVirtual: true, isOverride: true, isConst: true,
             body: new BlockNode(new StatementNode[] { new ReturnStatementNode(clientNameAccess) })));
 
+        // The base can complete locally before the operation lambda runs, including cancellation before activation.
+        protectedMembers.Add(new UFunctionDeclarationNode(
+            name: new("GetLocalRequestMeta"),
+            returnType: new SimpleTypeNode(new("FValIORequestMeta")),
+            isVirtual: true, isOverride: true, isConst: true,
+            body: new BlockNode([
+                .. UEValidationAstBuilder.LocalRequestMeta(operation.MethodName, new CallExpressionNode(Id("GetRequestId"))),
+                new ReturnStatementNode(Id("Meta"))
+            ])));
+
         // public: State field
         var stateType = new GenericTypeNode(
             new IdentifierNode("FValIOAsyncState"),
@@ -489,10 +501,11 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         if (validates)
         {
             implementations.Add(new CppAsyncFactoryImplementationNode(new(libraryClassName), new("Validate"), DiagnosticType(),
-                [ParamsArgument(paramsTypeName)], new BlockNode([
+                [ParamsArgument(paramsTypeName)], UEConditionLocals.Rewrite(new BlockNode([
                     .. checks, new ReturnStatementNode(new LiteralExpressionNode(null, LiteralKind.Null))
-                ])));
-            implementations.Add(BuildCheckedBuilder(libraryClassName, paramsTypeName, operation));
+                ]))));
+            implementations.Add(new CppAsyncFactoryImplementationNode(new(libraryClassName), new("SetRequestMetadata"),
+                new SimpleTypeNode(new("void"), isPrimitive: true), [MetadataArgument()], new BlockNode(RequestMetadata(operation))));
         }
         implementations.Add(BuildBuildMethodImplementation(libraryClassName, pathMethodName, operation, ModelsByName, validates));
 
@@ -505,7 +518,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             parameters: SendParameters(paramsTypeName, false),
             body: new BlockNode([new ReturnStatementNode(new CallExpressionNode(Id("SendWithRequestId"),
                 [Id("Client"), Id("Params"), new CallExpressionNode(Id("FGuid")), new LiteralExpressionNode(null, LiteralKind.Null)]))])));
-        implementations.Add(BuildSendMethodImplementation(libraryClassName, resultTypeName, paramsTypeName, operation, validates));
+        implementations.Add(BuildSendMethodImplementation(libraryClassName, resultTypeName, paramsTypeName));
 
         return implementations;
     }
@@ -595,7 +608,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     /// <summary>Encodes exactly one raw wire value, leaving template separators intact.</summary>
     /// <param name="value">The unescaped scalar in its HTTP representation.</param>
     /// <returns>The runtime UTF-8 percent-encoding call.</returns>
-    private static ExpressionNode EncodeComponent(ExpressionNode value) => new CallExpressionNode(
+    private static CallExpressionNode EncodeComponent(ExpressionNode value) => new CallExpressionNode(
         new MemberAccessExpressionNode(Id("FValIOQueryStringBuilder"), new("EncodeComponent"), useScopeOperator: true), [value]);
 
     /// <summary>Maps a reflected enum to its declared wire literals before validation or HTTP encoding.</summary>
@@ -642,11 +655,16 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Uuid } => new CallExpressionNode(
                 new MemberAccessExpressionNode(value, new("ToString")),
                 [new MemberAccessExpressionNode(Id("EGuidFormats"), new("DigitsWithHyphens"), useScopeOperator: true)]),
-            IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.ByteArray } => new CallExpressionNode(
-                new MemberAccessExpressionNode(Id("FBase64"), new("Encode"), useScopeOperator: true), [value]),
+            IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.ByteArray } => EncodeBytes(value),
             _ => throw new NotSupportedException("Unreal requires a scalar HTTP parameter or form field. Use multipart for files.")
         };
     }
+
+    /// <summary>Encodes binary HTTP parameters for both wire validation and transmission.</summary>
+    /// <param name="value">The native byte array.</param>
+    /// <returns>The Base64 string that precedes location-specific escaping.</returns>
+    internal static ExpressionNode EncodeBytes(ExpressionNode value) => new CallExpressionNode(
+        new MemberAccessExpressionNode(Id("FBase64"), new("Encode"), useScopeOperator: true), [value]);
 
     /// <summary>Collects string representations in declaration order before joining or serializing an array.</summary>
     /// <param name="statements">The surrounding method statements.</param>
@@ -656,7 +674,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     /// <param name="encode">Whether route elements need encoding before the separator is inserted.</param>
     /// <returns>The local array reference.</returns>
     /// <exception cref="NotSupportedException">An array element is not a supported scalar.</exception>
-    private ExpressionNode CollectStrings(List<StatementNode> statements, IrArrayType array, ExpressionNode value,
+    private IdentifierExpressionNode CollectStrings(List<StatementNode> statements, IrArrayType array, ExpressionNode value,
         string localName, bool encode = false)
     {
         var items = Id(localName);
@@ -673,7 +691,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     /// <summary>Joins the elements of a simple-style OpenAPI parameter.</summary>
     /// <param name="items">The prepared string array.</param>
     /// <returns>A comma-separated string.</returns>
-    private static ExpressionNode Join(ExpressionNode items) => new CallExpressionNode(
+    private static CallExpressionNode Join(ExpressionNode items) => new CallExpressionNode(
         new MemberAccessExpressionNode(Id("FString"), new("Join"), useScopeOperator: true), [items, UeText(",")]);
 
     /// <summary>Builds the native result parser that delegates schema checks to this endpoint's validators.</summary>
@@ -707,7 +725,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
 
     /// <summary>Represents a nullable pointer to a static diagnostic string.</summary>
     /// <returns>The native type shared by the validator and its callers.</returns>
-    private static TypeNode DiagnosticType() => new CppQualifiedTypeNode(new SimpleTypeNode(new("TCHAR")), isConst: true, isPointer: true);
+    internal static TypeNode DiagnosticType() => new CppQualifiedTypeNode(new SimpleTypeNode(new("TCHAR")), isConst: true, isPointer: true);
 
     /// <summary>Maps the selected HTTP operation to the plugin's native verb.</summary>
     /// <param name="operation">The normalized operation contract.</param>
@@ -724,26 +742,41 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         return new MemberAccessExpressionNode(Id("EValIOHttpVerb"), new(name), useScopeOperator: true);
     }
 
-    /// <summary>Rejects invalid standalone builders before constructing a path or serializing their body.</summary>
-    /// <param name="library">The operation library name.</param>
-    /// <param name="paramsType">The operation's reflected input type.</param>
-    /// <param name="operation">The operation contract providing the verb.</param>
-    /// <returns>The checked Build entry point for native and Blueprint builder callers.</returns>
-    /// <exception cref="NotSupportedException">The plugin does not support this HTTP verb.</exception>
-    private static CppAsyncFactoryImplementationNode BuildCheckedBuilder(string library, string paramsType, IrOperation operation)
+    /// <summary>Passes both valid and rejected builders by reference to the shared metadata initializer.</summary>
+    /// <returns>The mutable builder parameter shared by the declaration and definition.</returns>
+    private static CppParameterNode MetadataArgument() =>
+        new(new("RequestBuilder"), new SimpleTypeNode(new("FValIORequestBuilder")), isReference: true);
+
+    /// <summary>Attaches only static operation labels to a builder, including when input validation failed.</summary>
+    /// <param name="operation">The contract whose original labels have already passed telemetry validation.</param>
+    /// <returns>The request name and optional trace operation, without any formatted path or supplied values.</returns>
+    private List<StatementNode> RequestMetadata(IrOperation operation)
     {
-        var requestBuilder = new SimpleTypeNode(new("FValIORequestBuilder"));
+        var metadata = new List<StatementNode> { InvokeBuilder("SetRequestName", UeText(operation.MethodName)) };
+        if (_options.EmitHttpTelemetry)
+            metadata.Add(InvokeBuilder("SetTraceOperation", UeText(operation.OriginalMethodName), UeText(operation.Path)));
+        return metadata;
+    }
+
+    /// <summary>Returns a rejected builder with the first diagnostic before formatting the path or serializing input.</summary>
+    /// <param name="operation">The operation contract providing the verb.</param>
+    /// <returns>The validation call and early return shared by standalone builders and client dispatch.</returns>
+    /// <exception cref="NotSupportedException">The plugin does not support this HTTP verb.</exception>
+    private static IReadOnlyList<StatementNode> BuildInputGuard(IrOperation operation)
+    {
         var invalid = new BlockNode([
-            new VariableDeclarationStatementNode(new("Invalid"), requestBuilder,
+            new VariableDeclarationStatementNode(new("Invalid"), new SimpleTypeNode(new("FValIORequestBuilder")),
                 new CallExpressionNode(Id("FValIORequestBuilder"), [HttpVerb(operation), new CallExpressionNode(Id("FString"))])),
-            new ExpressionStatementNode(new CallExpressionNode(new MemberAccessExpressionNode(Id("Invalid"), new("MarkInvalidRequest")))),
+            new ExpressionStatementNode(new CallExpressionNode(Id("SetRequestMetadata"), [Id("Invalid")])),
+            new ExpressionStatementNode(new CallExpressionNode(new MemberAccessExpressionNode(Id("Invalid"), new("MarkInvalidRequest")),
+                [Id("InputError")])),
             new ReturnStatementNode(Id("Invalid"))
         ]);
-        return new CppAsyncFactoryImplementationNode(new(library), new("Build"), requestBuilder, [ParamsArgument(paramsType)],
-            new BlockNode([
-                new IfStatementNode(new CallExpressionNode(Id("Validate"), [Id("Params")]), invalid),
-                new ReturnStatementNode(new CallExpressionNode(Id("BuildValidated"), [Id("Params")]))
-            ]));
+        return [
+            new VariableDeclarationStatementNode(new("InputError"), DiagnosticType(),
+                new CallExpressionNode(Id("Validate"), [Id("Params")])),
+            new IfStatementNode(Id("InputError"), invalid)
+        ];
     }
 
     /// <summary>Builds the HTTP request with original wire parameter names and the selected body codec.</summary>
@@ -751,7 +784,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     /// <param name="pathMethodName">The route formatter for the operation.</param>
     /// <param name="operation">The normalized HTTP contract.</param>
     /// <param name="modelLookup">The document's named models for form field lookup.</param>
-    /// <param name="validates">Whether callers have already run a separate validation helper.</param>
+    /// <param name="validates">Whether the operation has input constraints to check before using any arguments.</param>
     /// <returns>The fluent builder implementation exposed to native callers.</returns>
     /// <exception cref="NotSupportedException">The request uses an unsupported body or parameter serialization style.</exception>
     private CppAsyncFactoryImplementationNode BuildBuildMethodImplementation(
@@ -836,7 +869,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             var supplied = new List<StatementNode>();
             BuildRequestBody(supplied, body, field, modelLookup);
             List<StatementNode>? nullBody = null;
-            if (body.IsJson && UETypeMapper.IsNullable(body.Type))
+            if (IsJsonBody(body) && UETypeMapper.IsNullable(body.Type))
             {
                 nullBody = [InvokeBuilder("SetJsonBody", UeText("null"))];
                 if (body.ContentType is not (null or "application/json"))
@@ -846,32 +879,22 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                 UEValidationAstBuilder.Presence(field, body.Type, body.IsRequired), supplied, nullBody));
         }
 
-        var setRequestNameCall = new CallExpressionNode(
-            new MemberAccessExpressionNode(
-                new IdentifierExpressionNode(new IdentifierNode("RequestBuilder")),
-                new IdentifierNode("SetRequestName")),
-            new ExpressionNode[] { UeText(operation.MethodName) }.ToImmutableList());
-        statements.Add(new ExpressionStatementNode(setRequestNameCall));
-
-        if (_options.EmitHttpTelemetry)
-        {
-            // Both native Send and the Blueprint factory use this builder. Never pass the formatted Path.
-            statements.Add(new ExpressionStatementNode(new CallExpressionNode(
-                new MemberAccessExpressionNode(new IdentifierExpressionNode(new("RequestBuilder")), new("SetTraceOperation")),
-                [UeText(operation.OriginalMethodName), UeText(operation.Path)])));
-        }
+        if (validates)
+            statements.Add(new ExpressionStatementNode(new CallExpressionNode(Id("SetRequestMetadata"), [Id("RequestBuilder")])));
+        else
+            statements.AddRange(RequestMetadata(operation));
 
         statements.Add(new ReturnStatementNode(new IdentifierExpressionNode(new IdentifierNode("RequestBuilder"))));
 
+        if (validates)
+            statements.InsertRange(0, BuildInputGuard(operation));
+
         return new CppAsyncFactoryImplementationNode(
             className: new IdentifierNode(libraryClassName),
-            methodName: new IdentifierNode(validates ? "BuildValidated" : "Build"),
+            methodName: new IdentifierNode("Build"),
             returnType: new SimpleTypeNode(new IdentifierNode("FValIORequestBuilder")),
-            parameters: new[]
-            {
-                new CppParameterNode(new IdentifierNode("Params"), new SimpleTypeNode(new IdentifierNode(paramsTypeName)), isConst: true, isReference: true)
-            },
-            body: new BlockNode(statements.ToImmutableList()));
+            parameters: [ParamsArgument(paramsTypeName)],
+            body: UEConditionLocals.Rewrite(new BlockNode(statements.ToImmutableList())));
     }
 
     /// <summary>Appends one native request-builder call.</summary>
@@ -881,10 +904,10 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     private static ExpressionStatementNode InvokeBuilder(string method, params ExpressionNode[] arguments) =>
         new(new CallExpressionNode(new MemberAccessExpressionNode(Id("RequestBuilder"), new(method)), arguments));
 
-    /// <summary>Shares the core JSON media classification with the parameter header builder.</summary>
+    /// <summary>Uses the plugin's JSON media classification for both reflected fields and their wire codec.</summary>
     /// <param name="body">The selected request representation.</param>
     /// <returns>Whether the body accepts JSON values, including an explicit JSON null.</returns>
-    internal static bool IsJsonBody(IrRequestBody body) => body.IsJson;
+    internal static bool IsJsonBody(IrRequestBody body) => UETypeMapper.IsJsonMedia(body.ContentType);
 
     /// <summary>Writes the declared body using a compatible native serializer.</summary>
     /// <param name="statements">The build method statements.</param>
@@ -905,7 +928,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             return;
         }
 
-        if (body.IsJson)
+        if (IsJsonBody(body))
         {
             if (type is IrModelReference model && modelLookup.ContainsKey(model.ModelName))
             {
@@ -1029,15 +1052,18 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         return UeText(fallback);
     }
 
-    /// <summary>
-    /// Строит реализацию метода BuildRequestBuilder для OperationLibrary
-    /// </summary>
-    private CppAsyncFactoryImplementationNode BuildBuildRequestBuilderMethodImplementation(
+    /// <summary>Obtains the same validated builder for native dispatch and the Blueprint wrapper.</summary>
+    /// <returns>The local request builder initialized through the operation's public Build method.</returns>
+    private static VariableDeclarationStatementNode RequestBuilderFromParams() =>
+        new(new("RequestBuilder"), new SimpleTypeNode(new("FValIORequestBuilder")), new CallExpressionNode(Id("Build"), [Id("Params")]));
+
+    /// <summary>Wraps the checked native request builder for Blueprint callers.</summary>
+    /// <param name="libraryClassName">The operation library declaring the Blueprint factory.</param>
+    /// <param name="paramsTypeName">The operation's reflected request type.</param>
+    /// <returns>The factory preserving the builder's metadata and validation result.</returns>
+    private static CppAsyncFactoryImplementationNode BuildBuildRequestBuilderMethodImplementation(
         string libraryClassName, string paramsTypeName)
     {
-        var buildCall = new CallExpressionNode(
-            new IdentifierExpressionNode(new IdentifierNode("Build")),
-            new ExpressionNode[] { new IdentifierExpressionNode(new IdentifierNode("Params")) }.ToImmutableList());
         var fromCall = new CallExpressionNode(
             new MemberAccessExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode("UValIORequestBuilder")),
@@ -1047,10 +1073,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
 
         var statements = new List<StatementNode>
         {
-            new VariableDeclarationStatementNode(
-                new IdentifierNode("RequestBuilder"),
-                new SimpleTypeNode(new IdentifierNode("FValIORequestBuilder")),
-                buildCall),
+            RequestBuilderFromParams(),
             new VariableDeclarationStatementNode(
                 new IdentifierNode("BlueprintRequestBuilder"),
                 new CppQualifiedTypeNode(new SimpleTypeNode(new IdentifierNode("UValIORequestBuilder")), isPointer: true),
@@ -1062,11 +1085,8 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             className: new IdentifierNode(libraryClassName),
             methodName: new IdentifierNode("BuildRequestBuilder"),
             returnType: new CppQualifiedTypeNode(new SimpleTypeNode(new IdentifierNode("UValIORequestBuilder")), isPointer: true),
-            parameters: new[]
-            {
-                new CppParameterNode(new IdentifierNode("Params"), new SimpleTypeNode(new IdentifierNode(paramsTypeName)), isConst: true, isReference: true)
-            },
-            body: new BlockNode(statements.ToImmutableList()));
+            parameters: [ParamsArgument(paramsTypeName)],
+            body: UEConditionLocals.Rewrite(new BlockNode(statements.ToImmutableList())));
     }
 
     /// <summary>Shares the exact parameter types between send declarations and definitions.</summary>
@@ -1074,7 +1094,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     /// <param name="withRequestId">Whether the caller can supply a cancellation identifier.</param>
     /// <param name="declaration">Whether the default observer belongs in this header declaration.</param>
     /// <returns>The ordered native function parameters.</returns>
-    private static IReadOnlyList<CppParameterNode> SendParameters(string paramsTypeName, bool withRequestId, bool declaration = false)
+    private static List<CppParameterNode> SendParameters(string paramsTypeName, bool withRequestId, bool declaration = false)
     {
         var parameters = new List<CppParameterNode>
         {
@@ -1091,20 +1111,14 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         return parameters;
     }
 
-    /// <summary>Validates supplied arguments and serialized JSON before dispatching an HTTP call.</summary>
+    /// <summary>Dispatches every built request through the client, including rejected input and serialization failures.</summary>
     /// <param name="libraryClassName">The operation library declaring Send.</param>
     /// <param name="resultTypeName">The result carried by the returned future.</param>
     /// <param name="paramsTypeName">The public request parameters.</param>
-    /// <param name="operation">The normalized contract with input constraints.</param>
-    /// <param name="validates">Whether the operation has schema constraints requiring validation before dispatch.</param>
     /// <returns>The asynchronous method implementation shared by native and Blueprint callers.</returns>
-    private CppAsyncFactoryImplementationNode BuildSendMethodImplementation(
-        string libraryClassName, string resultTypeName, string paramsTypeName, IrOperation operation, bool validates)
+    private static CppAsyncFactoryImplementationNode BuildSendMethodImplementation(
+        string libraryClassName, string resultTypeName, string paramsTypeName)
     {
-        var buildCall = new CallExpressionNode(
-            Id(validates ? "BuildValidated" : "Build"),
-            new ExpressionNode[] { new IdentifierExpressionNode(new IdentifierNode("Params")) }.ToImmutableList());
-
         var requestBuilderBuildCall = new CallExpressionNode(
             new MemberAccessExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode("RequestBuilder")),
@@ -1133,31 +1147,15 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                 new IdentifierNode("Next")),
             new ExpressionNode[] { parseRef }.ToImmutableList());
 
-        var statements = new List<StatementNode>();
-        if (validates)
+        var statements = new List<StatementNode>
         {
-            statements.Add(new VariableDeclarationStatementNode(new("InputError"), DiagnosticType(),
-                new CallExpressionNode(Id("Validate"), [Id("Params")])));
-            statements.Add(UEValidationAstBuilder.ArgumentCheck(resultTypeName));
-        }
-        statements.Add(new VariableDeclarationStatementNode(
-            new IdentifierNode("RequestBuilder"), new SimpleTypeNode(new IdentifierNode("FValIORequestBuilder")), buildCall));
-        statements.Add(new VariableDeclarationStatementNode(
-            new IdentifierNode("Request"), new SimpleTypeNode(new IdentifierNode("FValIORequest")), requestBuilderBuildCall));
+            RequestBuilderFromParams(),
+            new VariableDeclarationStatementNode(new("Request"), new SimpleTypeNode(new("FValIORequest")), requestBuilderBuildCall)
+        };
         statements.Add(new IfStatementNode(
             new CallExpressionNode(new MemberAccessExpressionNode(Id("RequestId"), new("IsValid"))),
             new BlockNode([new ExpressionStatementNode(new BinaryExpressionNode(
                 BuildExpressionFromPath("Request.Meta.RequestId"), BinaryOperator.Assign, Id("RequestId"), isAssignment: true))])));
-        if (operation.RequestBody is { IsJson: true } body)
-        {
-            var check = UEValidationAstBuilder.SerializationCheck(resultTypeName);
-            if (body.IsRequired && !UETypeMapper.IsOptional(body.Type))
-                statements.Add(check);
-            else
-                statements.Add(new IfStatementNode(new BinaryExpressionNode(BuildExpressionFromPath("Request.ContentType"),
-                    BinaryOperator.NotEqual, new MemberAccessExpressionNode(Id("EValIOContentType"), new("None"), useScopeOperator: true)),
-                    new BlockNode([check])));
-        }
         statements.Add(new ExpressionStatementNode(new BinaryExpressionNode(
             BuildExpressionFromPath("Request.StateObserver"), BinaryOperator.Assign,
             new CallExpressionNode(Id("MoveTemp"), [Id("Observer")]), isAssignment: true)));
@@ -1178,10 +1176,10 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             methodName: new("SendWithRequestId"),
             returnType: new GenericTypeNode(new("TFuture"), [new SimpleTypeNode(new(resultTypeName))]),
             parameters: SendParameters(paramsTypeName, true),
-            body: new BlockNode(statements.ToImmutableList()));
+            body: UEConditionLocals.Rewrite(new BlockNode(statements.ToImmutableList())));
     }
 
-    /// <summary>Builds a typed result, retaining failed payload decoding on its response copy.</summary>
+    /// <summary>Copies the client diagnostic into the typed result before validating any completed HTTP response.</summary>
     /// <param name="operation">The operation whose declared status codes determine body requirements.</param>
     /// <param name="validation">The shared JSON branch validators.</param>
     /// <returns>The parse function used by the operation library.</returns>
@@ -1218,16 +1216,27 @@ public sealed class UEApiAstBuilder : AstBuilderBase
                 new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)),
                 isAssignment: true)));
 
-        if (operation.Responses.Any(response => response.Headers.Count != 0) &&
-            ResponseCases(operation.Responses, validation.ReadHeaders) is { } headers)
-        {
-            var completed = new BinaryExpressionNode(new CallExpressionNode(new MemberAccessExpressionNode(Id("Response"),
-                new("IsSuccess"))), BinaryOperator.LogicalOr, new BinaryExpressionNode(
-                new CallExpressionNode(new MemberAccessExpressionNode(Id("Response"), new("GetErrorType"))),
-                BinaryOperator.Equal, new MemberAccessExpressionNode(Id("EValIOErrorType"), new("HttpError"), useScopeOperator: true)));
-            statements.Add(new IfStatementNode(completed, headers));
-        }
+        statements.Add(new ExpressionStatementNode(new BinaryExpressionNode(
+            BuildExpressionFromPath("Out.ValidationError"), BinaryOperator.Assign,
+            BuildExpressionFromPath("Response.ValidationError"), isAssignment: true)));
+
         var head = string.Equals(operation.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase);
+        var headers = validation.ReadHeaders(operation.Responses, head);
+        var errors = UEResultAstBuilder.GetNonSuccessResponses(operation);
+        var success = Id("bIsResponseSuccess");
+        var httpError = Id("bHasHttpError");
+        var boolean = new CppQualifiedTypeNode(new SimpleTypeNode(new("bool"), isPrimitive: true), isConst: true);
+        if (operation.Responses.Count != 0)
+            statements.Add(new VariableDeclarationStatementNode(success.Identifier, boolean,
+                new CallExpressionNode(new MemberAccessExpressionNode(Id("Response"), new("IsSuccess")))));
+        if (headers.Statements.Count != 0 || !head && errors.Count != 0)
+            statements.Add(new VariableDeclarationStatementNode(httpError.Identifier, boolean, new BinaryExpressionNode(
+                new CallExpressionNode(new MemberAccessExpressionNode(Id("Response"), new("GetErrorType"))),
+                BinaryOperator.Equal, new MemberAccessExpressionNode(Id("EValIOErrorType"), new("HttpError"), useScopeOperator: true))));
+        if (headers.Statements.Count != 0)
+            statements.Add(new IfStatementNode(new BinaryExpressionNode(success, BinaryOperator.LogicalOr, httpError), headers));
+
+        if (!head) validation.PlanDecoders(operation.Responses);
         if (operation.Responses.Count != 0)
         {
             // A successful transport cannot supply a typed result for an undocumented status.
@@ -1236,28 +1245,20 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             var accepted = operation.Responses.Where(r => r.StatusCode.StartsWith('2') ||
                 !range && r.StatusCode == "default").ToArray();
             var fallback = range ? null : UEValidationAstBuilder.ReadFailure("response.unexpected_status");
-            var decode = ResponseCases(accepted, response => head || response.Type is null
+            var decode = ResponseCases(accepted, response => head || response.Type is null && response.MediaTypes.All(m => m.Type is null)
                 ? new BlockNode([new ReturnStatementNode(Id("Out"))])
-                : validation.ReadBody(response, _resultBuilder.ResponseField(operation, response)), fallback);
+                : validation.ReadBody(response, _resultBuilder.ResponseField(operation, response), success: true), fallback);
             if (decode is not null)
-                statements.Add(new IfStatementNode(new CallExpressionNode(new MemberAccessExpressionNode(
-                    Id("Response"), new("IsSuccess"))), decode));
+                statements.Add(new IfStatementNode(success, decode));
         }
-        if (!head && ResponseCases(UEResultAstBuilder.GetNonSuccessResponses(operation),
+
+        if (!head && ResponseCases(errors,
             response => validation.ReadBody(response, _naming.ResultBodyFieldName(response.StatusCode))) is { } nonSuccessChain)
-        {
-            var status = new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode(ResponseParamName)),
-                new IdentifierNode("StatusCode"));
-            var received = new BinaryExpressionNode(
-                new CallExpressionNode(new MemberAccessExpressionNode(Id("Response"), new("GetErrorType"))),
-                BinaryOperator.Equal, new MemberAccessExpressionNode(Id("EValIOErrorType"), new("HttpError"), useScopeOperator: true));
-            statements.Add(new IfStatementNode(new BinaryExpressionNode(status, BinaryOperator.GreaterThanOrEqual,
-                new LiteralExpressionNode(300, LiteralKind.Number)), new BlockNode([new IfStatementNode(received, nonSuccessChain)])));
-        }
+            statements.Add(new IfStatementNode(httpError, nonSuccessChain));
 
         statements.Add(new ReturnStatementNode(new IdentifierExpressionNode(new IdentifierNode("Out"))));
 
-        var body = new BlockNode(statements.ToImmutableList());
+        var body = UEConditionLocals.Rewrite(new BlockNode(statements));
         return new CppParseFunctionNode(
             name: new IdentifierNode(parseName),
             returnType: new SimpleTypeNode(new IdentifierNode(resultTypeName)),
@@ -1322,7 +1323,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             {
                 new CppParameterNode(new IdentifierNode("Result"), new SimpleTypeNode(new IdentifierNode(resultTypeName)), isConst: true, isReference: true)
             },
-            body: new BlockNode(completeStatements.ToImmutableList())));
+            body: UEConditionLocals.Rewrite(new BlockNode(completeStatements.ToImmutableList()))));
 
         var libraryClassName = _naming.OperationLibraryClassName(clientName, operation.MethodName);
         var rawCall = new CallExpressionNode(
@@ -1366,7 +1367,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
 
     // ===== Helper methods =====
 
-    /// <summary>Dispatches header or body checks to exact codes before a range or default schema.</summary>
+    /// <summary>Dispatches exact statuses before ranges and defaults. Each matched branch ends the parse.</summary>
     /// <param name="responses">The response declarations applicable to this phase.</param>
     /// <param name="read">Builds the checks for one matching status.</param>
     /// <param name="fallback">The action for a status outside all declared cases, unless a default schema applies.</param>
@@ -1374,18 +1375,15 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     private static BlockNode? ResponseCases(IReadOnlyList<IrResponse> responses, Func<IrResponse, BlockNode> read,
         BlockNode? fallback = null)
     {
-        var chain = fallback;
-        var status = new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Response")),
-            new IdentifierNode("StatusCode"));
+        var cases = new List<StatementNode>();
+        var status = new MemberAccessExpressionNode(Id("Response"), new("StatusCode"));
         foreach (var response in responses.OrderByDescending(r => r.StatusCode == "default" ? 2 :
                      r.StatusCode.EndsWith("XX", StringComparison.OrdinalIgnoreCase) ? 1 : 0))
         {
             var body = read(response);
-            if (body.Statements.Count == 0 && chain is null)
-                continue;
             if (response.StatusCode == "default")
             {
-                chain = body;
+                fallback = body;
                 continue;
             }
 
@@ -1399,12 +1397,16 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             if (!int.TryParse(text, out var expected))
                 continue;
             var condition = new BinaryExpressionNode(code, BinaryOperator.Equal, new LiteralExpressionNode(expected, LiteralKind.Number));
-            chain = new BlockNode([new IfStatementNode(condition, body, chain)]);
+            if (body.Statements.Count == 0 || body.Statements[^1] is not ReturnStatementNode)
+                body = new BlockNode([.. body.Statements, new ReturnStatementNode(Id("Out"))]);
+            cases.Add(new IfStatementNode(condition, body));
         }
-        return chain;
+        cases.Reverse();
+        if (fallback is not null) cases.AddRange(fallback.Statements);
+        return cases.Count == 0 ? null : new BlockNode(cases);
     }
 
-    private bool HasMultipleParamGroups(IrOperation operation)
+    private static bool HasMultipleParamGroups(IrOperation operation)
     {
         var count = 0;
         if (operation.PathParameters.Count > 0) count++;

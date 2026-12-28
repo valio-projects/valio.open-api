@@ -72,11 +72,13 @@ public sealed class UERequestWireTests
         source.Should().Contain("return SendWithRequestId(Client, Params, FGuid(), nullptr);")
             .And.Contain("SendWithRequestId(Client, State.Params, this->GetRequestId(), &this->GetCancelHandle(), this->GetStateObserver())")
             .And.Contain("Request.StateObserver = MoveTemp(Observer);").And.NotContain("FValIOStateObserver Observer = {}")
-            .And.Contain("if (RequestId.IsValid())").And.Contain("Request.Meta.RequestId = RequestId;")
+            .And.Contain("const bool bIsRequestIdValid = RequestId.IsValid();", Exactly.Once())
+            .And.NotContain("FGuid::NewGuid()")
+            .And.Contain("if (bIsRequestIdValid)").And.Contain("Request.Meta.RequestId = RequestId;")
             .And.Contain("OutCancel ? Client->SendCancellable(MoveTemp(Request), *OutCancel) : Client->Send(Request)")
-            .And.Contain("Meta.RequestId = RequestId;")
-            .And.Contain("Invalid.Response = FValIOResponse::LocalFailure(Meta, EValIOErrorType::InvalidRequest)")
-            .And.Contain("Invalid.Response = FValIOResponse::LocalFailure(Request.Meta, EValIOErrorType::SerializationError)")
+            .And.Contain("SetRequestMetadata(Invalid);").And.Contain("Invalid.MarkInvalidRequest(InputError);")
+            .And.Contain("SetRequestMetadata(RequestBuilder);").And.Contain("Out.ValidationError = Response.ValidationError;")
+            .And.NotContain("FValIOResponse::LocalFailure(").And.NotContain("MakeFulfilledPromise")
             .And.NotContain("SetReadyToDestroy()");
     }
 
@@ -104,9 +106,9 @@ public sealed class UERequestWireTests
             .And.Contain("request.header.X-Notes[].carriage_return").And.Contain("request.header.X-Notes[].line_feed");
     }
 
-    /// <summary>Ensures reflected scalar, array and map JSON payloads avoid the UStruct-only codec.</summary>
+    /// <summary>Checks reflected JSON property serialization and delegates the resulting request to the client.</summary>
     [Test]
-    public void JsonValuesUseReflectedPropertyAndReportEmptySerialization()
+    public void JsonValuesUseReflectedPropertiesAndDelegateSerializationFailuresToTheClient()
     {
         foreach (var type in new IrType[] { Text, new IrArrayType { ElementType = Uuid },
                      new IrDictionaryType { KeyType = Text, ValueType = Text }, new IrModelReference { ModelName = "Mode" } })
@@ -114,7 +116,9 @@ public sealed class UERequestWireTests
             var source = Render("/assets", body: type, contentType: "application/vnd.assets+json").Source;
             source.Should().Contain("SetJsonBodyFromProperty(FindFProperty<FProperty>(Params.StaticStruct(), TEXT(\"Body\")), &Params.Body)")
                 .And.Contain("SetContentType(TEXT(\"application/vnd.assets+json\"))")
-                .And.Contain("request.body.serialization").And.NotContain("SetJsonBodyFromStruct");
+                .And.Contain("Request = RequestBuilder.Build();").And.Contain("ResponseFuture.Next(&Parse)")
+                .And.Contain("Out.ValidationError = Response.ValidationError;")
+                .And.NotContain("Request.BodyBytes.IsEmpty()").And.NotContain("SetJsonBodyFromStruct");
         }
         Render("/assets", body: new IrModelReference { ModelName = "Upload" }).Source.Should()
             .Contain("SetJsonBodyFromStruct<FUpload>(Params.Body)");

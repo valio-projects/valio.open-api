@@ -79,6 +79,10 @@ public sealed class CppGenerationOptions
     /// <value>Validated canonical UUID strings by default.</value>
     public CppUuidBackend UuidBackend { get; set; } = CppUuidBackend.String;
 
+    /// <summary>Exports a single set of native and Blueprint rules for each distinct scalar response header.</summary>
+    /// <value>False preserves existing per-operation getter names. Validation always shares equivalent reads.</value>
+    public bool ShareResponseHeaderRules { get; set; }
+
     /// <summary>Attaches static operation and route labels to requests built for the Unreal HTTP runtime.</summary>
     /// <value>False by default so clients can continue to use runtimes without the telemetry hook.</value>
     public bool EmitHttpTelemetry { get; set; }

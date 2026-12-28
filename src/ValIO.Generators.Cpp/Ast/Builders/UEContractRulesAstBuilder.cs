@@ -43,6 +43,7 @@ internal sealed class UEContractRulesAstBuilder(UETypeMapper mapper, UENamingCon
     internal IReadOnlyDictionary<string, AstNode> Build()
     {
         var files = new Dictionary<string, AstNode>(StringComparer.Ordinal);
+        if (Rules.SharedModels.Count != 0 || Rules.HeaderReaders.Count != 0) AddDecoders(files);
         if (Rules.Header is not { } header)
             return files;
 
@@ -91,6 +92,53 @@ internal sealed class UEContractRulesAstBuilder(UETypeMapper mapper, UENamingCon
         return files;
     }
 
+    /// <summary>Compiles each cross-operation DTO decoder once, outside reflected classes and public headers.</summary>
+    /// <param name="files">The generated sources indexed by their module-relative paths.</param>
+    private void AddDecoders(Dictionary<string, AstNode> files)
+    {
+        var stem = Rules.Stem + "Decoders";
+        var validation = new UEValidationAstBuilder(mapper, naming, stem);
+        var declarations = new List<AstNode>();
+        var definitions = new List<AstNode>();
+        var forwards = new List<CppForwardDeclarationNode>
+        {
+            new(CppForwardDeclarationKind.Struct, new IdentifierNode("FValIOResponse"))
+        };
+        var includes = new List<CppIncludeDirectiveNode>
+        {
+            new(Rules.DecoderHeader), new(options.ValIOResponseIncludePath),
+            new("Serialization/ValIOJsonSerializer.h"), new("Serialization/ValIOTemporal.h"),
+            new("Dom/JsonObject.h"), new("Dom/JsonValue.h"), new("Misc/Guid.h")
+        };
+        if (Rules.Header is { } header) includes.Add(new(header));
+        foreach (var (name, headerContract) in Rules.HeaderReaders)
+        {
+            var function = validation.BuildHeaderReader(name, headerContract);
+            declarations.Add(new CppFreeFunctionNode(function.Name, function.ReturnType, function.Parameters, isDeclarationOnly: true));
+            definitions.Add(function);
+        }
+        foreach (var (name, reference) in Rules.SharedModels)
+        {
+            var model = mapper.DocumentContext.ModelsByName[name];
+            var function = validation.BuildDecoder(Rules.Decoder(name), model, mapper.MapType(reference), null);
+            forwards.Add(new(CppForwardDeclarationKind.Struct, new IdentifierNode(naming.StructName(name))));
+            includes.Add(new(naming.ModelIncludePath(reference.OriginalModelName)));
+            declarations.Add(new CppFreeFunctionNode(function.Name, function.ReturnType, function.Parameters, isDeclarationOnly: true));
+            definitions.Add(function);
+        }
+
+        if (validation.UsesPattern)
+        {
+            includes.Add(new("Internationalization/Internationalization.h"));
+            includes.Add(new("Internationalization/Regex.h"));
+        }
+        files.Add("Private/" + Rules.DecoderHeader, new CppHeaderFileNode(stem + ".h",
+            includes: [new("CoreMinimal.h")], forwardDeclarations: forwards, declarations: declarations));
+        files.Add($"Private/Rules/{stem}.cpp", new CppSourceFileNode(stem + ".cpp", includes: includes,
+            sections: [new("Schema alternatives", wrapInAnonymousNamespace: true, validation.Matchers),
+                new("Shared response decoders", wrapInAnonymousNamespace: false, definitions)]));
+    }
+
     /// <summary>Exposes a typed output pin for a native default, or its full JSON value for nested or nullable data.</summary>
     /// <param name="field">The named field whose default is available.</param>
     /// <param name="constants">The constants emitted by the native header.</param>
@@ -99,7 +147,7 @@ internal sealed class UEContractRulesAstBuilder(UETypeMapper mapper, UENamingCon
     /// <param name="declarations">Reflected method declarations.</param>
     /// <param name="definitions">Definitions in the generated implementation file.</param>
     private void AddDefaultGetter(UEContractField field, IReadOnlyList<Constant> constants, IdentifierNode className,
-        IdentifierNode rulesGetter, ICollection<AstNode> declarations, ICollection<AstNode> definitions)
+        IdentifierNode rulesGetter, List<AstNode> declarations, List<AstNode> definitions)
     {
         var method = new IdentifierNode("Get" + field.Symbol + "DefaultValue");
         var specifiers = new UFunctionSpecifiers
@@ -169,7 +217,7 @@ internal sealed class UEContractRulesAstBuilder(UETypeMapper mapper, UENamingCon
     /// <param name="field">The selected annotation group.</param>
     /// <param name="dependencies">Native enum headers used by typed default expressions.</param>
     /// <returns>Only annotations actually present in the schema, plus field identity and presence flags.</returns>
-    private IEnumerable<Constant> Constants(UEContractField field, ISet<string> dependencies)
+    private IEnumerable<Constant> Constants(UEContractField field, SortedSet<string> dependencies)
     {
         var rules = field.Constraints;
         yield return new Constant("Name", Text(field.WireName), Property: "Name");

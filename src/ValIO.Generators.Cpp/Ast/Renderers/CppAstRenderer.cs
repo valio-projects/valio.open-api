@@ -22,6 +22,9 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
     private int _indentLevel;
     private const string IndentChar = "\t";
 
+    /// <summary>Applies Unreal brace placement to the activation callback without changing standalone C++ lambdas.</summary>
+    private bool _inAsyncActivation;
+
     public string Render(AstNode node)
     {
         _indentLevel = 0;
@@ -146,7 +149,7 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
     {
         var sb = new StringBuilder();
         if (node.Documentation != null)
-            sb.AppendLine(RenderDoxygenComment(node.Documentation.Text));
+            sb.AppendLine(RenderDoxygenComment(node.Documentation.Text, unreal: true));
         sb.AppendLine(RenderUStructMacro(node.Specifiers));
         var baseStr = node.BaseStruct != null ? $" : public {node.BaseStruct.Name}" : "";
         sb.AppendLine($"struct {node.Name.Name}{baseStr}");
@@ -160,7 +163,7 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
             {
                 var typeStr = RenderType(skipped.Type);
                 var text = $"{typeStr} {skipped.PropertyName} — not supported: {skipped.Reason}";
-                sb.AppendLine($"{Indent()}{RenderDoxygenComment(text)}");
+                sb.AppendLine($"{Indent()}{RenderDoxygenComment(text, unreal: true)}");
             }
         }
         if (node.Fields.Count > 0) sb.AppendLine();
@@ -177,11 +180,12 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         return sb.ToString();
     }
 
+    /// <inheritdoc />
     public override string VisitUPropertyField(UPropertyFieldNode node)
     {
         var sb = new StringBuilder();
         if (node.Documentation != null)
-            sb.AppendLine($"{Indent()}{RenderDoxygenComment(node.Documentation.Text)}");
+            sb.AppendLine($"{Indent()}{RenderDoxygenComment(node.Documentation.Text, unreal: true)}");
         if (!node.SkipUProperty)
             sb.AppendLine($"{Indent()}{RenderUPropertyMacro(node.Specifiers)}");
         var typeStr = RenderType(node.Type);
@@ -191,11 +195,12 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         return sb.ToString();
     }
 
+    /// <inheritdoc />
     public override string VisitUClass(UClassDeclarationNode node)
     {
         var sb = new StringBuilder();
         if (node.Documentation != null)
-            sb.AppendLine(RenderDoxygenComment(node.Documentation.Text));
+            sb.AppendLine(RenderDoxygenComment(node.Documentation.Text, unreal: true));
         sb.AppendLine(RenderUClassMacro(node.Specifiers));
         var apiStr = !string.IsNullOrEmpty(node.ApiMacro) ? $"{node.ApiMacro} " : "";
         var basesStr = node.BaseTypes.Count > 0
@@ -208,6 +213,7 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         _indentLevel--;
         if (node.PublicMembers.Count > 0)
         {
+            sb.AppendLine();
             sb.AppendLine("public:");
             _indentLevel++;
             foreach (var member in node.PublicMembers)
@@ -216,7 +222,7 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         }
         if (node.ProtectedMembers.Count > 0)
         {
-            sb.AppendLine();
+            if (node.PublicMembers.Count == 0) sb.AppendLine();
             sb.AppendLine("protected:");
             _indentLevel++;
             foreach (var member in node.ProtectedMembers)
@@ -228,11 +234,12 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         return sb.ToString();
     }
 
+    /// <inheritdoc />
     public override string VisitUFunction(UFunctionDeclarationNode node)
     {
         var sb = new StringBuilder();
         if (node.Documentation != null)
-            sb.AppendLine($"{Indent()}{RenderDoxygenComment(node.Documentation.Text)}");
+            sb.AppendLine($"{Indent()}{RenderDoxygenComment(node.Documentation.Text, unreal: true)}");
         if (node.Specifiers.BlueprintCallable || node.Specifiers.BlueprintPure)
             sb.AppendLine($"{Indent()}{RenderUFunctionMacro(node.Specifiers)}");
         var modifiers = new List<string>();
@@ -244,7 +251,7 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         var mods = modifiers.Count > 0 ? string.Join(" ", modifiers) + " " : "";
         if (node.Body != null)
         {
-            sb.Append($"{Indent()}{mods}{returnStr} {node.Name.Name}({paramsStr}){suffix} ");
+            sb.AppendLine($"{Indent()}{mods}{returnStr} {node.Name.Name}({paramsStr}){suffix}");
             sb.Append(Visit(node.Body));
         }
         else
@@ -255,12 +262,13 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         return sb.ToString();
     }
 
+    /// <inheritdoc />
     public override string VisitUDelegate(UDelegateDeclarationNode node)
     {
         var macroSuffix = node.GetMacroParamSuffix();
         var paramsStr = string.Join(", ", node.Parameters.Select(p => $"{RenderType(p.Type)}, {p.Name.Name}"));
         var args = node.Parameters.Count > 0 ? $"{node.DelegateName.Name}, {paramsStr}" : node.DelegateName.Name;
-        return $"DECLARE_DYNAMIC_MULTICAST_DELEGATE{macroSuffix}({args});\n";
+        return $"DECLARE_DYNAMIC_MULTICAST_DELEGATE{macroSuffix}({args});{Environment.NewLine}{Environment.NewLine}";
     }
 
     /// <inheritdoc />
@@ -268,7 +276,7 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
     {
         var sb = new StringBuilder();
         if (node.Documentation != null)
-            sb.AppendLine(RenderDoxygenComment(node.Documentation.Text));
+            sb.AppendLine(RenderDoxygenComment(node.Documentation.Text, unreal: true));
         var enumParts = new List<string> { "BlueprintType" };
         if (!string.IsNullOrEmpty(node.Category)) enumParts.Add($"Category = \"{node.Category}\"");
         sb.AppendLine($"UENUM({string.Join(", ", enumParts)})");
@@ -395,29 +403,37 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         return sb.ToString();
     }
 
+    /// <inheritdoc />
     public override string VisitCppAsyncActivateImplementation(CppAsyncActivateImplementationNode node)
     {
-        var sb = new StringBuilder();
-        sb.AppendLine($"void {node.ClassName.Name}::Activate()");
-        sb.Append(Visit(node.Body));
-        return sb.ToString();
+        _inAsyncActivation = true;
+        try
+        {
+            return $"void {node.ClassName.Name}::Activate(){Environment.NewLine}{Visit(node.Body)}";
+        }
+        finally
+        {
+            _inAsyncActivation = false;
+        }
     }
 
+    /// <inheritdoc />
     public override string VisitCppLambdaExpression(CppLambdaExpressionNode node)
     {
-        var sb = new StringBuilder();
-        var captures = node.Captures.Count > 0 ? string.Join(", ", node.Captures.Select(Visit)) : "";
-        sb.Append($"[{captures}]");
+        var captures = string.Join(", ", node.Captures.Select(Visit));
         var pars = string.Join(", ", node.Parameters.Select(RenderParameterInline));
-        sb.Append($"({pars}) ");
-        sb.Append(Visit(node.Body));
-        return sb.ToString();
+        var signature = $"[{captures}]({pars})";
+        var body = Visit(node.Body);
+        return _inAsyncActivation
+            ? $"{signature}{Environment.NewLine}{body.TrimEnd('\r', '\n')}"
+            : $"{signature} {body}";
     }
 
     // ===================================================================
     // Block & Statements (C++ rendering)
     // ===================================================================
 
+    /// <inheritdoc />
     public override string VisitBlock(BlockNode node)
     {
         var sb = new StringBuilder();
@@ -428,7 +444,7 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
             var rendered = Visit(stmt);
             if (!string.IsNullOrEmpty(rendered))
             {
-                if (rendered.Contains('\n'))
+                if (rendered.Contains('\n') && !(_inAsyncActivation && stmt is ExpressionStatementNode))
                     sb.Append(rendered);
                 else
                     sb.AppendLine($"{Indent()}{rendered}");
@@ -466,7 +482,8 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         var chain = new List<(string Member, IReadOnlyList<ExpressionNode> Args)>();
         if (!TryCollectChain(expr, chain, out var head) || head == null)
             return null;
-        if (chain.Count == 0)
+        // Keep simple accessor measurements such as Value->AsArray().Num() intact.
+        if (chain.Count == 0 || chain is [("Num" or "IsEmpty" or "IsValid" or "IsSet", { Count: 0 })])
             return null;
 
         var sb = new StringBuilder();
@@ -495,6 +512,9 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
 
         if (mac.Object is CallExpressionNode inner)
         {
+            // The fluent layout only renders a dot and a plain member name.
+            if (mac.UseArrowOperator || mac.UseScopeOperator || call.TypeArguments.Count > 0 || call.GenericTypeArgument is not null)
+                return false;
             if (!TryCollectChain(inner, chain, out head))
                 return false;
             chain.Add((mac.Member.Name, call.Arguments));
@@ -959,18 +979,26 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
 
     /// <summary>Renders schema prose without allowing it to terminate the generated comment.</summary>
     /// <param name="text">The Doxygen documentation text.</param>
+    /// <param name="unreal">Whether the Unreal declaration supplies the opening indentation and example markup.</param>
     /// <returns>The escaped C++ documentation comment.</returns>
-    private string RenderDoxygenComment(string text)
+    private string RenderDoxygenComment(string text, bool unreal = false)
     {
         text = text.Replace("*/", "* /", StringComparison.Ordinal);
+        if (unreal) text = text.TrimEnd();
         if (text.Contains('\n'))
         {
-            var lines = text.Split('\n');
+            var indent = Indent();
             var sb = new StringBuilder();
-            sb.AppendLine($"{Indent()}/**");
-            foreach (var line in lines)
-                sb.AppendLine($"{Indent()} * {line.TrimEnd()}");
-            sb.Append($"{Indent()} */");
+            sb.AppendLine(unreal ? "/**" : $"{indent}/**");
+            var example = false;
+            foreach (var raw in text.Split('\n'))
+            {
+                var line = raw.TrimEnd();
+                if (unreal && line is "@code" or "@endcode") example = line == "@code";
+                if (example && line.StartsWith("// ", StringComparison.Ordinal)) line = line[3..];
+                sb.AppendLine(unreal && line.Length == 0 ? $"{indent} *" : $"{indent} * {line}");
+            }
+            sb.Append($"{indent} */");
             return sb.ToString();
         }
         return $"/** {text} */";

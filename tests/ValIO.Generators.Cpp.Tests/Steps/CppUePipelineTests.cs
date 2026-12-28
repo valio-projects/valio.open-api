@@ -134,11 +134,15 @@ public class CppUePipelineTests
         files[prefix + "Result.h"].Should().Contain("return Response.IsSuccess();")
             .And.Contain("FString ValidationError;");
         files["Private/Endpoints/GetOrderById.cpp"].Should()
-            .Contain("Response.StatusCode == 204")
+            .Contain("const bool bIsResponseSuccess = Response.IsSuccess();")
+            .And.Contain("if (bIsResponseSuccess)")
+            .And.Contain("Response.StatusCode == 204")
             .And.Contain("FValIOJsonSerializer::TryGetExactField(JsonObject, TEXT(\"buildingId\"))")
-            .And.Contain("response.SuccessBody.buildingId.missing")
-            .And.Contain("FValIOJsonSerializer::JsonObjectToStruct(JsonObject, FBuildingModel::StaticStruct(), &DecodedBody)")
-            .And.Contain("Out.Response.MarkDeserializationError();");
+            .And.Contain("return ValIO::RejectResponse(Out, TEXT(\"response.SuccessBody.buildingId.missing\"));")
+            .And.Contain("const bool bJsonObjectConverted = FValIOJsonSerializer::JsonObjectToStruct(JsonObject, FBuildingModel::StaticStruct(), &DecodedBody);")
+            .And.Contain("if (!bJsonObjectConverted)")
+            .And.Contain("return ValIO::RejectResponse(Out, TEXT(\"response.SuccessBody.conversion\"));")
+            .And.Contain("Out.SuccessBody = MoveTemp(DecodedBody);");
         files[prefix + ".h"].Should().Contain("return State.WorldContext.Get();")
             .And.NotContain("checkf(")
             .And.Contain("meta = (BlueprintInternalUseOnly = \"true\", DisplayName = ")
