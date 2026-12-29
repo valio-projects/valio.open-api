@@ -44,6 +44,8 @@ func add(path: String, code: String, expected: String = "") -> void:
 func merge(other: RefCounted) -> void:
 	if other == null or other == self:
 		return
+	if not other.ok:
+		ok = false
 	for issue: Issue in other.issues:
 		add(issue.path, issue.code, issue.expected)
 

@@ -87,8 +87,9 @@ func _test_operation_diagnostic() -> void:
 			"measurements do not require copying the body or issues")
 	for property: Dictionary in sample.get_property_list():
 		if property.usage & PROPERTY_USAGE_SCRIPT_VARIABLE:
-			_check(property.name in ["operation", "ok", "status", "error", "duration_ms", "issue_count",
-					"response_bytes", "transport_failure", "http_failure", "engine_result", "start_error"],
+			_check(property.name in ["operation", "operation_id", "elapsed_ms", "phase_timings", "attempt",
+					"ok", "status", "error", "duration_ms", "issue_count", "response_bytes", "transport_failure",
+					"http_failure", "data_failure", "failed_stage", "engine_result", "start_error"],
 					"no request, response, headers, payload or validation object on a diagnostic")
 	reply.status = 700
 	reply.duration_ms = -1
@@ -104,7 +105,8 @@ func _test_operation_diagnostic() -> void:
 	reply = Response.new("INVALID_REQUEST", "private path", "REQUIRED")
 	sample = Transport.OperationDiagnostic.new("fetch", reply)
 	_check(sample.error == "INVALID_REQUEST" and sample.issue_count == 1 and sample.status == 0
-			and sample.engine_result == -1 and sample.start_error == OK, "rejected before dispatch")
+			and sample.engine_result == -1 and sample.start_error == OK and sample.attempt == 0
+			and sample.data_failure == Transport.DataFailure.REQUEST_SCHEMA, "rejected before dispatch")
 	reply = Response.new("NETWORK")
 	reply.start_error = ERR_CANT_CONNECT
 	reply.transport_failure = Transport.TransportFailure.START_FAILED

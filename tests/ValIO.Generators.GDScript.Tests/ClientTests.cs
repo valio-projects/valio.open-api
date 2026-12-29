@@ -63,7 +63,7 @@ public sealed class ClientTests
             .And.Contain("func validation_failed_2(body: ModelEntry)")
             .And.Contain("var _operation: Transport.OperationCall = _start(\"saveEntry\")", Exactly.Times(2))
             .And.Contain("snapshot.merge(response.validation)")
-            .And.Contain("validation_failed.emit(operation, response.error, response.status, snapshot.issues)")
+            .And.Contain("validation_failed.emit(operation, response.error, response.metric_status(), snapshot.issues)")
             .And.Contain("validation_failed.emit(", Exactly.Once());
     }
 

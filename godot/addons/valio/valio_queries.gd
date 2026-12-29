@@ -40,14 +40,14 @@ func _read(operation: OperationCall, method: HTTPClient.Method, path: String,
 		query: Dictionary, request_headers: Dictionary, body: Variant) -> Response:
 	var source := _source
 	if not is_instance_valid(source) or source.is_queued_for_deletion():
-		return Response.new("CANCELLED")
+		return Response.adapter_failure("CANCELLED")
 	var parts := PackedStringArray()
 	var share := false
 	if method == HTTPClient.METHOD_GET and body == null and request_headers.is_empty() \
 			and _can_call(include_path, 1):
 		var included: Variant = include_path.call(path)
 		if not is_instance_valid(source) or source.is_queued_for_deletion():
-			return Response.new("CANCELLED")
+			return Response.adapter_failure("CANCELLED")
 		share = included is bool and included and Parameters.append_query(parts, query)
 	if not share:
 		var direct := await source.request_operation(operation, method, path, query, request_headers, body)
@@ -80,10 +80,15 @@ func _copy(reply: Response) -> Response:
 	copy.start_error = reply.start_error
 	copy.transport_failure = reply.transport_failure
 	copy.ok = reply.ok
+	if not copy.ok:
+		copy.failed_stage = FailureStage.JOIN
 	copy.duration_ms = reply.duration_ms
 	copy.has_error_data = reply.has_error_data
 	copy.error_data = _copy_payload(reply.error_data)
-	copy.validation.merge(reply.validation)
+	if reply.validation == null:
+		copy.validation = null
+	else:
+		copy.validation.merge(reply.validation)
 	copy.headers = reply.headers.duplicate()
 	copy.raw = reply.raw.duplicate()
 	copy.data = _copy_payload(reply.data)

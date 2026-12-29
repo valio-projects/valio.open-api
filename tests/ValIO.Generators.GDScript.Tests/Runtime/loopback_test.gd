@@ -12,6 +12,7 @@ var _lifecycle: Array[Variant] = []
 
 class StatusTransport extends Http:
 	var code := 0
+	var failure := "HTTP_ERROR"
 	var payload: Variant
 	var response_headers := PackedStringArray()
 	var raw_body := PackedByteArray()
@@ -19,7 +20,7 @@ class StatusTransport extends Http:
 	## Supplies status cases that a real HTTP stack would follow or consume internally.
 	func request(_method: HTTPClient.Method, _path: String, _query: Dictionary = {},
 			_request_headers: Dictionary = {}, _body: Variant = null) -> Response:
-		var reply := Response.new("HTTP_ERROR")
+		var reply := Response.new(failure)
 		reply.status = code
 		reply.data = payload
 		reply.headers = response_headers
@@ -52,6 +53,7 @@ func _run() -> void:
 	_issue(result.validation, "request", "REQUIRED")
 	_check_lifecycle([Phase.VALIDATION, Phase.FAILED], result.response)
 	_check(diagnostics.size() == 1 and diagnostics[0].operation == "changeItem"
+			and diagnostics[0].failed_stage == Http.FailureStage.VALIDATION
 			and diagnostics[0].error == "INVALID_REQUEST" and diagnostics[0].status == 0
 			and diagnostics[0].issue_count == 1, "one diagnostic before dispatch")
 	_check(result.status_case == Api.ChangeItemResponse.Status.UNDECLARED, "local rejection has no HTTP case")
@@ -110,6 +112,7 @@ func _run() -> void:
 	_check_lifecycle(http_phases, result.response)
 	_check(diagnostics.size() == 1 and diagnostics[0].ok and diagnostics[0].status == 200,
 			"typed and positional entry points share one diagnostic")
+	_check(diagnostics[0].failed_stage == Http.FailureStage.NONE, "success has no failure stage")
 	var call_id := result.response.operation_id
 	_check(call_id > 0 and dispatched == [call_id, call_id] and diagnostics[0].operation_id == call_id,
 			"same operation ID in middleware, response and diagnostic")
@@ -138,6 +141,8 @@ func _run() -> void:
 	_check_lifecycle(http_phases, result.response)
 	_check(diagnostics.size() == 1 and not diagnostics[0].ok and diagnostics[0].status == 200
 			and diagnostics[0].error == "INVALID_RESPONSE" and diagnostics[0].issue_count == 1
+			and diagnostics[0].data_failure == Http.DataFailure.RESPONSE_SCHEMA and diagnostics[0].attempt == 1
+			and diagnostics[0].failed_stage == Http.FailureStage.DESERIALIZATION
 			and diagnostics[0].response_bytes == result.raw.size(), "diagnostic includes the final schema error")
 	_check(not result.ok and not result.has_data and result.data == null and result.status == 200
 			and result.error == "INVALID_RESPONSE" and result.response.data == {"revision": "wrong"},
@@ -152,6 +157,7 @@ func _run() -> void:
 	result = await api.change_item_request(request)
 	_check_lifecycle(http_phases, result.response)
 	_check(not result.ok and not result.has_data and result.data == null and result.status == 409
+			and result.response.failed_stage == Http.FailureStage.HTTP_RECEIVE
 			and result.error == "HTTP_ERROR" and result.response.data == {"reason": "changed"},
 			"HTTP errors remain available through the transport response")
 	match result.status_case:
@@ -242,14 +248,28 @@ func _status_cases() -> void:
 	transport.response_headers = PackedStringArray(["Content-Type: application/other+json"])
 	result = await api.read_case_request(request)
 	_issue(result.validation, "response.headers.content-type", "UNSUPPORTED_MEDIA_TYPE")
+	_check(result.response.data_failure() == Http.DataFailure.UNSUPPORTED_MEDIA_TYPE, "unsupported media category")
 	transport.response_headers = PackedStringArray()
 	transport.code = 500
+	transport.failure = ""
 	transport.payload = [{"reason": "another edit"}]
 	result = await api.read_case_request(request)
 	var conflicts := result.as_http_default()
 	_check(result.status_case == Api.ReadCaseResponse.Status.DEFAULT and conflicts.size() == 1
+			and result.error == "HTTP_ERROR"
 			and conflicts[0].reason == "another edit" and result.response.data[0] is Dictionary,
 			"default decodes typed error objects without replacing the original array")
+	var statuses: Array[int] = []
+	api.operation_completed.connect(func(_name: String, status: int, _error: String, _time: int, _issues: int) -> void:
+		statuses.append(status)
+	)
+	api.validation_failed.connect(func(_name: String, _error: String, status: int, _issues: Array[Api.Validation.Issue]) -> void:
+		statuses.append(status)
+	)
+	transport.code = 700
+	result = await api.read_case_request(request)
+	_check(result.status == 700 and result.error == "INVALID_RESPONSE" and statuses == [0, 0],
+			"invalid adapter statuses stay on the original response only")
 	transport.free()
 
 
@@ -275,6 +295,9 @@ func _check_lifecycle(phases: Array[Http.OperationPhase], response: Http.Respons
 				and event.elapsed_ms == response.phase_timings.get(event.phase), "matching local ID and timestamp")
 		previous = event.elapsed_ms
 		if event.phase == Phase.FAILED:
+			_check(event.failed_stage == response.failed_stage, "same failure stage before and after completion")
+			_check(event.attempt == response.attempt and event.data_failure == response.data_failure(),
+					"final failure attempt and data category")
 			_check(event.status == response.status and event.error == response.metric_error(), "final failure status and error")
 			_check(event.transport_failure == response.transport_failure and event.http_failure == response.http_failure(),
 					"final transport and HTTP failure categories")

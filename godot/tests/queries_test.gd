@@ -27,6 +27,10 @@ class Delayed extends Transport:
 		var reply := Response.new()
 		reply.ok = true
 		reply.status = 200
+		if path == "/missing-validation":
+			reply.validation = null
+		elif path == "/invalid-validation":
+			reply.validation.ok = false
 		reply.data = {"items":[number]}
 		if number == 1:
 			reply.ok = false
@@ -55,7 +59,7 @@ func _collect(path: String, replies: Array[Transport.Response]) -> void:
 
 func _check_shared_errors() -> bool:
 	_reads.include_path = func(_path: String) -> bool: return true
-	for path: String in ["/error", "/null", "/missing"]:
+	for path: String in ["/error", "/null", "/missing", "/missing-validation", "/invalid-validation"]:
 		var replies: Array[Transport.Response] = []
 		var previous := _source.calls
 		_collect(path, replies)
@@ -64,6 +68,13 @@ func _check_shared_errors() -> bool:
 		if replies.size() != 2 or _source.calls != previous + 1:
 			return false
 		for reply in replies:
+			if path == "/missing-validation" or path == "/invalid-validation":
+				if reply.can_decode():
+					return false
+				reply.normalize_failure()
+				if reply.error != "INVALID_RESPONSE" or reply.data_failure() != Transport.DataFailure.INVALID_ADAPTER:
+					return false
+				continue
 			if path == "/missing":
 				if not reply or reply.error != "INVALID_RESPONSE" or reply.validation.ok:
 					return false
@@ -78,18 +89,20 @@ func _check_shared_errors() -> bool:
 				reply.error_data.items[0] = 0
 	return true
 
-func _check_synchronous_join() -> bool:
+func _check_synchronous_join(path: String) -> bool:
 	var replies: Array[Transport.Response] = []
 	var operation := Transport.OperationCall.new("list", _phase)
 	var previous := _source.calls
-	_collect("/items", replies)
+	_collect(path, replies)
 	_phase.connect(func(event: Transport.OperationEvent) -> void:
 		if event.phase == Transport.OperationPhase.JOIN:
 			_source.release.emit()
 	, CONNECT_ONE_SHOT)
-	var joined := await _reads.request_operation(operation, HTTPClient.METHOD_GET, "/items", {}, {}, null)
+	var joined := await _reads.request_operation(operation, HTTPClient.METHOD_GET, path, {}, {}, null)
 	operation.finish(joined)
+	var expected := Transport.FailureStage.JOIN if path == "/error" else Transport.FailureStage.NONE
 	return _source.calls == previous + 1 and replies.size() == 1 and joined != replies[0] \
+			and joined.failed_stage == expected \
 			and joined.phase_timings.has(Transport.OperationPhase.JOIN) and joined.data == replies[0].data
 
 func _run() -> void:
@@ -112,6 +125,7 @@ func _run() -> void:
 		"create_again":5, "new_session":6, "refresh":7}
 	ok = ok and _issues == {"first":"TYPE_MISMATCH", "second":"TYPE_MISMATCH"}
 	ok = ok and _check_shared_errors()
-	ok = ok and await _check_synchronous_join()
+	ok = ok and await _check_synchronous_join("/items")
+	ok = ok and await _check_synchronous_join("/error")
 	print("Concurrent query isolation ", ok)
 	quit(0 if ok else 1)

@@ -117,9 +117,9 @@ internal static class GodotClientValidationAstBuilder
         ], new BlockNode([
             new VariableDeclarationStatementNode(new("operation"), TypeOf("String"), Member(Id("_operation"), "operation")),
             Expr(Invoke(Id("_operation"), "finish", response)),
-            Expr(Invoke(Id(CompletedSignalName), "emit", Id("operation"), Member(response, "status"),
-                Invoke(response, "metric_error"), Member(response, "duration_ms"),
-                Invoke(Member(Member(response, "validation"), "issues"), "size"))),
+            Expr(Invoke(Id(CompletedSignalName), "emit", Id("operation"), Invoke(response, "metric_status"),
+                Invoke(response, "metric_error"), Call("maxi", Num(0), Member(response, "duration_ms")),
+                Call("mini", Member(Id("Validation"), "MAX_ISSUES"), Invoke(Member(Member(response, "validation"), "issues"), "size")))),
             new IfStatementNode(Invoke(Id(DiagnosedSignalName), "has_connections"), new BlockNode([
                 Expr(Invoke(Id(DiagnosedSignalName), "emit",
                     Invoke(Member(Id("Transport"), "OperationDiagnostic"), "new", Id("operation"), response)))
@@ -129,7 +129,7 @@ internal static class GodotClientValidationAstBuilder
                 new BlockNode([finish])),
             new VariableDeclarationStatementNode(snapshot.Identifier, TypeOf("Validation"), Invoke(Id("Validation"), "new")),
             Expr(Invoke(snapshot, "merge", Member(response, "validation"))),
-            Expr(Invoke(Id(SignalName), "emit", Id("operation"), error, Member(response, "status"), Member(snapshot, "issues"))),
+            Expr(Invoke(Id(SignalName), "emit", Id("operation"), error, Invoke(response, "metric_status"), Member(snapshot, "issues"))),
             finish
         ]), documentation: new CommentNode("Notifies observers without sharing mutable state with the caller."));
     }

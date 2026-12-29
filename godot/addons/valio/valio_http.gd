@@ -103,10 +103,12 @@ func send_operation(source: Request, operation: OperationCall) -> Response:
 
 
 func _send(source: Request, operation: OperationCall) -> Response:
+	if operation != null and operation.attempt > 0:
+		operation.reset_exchange()
 	if _exiting or not is_inside_tree() or is_queued_for_deletion():
-		return Response.new("CANCELLED")
+		return Response.adapter_failure("CANCELLED")
 	if source == null:
-		return Response.new("INVALID_REQUEST", "request", "REQUIRED", "Request")
+		return Response.adapter_failure("INVALID_REQUEST", "request", "REQUIRED", "Request")
 	var call := Pipeline.new(source, _policy, operation)
 	var http := HTTPRequest.new()
 	var deadline := Timer.new()
@@ -140,6 +142,7 @@ func _send(source: Request, operation: OperationCall) -> Response:
 
 func _dispatch(message: Codec.Message, http: HTTPRequest) -> void:
 	var call := _pending[http]
+	call.stage = FailureStage.HTTP_SEND
 	if call.operation != null:
 		call.operation.enter(OperationPhase.HTTP_SEND)
 		if call.response != null:
@@ -169,9 +172,12 @@ func _on_completed(result: int, status: int, response_headers: PackedStringArray
 	var call := _pending.get(http) as Pipeline
 	if call == null:
 		return
+	call.stage = FailureStage.HTTP_RECEIVE
 	var reply := Codec.decode(result, status, response_headers, body)
 	if OS.has_feature("web") and status == 0 and reply.error == "NETWORK":
 		reply.transport_failure = _browser_failure()
+		if reply.transport_failure in [TransportFailure.WEB_OFFLINE, TransportFailure.WEB_CSP_BLOCKED]:
+			reply.failed_stage = FailureStage.HTTP_SEND
 	if call.operation != null:
 		call.operation.enter(OperationPhase.HTTP_RECEIVE, reply)
 	call.accept(reply)

@@ -88,6 +88,7 @@ static func decode(result: int, status: int, response_headers: PackedStringArray
 	response.status = status
 	response.headers = response_headers
 	response.raw = body
+	response.failed_stage = Types.FailureStage.HTTP_RECEIVE
 	match result:
 		HTTPRequest.RESULT_TIMEOUT:
 			response.error = "TIMEOUT"
@@ -102,14 +103,29 @@ static func decode(result: int, status: int, response_headers: PackedStringArray
 			response.transport_failure = Failure.REDIRECT_LIMIT
 			response.validation.add("response.status", "REDIRECT_DISABLED")
 		HTTPRequest.RESULT_SUCCESS:
+			if status == 0:
+				response.error = "NETWORK"
+				response.transport_failure = Failure.NO_RESPONSE
+				response.validation.add("transport.connection", "NETWORK")
+				return response
+			if status < 100 or status > 599:
+				response.error = "INVALID_RESPONSE"
+				response.validation.add("response.status", "HTTP_STATUS_MISMATCH")
+				return response
 			if status < 200 or status >= 300:
 				response.error = "HTTP_ERROR"
 			_decode_body(response)
+			if status >= 200 and status < 300 and response.error == "INVALID_RESPONSE":
+				response.failed_stage = Types.FailureStage.DESERIALIZATION
 		_:
 			response.error = "NETWORK"
 			response.transport_failure = _network_failure(result)
+			if response.transport_failure in [Failure.CONNECT, Failure.DNS, Failure.TLS]:
+				response.failed_stage = Types.FailureStage.HTTP_SEND
 			response.validation.add("transport.connection", "NETWORK")
 	response.ok = response.error.is_empty()
+	if response.ok:
+		response.failed_stage = Types.FailureStage.NONE
 	return response
 
 

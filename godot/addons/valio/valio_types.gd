@@ -19,6 +19,17 @@ enum HttpFailure {
 	CLIENT_ERROR, SERVER_ERROR, BAD_GATEWAY, SERVICE_UNAVAILABLE, GATEWAY_TIMEOUT,
 }
 
+## Stable data failures, independent of HTTP status and free of field names or values.
+enum DataFailure {
+	NONE, INVALID_JSON_VALUE, INVALID_UTF8, INVALID_JSON, UNSUPPORTED_MEDIA_TYPE,
+	REQUEST_SCHEMA, RESPONSE_SCHEMA, INVALID_ADAPTER,
+}
+
+## Where this caller first failed, independent of the error category and terminal FAILED event.
+enum FailureStage {
+	NONE, VALIDATION, SERIALIZATION, HTTP_SEND, HTTP_RECEIVE, DESERIALIZATION, APPLICATION, JOIN,
+}
+
 ## Ordered boundaries for one generated call. Only a shared read's owner sends HTTP.
 enum OperationPhase {
 	VALIDATION, SERIALIZATION, REQUEST, JOIN, HTTP_SEND, HTTP_RECEIVE, DESERIALIZATION, FAILED,
@@ -30,21 +41,27 @@ class OperationEvent extends RefCounted:
 	var operation_id: int
 	var phase: OperationPhase
 	var elapsed_ms: int
+	var attempt: int
 	var status := 0
 	var error := ""
 	var transport_failure: TransportFailure = TransportFailure.NONE
 	var http_failure: HttpFailure = HttpFailure.NONE
+	var data_failure: DataFailure = DataFailure.NONE
+	var failed_stage: FailureStage = FailureStage.NONE
 
 	func _init(call: OperationCall, stage: OperationPhase, elapsed: int, reply: Response) -> void:
 		operation = call.operation
 		operation_id = call.operation_id
 		phase = stage
 		elapsed_ms = elapsed
+		attempt = call.attempt
 		if reply != null:
-			status = reply.status if reply.status >= 100 and reply.status <= 599 else 0
+			status = reply.metric_status()
 			error = Response.metric_error_code(reply.error)
 			transport_failure = reply.safe_transport_failure()
 			http_failure = reply.http_failure()
+			data_failure = reply.data_failure()
+			failed_stage = reply.failed_stage
 
 
 ## Per-invocation clock and signal, shared by the generated client and its transport.
@@ -52,9 +69,12 @@ class OperationCall extends RefCounted:
 	static var _next_id := 0
 	var operation_id: int
 	var operation: String
+	## Number of HTTP_SEND boundaries reached by this caller. A joined read stays at zero.
+	var attempt := 0
 	var _started_ms := Time.get_ticks_msec()
 	var _timings: Dictionary[OperationPhase, int] = {}
 	var _phases: Signal
+	var _stage := FailureStage.APPLICATION
 
 	func _init(name: String, phases: Signal) -> void:
 		_next_id += 1
@@ -62,22 +82,43 @@ class OperationCall extends RefCounted:
 		operation = name if OperationDiagnostic.is_valid_operation(name) else ""
 		_phases = phases
 
+	## Drop the preceding exchange even if new middleware rejects the request before HTTP_SEND.
+	func reset_exchange() -> void:
+		_timings.erase(OperationPhase.HTTP_RECEIVE)
+		_timings.erase(OperationPhase.HTTP_SEND)
+		_stage = FailureStage.APPLICATION
+
 	## Allocate a snapshot only when observed. An observer cannot mutate the live reply.
 	func enter(stage: OperationPhase, reply: Response = null) -> void:
 		var elapsed := Time.get_ticks_msec() - _started_ms
 		# Live listeners see all attempts. The response describes only the final exchange.
-		if stage == OperationPhase.HTTP_SEND:
-			_timings.erase(OperationPhase.HTTP_RECEIVE)
-			_timings.erase(OperationPhase.HTTP_SEND)
+		match stage:
+			OperationPhase.VALIDATION: _stage = FailureStage.VALIDATION
+			OperationPhase.SERIALIZATION: _stage = FailureStage.SERIALIZATION
+			OperationPhase.REQUEST: _stage = FailureStage.APPLICATION
+			OperationPhase.JOIN: _stage = FailureStage.JOIN
+			OperationPhase.HTTP_SEND:
+				reset_exchange()
+				attempt += 1
+				_stage = FailureStage.HTTP_SEND
+			OperationPhase.HTTP_RECEIVE: _stage = FailureStage.HTTP_RECEIVE
+		# An HTTP error can still have a declared payload. Keep its origin before decoding.
+		if reply != null and not reply.ok and reply.failed_stage == FailureStage.NONE:
+			reply.failed_stage = _stage
+		if stage == OperationPhase.DESERIALIZATION:
+			_stage = FailureStage.DESERIALIZATION
 		_timings[stage] = elapsed
 		if not _phases.is_null() and _phases.has_connections():
 			_phases.emit(OperationEvent.new(self, stage, elapsed, reply))
 
 	## Attach this caller's own timing data after model decoding, including shared reads.
 	func finish(reply: Response) -> void:
-		if not reply.ok:
+		if reply.ok:
+			reply.failed_stage = FailureStage.NONE
+		else:
 			enter(OperationPhase.FAILED, reply)
 		reply.operation_id = operation_id
+		reply.attempt = attempt
 		reply.elapsed_ms = Time.get_ticks_msec() - _started_ms
 		reply.phase_timings = _timings.duplicate()
 
@@ -121,6 +162,8 @@ class Request extends RefCounted:
 class Response extends RefCounted:
 	## Process-local generated call number. Zero for direct transport calls.
 	var operation_id := 0
+	## Number of HTTP_SEND boundaries reached by the generated caller.
+	var attempt := 0
 	## Elapsed time since entering the generated method, including model conversion.
 	var elapsed_ms := 0
 	## Entry time for each observed phase relative to the generated call's start.
@@ -135,6 +178,8 @@ class Response extends RefCounted:
 	var start_error: Error = OK
 	## Stable diagnosis from the transport, with a browser hint when available.
 	var transport_failure: TransportFailure = TransportFailure.NONE
+	## First failed stage of the final attempt. A later model check cannot replace a wire failure.
+	var failed_stage: FailureStage = FailureStage.NONE
 	## Parsed JSON, binary bytes, or null. Generated clients preserve this value on HTTP errors.
 	var data: Variant
 	## Error payload decoded by the generated client against the matching non-2xx schema.
@@ -202,6 +247,23 @@ class Response extends RefCounted:
 					return HttpFailure.REDIRECT
 				return HttpFailure.NONE
 
+	## Report the first structural failure without copying paths, expectations or custom text.
+	func data_failure() -> DataFailure:
+		if error != "INVALID_REQUEST" and error != "INVALID_RESPONSE":
+			return DataFailure.NONE
+		if validation == null or validation.issues.is_empty() or validation.issues[0] == null:
+			return DataFailure.INVALID_ADAPTER
+		var issue := validation.issues[0]
+		match issue.code:
+			"INVALID_JSON_VALUE": return DataFailure.INVALID_JSON_VALUE
+			"INVALID_UTF8": return DataFailure.INVALID_UTF8
+			"INVALID_JSON": return DataFailure.INVALID_JSON
+			"UNSUPPORTED_MEDIA_TYPE": return DataFailure.UNSUPPORTED_MEDIA_TYPE
+			"MISSING_VALIDATION", "MISSING_RESPONSE", "HTTP_STATUS_MISMATCH": return DataFailure.INVALID_ADAPTER
+		if issue.path.begins_with("transport."):
+			return DataFailure.NONE
+		return DataFailure.REQUEST_SCHEMA if error == "INVALID_REQUEST" else DataFailure.RESPONSE_SCHEMA
+
 	## Checks whether a generated client may decode the payload for the actual HTTP status.
 	func can_decode() -> bool:
 		if status < 100 or status > 599:
@@ -226,9 +288,19 @@ class Response extends RefCounted:
 		has_error_data = false
 		error_data = null
 
+	## Failure at the adapter boundary, including direct sends without an OperationCall.
+	static func adapter_failure(code: String, path := "", reason := "", expected := "") -> Response:
+		var reply := Response.new(code, path, reason, expected)
+		reply.failed_stage = FailureStage.APPLICATION
+		return reply
+
 	## Represents a custom transport that returned null instead of a response.
 	static func missing() -> Response:
-		return Response.new("INVALID_RESPONSE", "response", "MISSING_RESPONSE", "Response")
+		return adapter_failure("INVALID_RESPONSE", "response", "MISSING_RESPONSE", "Response")
+
+	## Bound custom transport statuses to the HTTP range before publishing them.
+	func metric_status() -> int:
+		return status if status >= 100 and status <= 599 else 0
 
 	## Classifies this response without exposing arbitrary application or server error text.
 	func metric_error() -> String:
@@ -261,6 +333,8 @@ class OperationDiagnostic extends RefCounted:
 	var operation_id: int
 	var elapsed_ms: int
 	var phase_timings: Dictionary[OperationPhase, int]
+	## Count of HTTP_SEND phases for this caller, including any external retry decorator.
+	var attempt: int
 	## True only when transport and schema decoding both succeeded.
 	var ok: bool
 	## HTTP status in 100..599 or zero if no HTTP status was available.
@@ -277,6 +351,10 @@ class OperationDiagnostic extends RefCounted:
 	var transport_failure: TransportFailure
 	## HTTP category derived from the response status.
 	var http_failure: HttpFailure
+	## Structural failure category independent of the status and transport.
+	var data_failure: DataFailure
+	## First failed stage, or NONE when this call succeeded.
+	var failed_stage: FailureStage
 	## Godot HTTPRequest completion code or -1 before dispatch or when unknown.
 	var engine_result: int
 	## Godot error returned by the initial dispatch, normalized to a known error.
@@ -288,8 +366,9 @@ class OperationDiagnostic extends RefCounted:
 		operation_id = response.operation_id
 		elapsed_ms = response.elapsed_ms
 		phase_timings = response.phase_timings.duplicate()
+		attempt = response.attempt
 		ok = response.ok
-		status = response.status if response.status >= 100 and response.status <= 599 else 0
+		status = response.metric_status()
 		error = Response.metric_error_code(response.error)
 		duration_ms = maxi(0, response.duration_ms)
 		if response.validation != null:
@@ -297,6 +376,8 @@ class OperationDiagnostic extends RefCounted:
 		response_bytes = response.raw.size()
 		transport_failure = response.safe_transport_failure()
 		http_failure = response.http_failure()
+		data_failure = response.data_failure()
+		failed_stage = response.failed_stage
 		engine_result = response.engine_result
 		if engine_result < HTTPRequest.RESULT_SUCCESS or engine_result > HTTPRequest.RESULT_TIMEOUT:
 			engine_result = -1

@@ -3,6 +3,7 @@ extends SceneTree
 
 const Transport := preload("res://addons/valio/valio_http.gd")
 const Codec := preload("res://addons/valio/valio_codec.gd")
+const Stage := Transport.FailureStage
 signal _resume
 signal _phase(event: Transport.OperationEvent)
 
@@ -34,6 +35,8 @@ func _run() -> void:
 	_test_failure_diagnostics()
 	await _test_duration()
 	await _test_validation()
+	await _test_attempts()
+	await _test_failed_stages()
 	await _test_lifecycle()
 	await _test_handlers()
 	await _test_authentication()
@@ -229,7 +232,19 @@ func _test_failure_diagnostics() -> void:
 			"malformed body keeps forbidden status category")
 	var rejected := Transport.OperationDiagnostic.new("fetch", forbidden)
 	_check(rejected.error == "INVALID_RESPONSE" and rejected.issue_count == 1
+			and rejected.failed_stage == Stage.HTTP_RECEIVE
+			and rejected.data_failure == Transport.DataFailure.INVALID_JSON
 			and rejected.http_failure == Transport.HttpFailure.FORBIDDEN, "retain HTTP and decoding failures together")
+	var missing := Codec.decode(HTTPRequest.RESULT_SUCCESS, 0, [], [])
+	_check(not missing.ok and missing.error == "NETWORK" and missing.transport_failure == failure.NO_RESPONSE,
+			"no HTTP status is a transport failure even on engine success")
+	var invalid := Codec.decode(HTTPRequest.RESULT_SUCCESS, 600, [], [])
+	_check(not invalid.ok and invalid.error == "INVALID_RESPONSE" and invalid.metric_status() == 0
+			and invalid.data_failure() == Transport.DataFailure.INVALID_ADAPTER, "invalid engine status")
+	var truncated := Codec.decode(HTTPRequest.RESULT_SUCCESS, 200, ["Content-Type: application/json"], [49, 0, 50])
+	_check(not truncated.ok and truncated.failed_stage == Stage.DESERIALIZATION
+			and truncated.data_failure() == Transport.DataFailure.INVALID_UTF8,
+			"lossy conversion has a distinct category")
 	var limited := Codec.decode(HTTPRequest.RESULT_SUCCESS, 429, ["Retry-After: Fri, 31 Dec 2032 10:30:45 GMT"], [])
 	_check(limited.http_failure() == Transport.HttpFailure.RATE_LIMITED
 			and limited.header_value("retry-after") == "Fri, 31 Dec 2032 10:30:45 GMT", "rate limit and complete header value")
@@ -237,6 +252,9 @@ func _test_failure_diagnostics() -> void:
 
 func _test_validation() -> void:
 	var count := _received.size()
+	var missing := await _client.send(null)
+	_check(missing.error == "INVALID_REQUEST" and missing.failed_stage == Stage.APPLICATION,
+			"missing request fails before entering the pipeline")
 	var response := await _client.request(HTTPClient.METHOD_GET, "//invalid")
 	_check(response.error == "INVALID_REQUEST", "invalid path")
 	_issue(response, "request.path", "INVALID_PATH")
@@ -257,6 +275,7 @@ func _test_validation() -> void:
 	response = await _client.request(HTTPClient.METHOD_POST, "/a", {}, {}, {"invalid": INF})
 	_check(response.error == "INVALID_REQUEST", "non-finite JSON")
 	_issue(response, "request.body", "INVALID_JSON_VALUE")
+	_check(response.data_failure() == Transport.DataFailure.INVALID_JSON_VALUE, "outgoing JSON failure")
 	var saved := _client.base_url
 	_client.base_url = "http://user:pass@127.0.0.1"
 	response = await _client.request(HTTPClient.METHOD_GET, "/a")
@@ -276,6 +295,62 @@ func _test_validation() -> void:
 	_check(_received.size() == count, "invalid requests never sent")
 
 
+func _test_attempts() -> void:
+	var events: Array[Transport.OperationEvent] = []
+	var observer := func(event: Transport.OperationEvent) -> void: events.append(event)
+	_phase.connect(observer)
+	var operation := Transport.OperationCall.new("fetch", _phase)
+	var previous := _received.size()
+	var request := Transport.Request.new(HTTPClient.METHOD_GET, "/broken-problem")
+	var first := await _client.send_operation(request, operation)
+	request.path = "/empty"
+	var second := await _client.send_operation(request, operation)
+	_check(first.attempt == 1 and second.attempt == 2 and events.size() == 4
+			and first.failed_stage == Stage.HTTP_RECEIVE and second.failed_stage == Stage.NONE
+			and events[1].attempt == 1 and events[1].data_failure == Transport.DataFailure.INVALID_JSON
+			and events[3].attempt == 2 and events[3].data_failure == Transport.DataFailure.NONE,
+			"each explicit GET attempt has its own identity and data outcome")
+	request.path = "//invalid"
+	var rejected := await _client.send_operation(request, operation)
+	operation.finish(rejected)
+	_phase.disconnect(observer)
+	var sample := Transport.OperationDiagnostic.new("fetch", rejected)
+	_check(_received.size() == previous + 2 and sample.attempt == 2 and sample.status == 0
+			and sample.failed_stage == Stage.SERIALIZATION
+			and not sample.phase_timings.has(Transport.OperationPhase.HTTP_SEND)
+			and not sample.phase_timings.has(Transport.OperationPhase.HTTP_RECEIVE),
+			"rejected preparation retains dispatch count without stale network timings")
+
+
+func _test_failed_stages() -> void:
+	var failures: Array[Transport.FailureStage] = []
+	var observer := func(event: Transport.OperationEvent) -> void:
+		if event.phase == Transport.OperationPhase.FAILED:
+			failures.append(event.failed_stage)
+	_phase.connect(observer)
+	for route: String in ["/bad", "/plain-error", "/empty"]:
+		if route == "/empty":
+			_client.after_response(func(_request, reply): reply.status = 503)
+		var operation := Transport.OperationCall.new("fetch", _phase)
+		operation.enter(Transport.OperationPhase.REQUEST)
+		var reply := await _client.request_operation(operation, HTTPClient.METHOD_GET, route, {}, {}, null)
+		if reply.can_decode():
+			operation.enter(Transport.OperationPhase.DESERIALIZATION, reply)
+		operation.finish(reply)
+		var sample := Transport.OperationDiagnostic.new("fetch", reply)
+		_check(sample.failed_stage == failures.back() and reply.failed_stage == failures.back(),
+				"response, failure event and final diagnostic agree")
+	_client.clear_handlers()
+	var dns := Codec.decode(HTTPRequest.RESULT_CANT_RESOLVE, 0, [], [])
+	var lookup := Transport.OperationCall.new("fetch", _phase)
+	lookup.enter(Transport.OperationPhase.HTTP_SEND)
+	lookup.enter(Transport.OperationPhase.HTTP_RECEIVE, dns)
+	lookup.finish(dns)
+	_phase.disconnect(observer)
+	_check(failures == [Stage.DESERIALIZATION, Stage.HTTP_RECEIVE, Stage.APPLICATION, Stage.HTTP_SEND],
+			"decode, wire status, middleware status and connection failure preserve their actual stage")
+
+
 func _test_lifecycle() -> void:
 	var phases: Array[Transport.OperationPhase] = []
 	var observer := func(event: Transport.OperationEvent) -> void:
@@ -290,6 +365,7 @@ func _test_lifecycle() -> void:
 	operation.finish(aborted)
 	_phase.disconnect(observer)
 	_check(aborted.error == "CANCELLED" and _received.size() == previous
+			and aborted.failed_stage == Stage.HTTP_SEND
 			and phases == [Transport.OperationPhase.HTTP_SEND, Transport.OperationPhase.FAILED],
 			"a phase listener can cancel before dispatch")
 	var results: Array[Transport.Response] = []
@@ -309,7 +385,8 @@ func _test_lifecycle() -> void:
 	root.remove_child(_client)
 	_check(results.size() == 3 and results[2].error == "CANCELLED", "exit tree wakes callers")
 	_collect(results)
-	_check(results.size() == 4 and results[3].error == "CANCELLED", "request outside scene tree")
+	_check(results.size() == 4 and results[3].error == "CANCELLED"
+			and results[3].failed_stage == Stage.APPLICATION, "request outside scene tree")
 	root.add_child(_client)
 	other = await _client.request(HTTPClient.METHOD_GET, "/empty")
 	_check(other.ok and results.size() == 4, "reuse after cancellation")

@@ -14,6 +14,7 @@ signal completed(response: Response)
 var request: Request
 var response: Response
 var operation: Types.OperationCall
+var stage := Types.FailureStage.APPLICATION
 var _started_ms := Time.get_ticks_msec()
 var _base_url: String
 var _headers: Dictionary
@@ -67,6 +68,7 @@ func start() -> void:
 	var invalid := Response.new("INVALID_REQUEST")
 	var message := Codec.encode(request, _base_url, _headers, token, invalid.validation)
 	if message == null:
+		stage = Types.FailureStage.SERIALIZATION
 		finish(invalid)
 	else:
 		prepared.emit(message)
@@ -76,8 +78,10 @@ func start() -> void:
 func accept(reply: Response) -> void:
 	if response != null:
 		return
+	stage = Types.FailureStage.APPLICATION
 	if operation != null:
 		reply.operation_id = operation.operation_id
+		reply.attempt = operation.attempt
 	reply.duration_ms = Time.get_ticks_msec() - _started_ms
 	for handler in _after:
 		if not Transport._can_call(handler, 2):
@@ -95,8 +99,13 @@ func accept(reply: Response) -> void:
 func finish(reply: Response) -> void:
 	if response != null:
 		return
+	if reply.ok:
+		reply.failed_stage = Types.FailureStage.NONE
+	elif reply.failed_stage == Types.FailureStage.NONE:
+		reply.failed_stage = stage
 	if operation != null:
 		reply.operation_id = operation.operation_id
+		reply.attempt = operation.attempt
 	reply.duration_ms = Time.get_ticks_msec() - _started_ms
 	response = reply
 	completed.emit(response)

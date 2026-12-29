@@ -53,6 +53,9 @@ internal sealed class GodotResponseDecoderAstBuilder(
             new BlockNode([GodotClientValidationAstBuilder.Report(Invoke(Member(Id("Transport"), "Response"), "missing"))])));
         statements.Add(new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot, Invoke(response, "can_decode")),
             new BlockNode([Expr(Invoke(response, "normalize_failure")), finish])));
+        // A custom transport may provide just the non-success status and payload.
+        statements.Add(new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "ok")),
+            new BlockNode([Assign(Member(response, "error"), Str("HTTP_ERROR"))])));
         statements.Add(GodotClientValidationAstBuilder.Enter("DESERIALIZATION", response: true));
 
         foreach (var item in operation.Responses)
