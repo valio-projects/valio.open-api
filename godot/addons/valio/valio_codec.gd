@@ -17,7 +17,8 @@ class Message extends RefCounted:
 
 
 static var _base_pattern := RegEx.create_from_string(
-		r"^https?://(?:[a-zA-Z0-9._-]+|\[[0-9a-fA-F:]+\])(?::([0-9]{1,5}))?(?:/[^\s?#\\\p{Cc}]*)?\z")
+		r"^https?://([a-zA-Z0-9._-]+|\[[0-9a-fA-F:]+\])(?::([0-9]{1,5}))?(?:/[^\s?#\\\p{Cc}]*)?\z")
+static var _ipv4_literal := RegEx.create_from_string(r"^[0-9]+(?:\.[0-9]+){3}\z")
 static var _unsafe_path := RegEx.create_from_string(r"[\s?#\\\p{Cc}]|%(?![0-9a-fA-F]{2})")
 static var _header_name := RegEx.create_from_string(r"^[a-zA-Z0-9!#$%&'*+.^_\x60|~-]+\z")
 static var _control := RegEx.create_from_string(r"\p{Cc}")
@@ -30,7 +31,13 @@ static func encode(request: Request, base_url: String, defaults: Dictionary, tok
 	if origin == null:
 		validation.add("transport.base_url", "INVALID_URL", "absolute HTTP or HTTPS URL")
 		return null
-	var port := origin.get_string(1)
+	var host := origin.get_string(1)
+	if host.begins_with(".") or host.contains("..") \
+			or (host.begins_with("[") and not host.substr(1, host.length() - 2).is_valid_ip_address()) \
+			or (_ipv4_literal.search(host) != null and not host.is_valid_ip_address()):
+		validation.add("transport.base_url", "INVALID_URL", "host or IP address")
+		return null
+	var port := origin.get_string(2)
 	if port != "" and (int(port) < 1 or int(port) > 65535):
 		validation.add("transport.base_url", "INVALID_PORT", "1..65535")
 		return null
@@ -156,7 +163,10 @@ static func _decode_body(response: Response) -> void:
 	# Reject a truncated or lossy UTF-8 conversion, even if the remaining text parses.
 	if text.to_utf8_buffer() != response.raw:
 		response.validation.add("response.body", "INVALID_UTF8", "UTF-8 JSON")
-	elif json.parse(text) != OK or not Parameters.is_json(json.data):
+	elif json.parse(text) != OK:
+		response.json_error_line = json.get_error_line() + 1
+		response.validation.add("response.body", "INVALID_JSON", "JSON")
+	elif not Parameters.is_json(json.data):
 		response.validation.add("response.body", "INVALID_JSON", "JSON")
 	else:
 		response.data = json.data

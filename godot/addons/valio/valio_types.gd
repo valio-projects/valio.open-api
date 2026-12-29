@@ -48,6 +48,13 @@ class OperationEvent extends RefCounted:
 	var http_failure: HttpFailure = HttpFailure.NONE
 	var data_failure: DataFailure = DataFailure.NONE
 	var failed_stage: FailureStage = FailureStage.NONE
+	var issue_code := ""
+	var engine_result := -1
+	var start_error: Error = OK
+	var client_status := -1
+	var json_error_line := 0
+	var body_size_limit := -1
+	var web_https_to_http := false
 
 	func _init(call: OperationCall, stage: OperationPhase, elapsed: int, reply: Response) -> void:
 		operation = call.operation
@@ -62,6 +69,13 @@ class OperationEvent extends RefCounted:
 			http_failure = reply.http_failure()
 			data_failure = reply.data_failure()
 			failed_stage = reply.failed_stage
+			issue_code = reply.issue_code()
+			engine_result = reply.safe_engine_result()
+			start_error = reply.safe_start_error()
+			client_status = reply.safe_client_status()
+			json_error_line = reply.safe_json_error_line()
+			body_size_limit = maxi(-1, reply.body_size_limit)
+			web_https_to_http = reply.web_https_to_http
 
 
 ## Per-invocation clock and signal, shared by the generated client and its transport.
@@ -176,6 +190,14 @@ class Response extends RefCounted:
 	var engine_result := -1
 	## Godot request_raw return code when the call failed to start.
 	var start_error: Error = OK
+	## HTTPClient.Status sampled before aborting an active request. Unknown otherwise.
+	var client_status := -1
+	## One-based JSON parse error line. Zero when no syntax error was reported.
+	var json_error_line := 0
+	## Configured HTTP response byte limit, or -1 without an active limit.
+	var body_size_limit := -1
+	## An HTTPS document requested HTTP. The browser may allow, upgrade or reject it.
+	var web_https_to_http := false
 	## Stable diagnosis from the transport, with a browser hint when available.
 	var transport_failure: TransportFailure = TransportFailure.NONE
 	## First failed stage of the final attempt. A later model check cannot replace a wire failure.
@@ -264,6 +286,51 @@ class Response extends RefCounted:
 			return DataFailure.NONE
 		return DataFailure.REQUEST_SCHEMA if error == "INVALID_REQUEST" else DataFailure.RESPONSE_SCHEMA
 
+	## A fixed machine-readable detail. Never forward a custom code, path or parser message.
+	func issue_code() -> String:
+		match transport_failure:
+			TransportFailure.WEB_REJECTED: return "WEB_REJECTED"
+			TransportFailure.WEB_OFFLINE: return "WEB_OFFLINE"
+			TransportFailure.WEB_CSP_BLOCKED: return "WEB_CSP_BLOCKED"
+		if start_error != OK:
+			match start_error:
+				ERR_INVALID_PARAMETER: return "ERR_INVALID_PARAMETER"
+				ERR_UNCONFIGURED: return "ERR_UNCONFIGURED"
+				ERR_BUSY: return "ERR_BUSY"
+				ERR_CANT_CONNECT: return "ERR_CANT_CONNECT"
+				ERR_CANT_RESOLVE: return "ERR_CANT_RESOLVE"
+				_: return "START_FAILED"
+		match engine_result:
+			HTTPRequest.RESULT_CANT_CONNECT: return "RESULT_CANT_CONNECT"
+			HTTPRequest.RESULT_CANT_RESOLVE: return "RESULT_CANT_RESOLVE"
+			HTTPRequest.RESULT_CONNECTION_ERROR: return "RESULT_CONNECTION_ERROR"
+			HTTPRequest.RESULT_TLS_HANDSHAKE_ERROR: return "RESULT_TLS_HANDSHAKE_ERROR"
+			HTTPRequest.RESULT_NO_RESPONSE: return "RESULT_NO_RESPONSE"
+			HTTPRequest.RESULT_CHUNKED_BODY_SIZE_MISMATCH: return "RESULT_CHUNKED_BODY_SIZE_MISMATCH"
+			HTTPRequest.RESULT_BODY_SIZE_LIMIT_EXCEEDED: return "RESULT_BODY_SIZE_LIMIT_EXCEEDED"
+			HTTPRequest.RESULT_BODY_DECOMPRESS_FAILED: return "RESULT_BODY_DECOMPRESS_FAILED"
+			HTTPRequest.RESULT_REQUEST_FAILED: return "RESULT_REQUEST_FAILED"
+			HTTPRequest.RESULT_DOWNLOAD_FILE_CANT_OPEN: return "RESULT_DOWNLOAD_FILE_CANT_OPEN"
+			HTTPRequest.RESULT_DOWNLOAD_FILE_WRITE_ERROR: return "RESULT_DOWNLOAD_FILE_WRITE_ERROR"
+			HTTPRequest.RESULT_REDIRECT_LIMIT_REACHED: return "RESULT_REDIRECT_LIMIT_REACHED"
+			HTTPRequest.RESULT_TIMEOUT: return "RESULT_TIMEOUT"
+		if validation == null or validation.issues.is_empty() or validation.issues[0] == null:
+			return ""
+		var code := validation.issues[0].code
+		match code:
+			"INVALID_URL", "INVALID_PORT", "INVALID_PATH", "INVALID_METHOD", "INVALID_HANDLER", "INVALID_TOKEN", \
+			"INVALID_QUERY_KEY", "INVALID_QUERY_LIST", "INVALID_HEADER_NAME", "INVALID_HEADER_VALUE", "RESERVED_HEADER", \
+			"INVALID_FIELD_NAME", "INVALID_FILE_FIELD", "INVALID_FILENAME", "INVALID_CONTENT_TYPE", \
+			"INVALID_JSON_VALUE", "INVALID_UTF8", "INVALID_JSON", "UNSUPPORTED_MEDIA_TYPE", "TYPE_MISMATCH", \
+			"REQUIRED", "NULL_NOT_ALLOWED", "INVALID_INTEGER", "INVALID_NUMBER", "NOT_FINITE", "MAX_DEPTH", \
+			"MIN_LENGTH", "MAX_LENGTH", "ENUM", "OUT_OF_RANGE", "VALUE_NEGATIVE", "DISCRIMINATOR_INVALID", \
+			"DISCRIMINATOR_REQUIRED", "ONE_OF_AMBIGUOUS", "ONE_OF_NO_MATCH", "ANY_OF_NO_MATCH", \
+			"ALL_OF_MISMATCH", "COMPOSITION_CONFLICT", "HTTP_STATUS_MISMATCH", "MISSING_VALIDATION", \
+			"MISSING_RESPONSE", "START_FAILED", "TIMEOUT", "NETWORK", "BODY_TOO_LARGE", "REDIRECT_DISABLED":
+				return code
+			_:
+				return "OTHER"
+
 	## Checks whether a generated client may decode the payload for the actual HTTP status.
 	func can_decode() -> bool:
 		if status < 100 or status > 599:
@@ -312,6 +379,22 @@ class Response extends RefCounted:
 			return TransportFailure.ENGINE_FAILURE
 		return transport_failure
 
+	## Preserve only Godot's HTTPRequest.Result values in detached snapshots.
+	func safe_engine_result() -> int:
+		return engine_result if engine_result >= HTTPRequest.RESULT_SUCCESS and engine_result <= HTTPRequest.RESULT_TIMEOUT else -1
+
+	## Guard against arbitrary integer values cast to Error by custom adapters.
+	func safe_start_error() -> Error:
+		return start_error if start_error >= OK and start_error <= ERR_PRINTER_ON_FIRE else FAILED
+
+	## A cancelled HTTPRequest resets its internal client before completion.
+	func safe_client_status() -> int:
+		return client_status if client_status >= HTTPClient.STATUS_DISCONNECTED and client_status <= HTTPClient.STATUS_TLS_HANDSHAKE_ERROR else -1
+
+	## Any reported line must fit in the original response bytes.
+	func safe_json_error_line() -> int:
+		return json_error_line if json_error_line > 0 and json_error_line <= raw.size() + 1 else 0
+
 	## Allows only the transport's fixed error codes in signals and metric series.
 	static func metric_error_code(code: String) -> String:
 		match code:
@@ -359,6 +442,16 @@ class OperationDiagnostic extends RefCounted:
 	var engine_result: int
 	## Godot error returned by the initial dispatch, normalized to a known error.
 	var start_error: Error
+	## Safe engine or validation code, without arbitrary issue text.
+	var issue_code: String
+	## HTTPClient.Status before local cancellation or timeout, or -1 when unknown.
+	var client_status: int
+	## One-based JSON syntax error line, or zero when absent.
+	var json_error_line: int
+	## Configured HTTP response byte limit, or -1 when unavailable.
+	var body_size_limit: int
+	## Observed scheme combination, independent of the browser's blocking decision.
+	var web_https_to_http: bool
 
 	## Copies safe scalar fields and phase timings from [param response] under the static contract [param name].
 	func _init(name: String, response: Response) -> void:
@@ -378,12 +471,13 @@ class OperationDiagnostic extends RefCounted:
 		http_failure = response.http_failure()
 		data_failure = response.data_failure()
 		failed_stage = response.failed_stage
-		engine_result = response.engine_result
-		if engine_result < HTTPRequest.RESULT_SUCCESS or engine_result > HTTPRequest.RESULT_TIMEOUT:
-			engine_result = -1
-		start_error = response.start_error
-		if start_error < OK or start_error > ERR_PRINTER_ON_FIRE:
-			start_error = FAILED
+		issue_code = response.issue_code()
+		engine_result = response.safe_engine_result()
+		start_error = response.safe_start_error()
+		client_status = response.safe_client_status()
+		json_error_line = response.safe_json_error_line()
+		body_size_limit = maxi(-1, response.body_size_limit)
+		web_https_to_http = response.web_https_to_http
 
 	## Use only IDs from the contract. A user-provided value could resemble an identifier.
 	static func is_valid_operation(name: String) -> bool:

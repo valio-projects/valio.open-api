@@ -169,7 +169,8 @@ func _test_responses() -> void:
 	_check(not response.ok and response.error == "HTTP_ERROR" and response.status == 302, "redirect disabled")
 	_client.body_size_limit = 2
 	response = await _client.request(HTTPClient.METHOD_GET, "/array")
-	_check(not response.ok and response.error == "BODY_TOO_LARGE", "body limit")
+	_check(not response.ok and response.error == "BODY_TOO_LARGE" and response.body_size_limit == 2
+			and response.issue_code() == "RESULT_BODY_SIZE_LIMIT_EXCEEDED", "body limit")
 	_issue(response, "response.body", "BODY_TOO_LARGE")
 	_client.body_size_limit = 4194304
 	_client.timeout = 0.1
@@ -182,6 +183,7 @@ func _test_responses() -> void:
 	_check(response.duration_ms > 0, "timeout reports elapsed real time")
 	var timeout := Transport.OperationDiagnostic.new("wait", response)
 	_check(timeout.error == "TIMEOUT" and timeout.transport_failure == Transport.TransportFailure.TIMEOUT
+			and timeout.client_status >= HTTPClient.STATUS_DISCONNECTED and timeout.issue_code == "TIMEOUT"
 			and timeout.duration_ms == response.duration_ms and timeout.issue_count == 1, "deadline diagnostic")
 	_issue(response, "transport.timeout", "TIMEOUT")
 	_client.timeout = 2.0
@@ -211,6 +213,18 @@ func _test_duration() -> void:
 
 func _test_failure_diagnostics() -> void:
 	var failure := Transport.TransportFailure
+	# Check the complete Result enum in the running engine, including separate file failures.
+	for name: String in ClassDB.class_get_integer_constant_list("HTTPRequest", true):
+		if not name.begins_with("RESULT_") or name == "RESULT_SUCCESS":
+			continue
+		var code := ClassDB.class_get_integer_constant("HTTPRequest", name)
+		var result := Codec.decode(code, 503, [], [])
+		var event := Transport.OperationEvent.new(Transport.OperationCall.new("fetch", _phase),
+				Transport.OperationPhase.FAILED, 0, result)
+		var diagnostic := Transport.OperationDiagnostic.new("fetch", result)
+		_check(event.issue_code == name and diagnostic.issue_code == name and event.engine_result == code
+				and diagnostic.engine_result == code and diagnostic.status == 503 and not diagnostic.ok,
+				"retain the precise HTTPRequest result and available status: " + name)
 	var mapped := {
 		HTTPRequest.RESULT_CANT_CONNECT: failure.CONNECT,
 		HTTPRequest.RESULT_CANT_RESOLVE: failure.DNS,
@@ -232,6 +246,7 @@ func _test_failure_diagnostics() -> void:
 			"malformed body keeps forbidden status category")
 	var rejected := Transport.OperationDiagnostic.new("fetch", forbidden)
 	_check(rejected.error == "INVALID_RESPONSE" and rejected.issue_count == 1
+			and rejected.issue_code == "INVALID_JSON" and rejected.json_error_line == 1
 			and rejected.failed_stage == Stage.HTTP_RECEIVE
 			and rejected.data_failure == Transport.DataFailure.INVALID_JSON
 			and rejected.http_failure == Transport.HttpFailure.FORBIDDEN, "retain HTTP and decoding failures together")
@@ -243,11 +258,23 @@ func _test_failure_diagnostics() -> void:
 			and invalid.data_failure() == Transport.DataFailure.INVALID_ADAPTER, "invalid engine status")
 	var truncated := Codec.decode(HTTPRequest.RESULT_SUCCESS, 200, ["Content-Type: application/json"], [49, 0, 50])
 	_check(not truncated.ok and truncated.failed_stage == Stage.DESERIALIZATION
+			and truncated.issue_code() == "INVALID_UTF8" and truncated.json_error_line == 0
 			and truncated.data_failure() == Transport.DataFailure.INVALID_UTF8,
 			"lossy conversion has a distinct category")
 	var limited := Codec.decode(HTTPRequest.RESULT_SUCCESS, 429, ["Retry-After: Fri, 31 Dec 2032 10:30:45 GMT"], [])
 	_check(limited.http_failure() == Transport.HttpFailure.RATE_LIMITED
 			and limited.header_value("retry-after") == "Fri, 31 Dec 2032 10:30:45 GMT", "rate limit and complete header value")
+	var syntax := Codec.decode(HTTPRequest.RESULT_SUCCESS, 200, ["Content-Type: application/json"],
+			'{\n"private": }'.to_utf8_buffer())
+	_check(syntax.issue_code() == "INVALID_JSON" and syntax.json_error_line == 2,
+			"the failing parser line is one-based and excludes the offending text")
+	var browser := Codec.decode(HTTPRequest.RESULT_CONNECTION_ERROR, 0, [], [])
+	browser.transport_failure = failure.WEB_REJECTED
+	browser.web_https_to_http = true
+	var blocked := Transport.OperationDiagnostic.new("fetch", browser)
+	_check(blocked.issue_code == "WEB_REJECTED" and blocked.web_https_to_http
+			and blocked.engine_result == HTTPRequest.RESULT_CONNECTION_ERROR and blocked.status == 0,
+			"browser rejection and page scheme do not imply a specific block reason")
 
 
 func _test_validation() -> void:
@@ -258,6 +285,7 @@ func _test_validation() -> void:
 	var response := await _client.request(HTTPClient.METHOD_GET, "//invalid")
 	_check(response.error == "INVALID_REQUEST", "invalid path")
 	_issue(response, "request.path", "INVALID_PATH")
+	_check(response.issue_code() == "INVALID_PATH", "invalid address path has a stable detail")
 	response = await _client.request(HTTPClient.METHOD_GET, "/a", {"invalid": {}})
 	_check(response.error == "INVALID_REQUEST", "nested query")
 	_issue(response, "request.query.invalid", "TYPE_MISMATCH")
@@ -282,6 +310,19 @@ func _test_validation() -> void:
 	_client.base_url = saved
 	_check(response.error == "INVALID_REQUEST", "invalid base URL")
 	_issue(response, "transport.base_url", "INVALID_URL")
+	_check(response.issue_code() == "INVALID_URL", "unsafe URL is never the diagnostic label")
+	_client.base_url = "https://example.test:65536"
+	response = await _client.request(HTTPClient.METHOD_GET, "/a")
+	_client.base_url = saved
+	_check(response.issue_code() == "INVALID_PORT" and response.engine_result == -1, "invalid port before dispatch")
+	for address: String in ["http://[:::]", "http://127.0.0.999", "https://a..example"]:
+		_client.base_url = address
+		response = await _client.request(HTTPClient.METHOD_GET, "/a")
+		_check(response.issue_code() == "INVALID_URL" and response.engine_result == -1,
+				"malformed address rejected before DNS")
+	_client.base_url = saved
+	_check(Codec.encode(Transport.Request.new(HTTPClient.METHOD_GET, "/a"), "http://[::1]:8080", {}, "") != null,
+			"valid bracketed IPv6 and port")
 	_client.timeout = -1
 	response = await _client.request(HTTPClient.METHOD_GET, "/a")
 	_check(response.error == "INVALID_REQUEST", "invalid timeout")

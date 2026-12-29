@@ -78,6 +78,10 @@ func _copy(reply: Response) -> Response:
 	copy.status = reply.status
 	copy.engine_result = reply.engine_result
 	copy.start_error = reply.start_error
+	copy.client_status = reply.client_status
+	copy.json_error_line = reply.json_error_line
+	copy.body_size_limit = reply.body_size_limit
+	copy.web_https_to_http = reply.web_https_to_http
 	copy.transport_failure = reply.transport_failure
 	copy.ok = reply.ok
 	if not copy.ok:

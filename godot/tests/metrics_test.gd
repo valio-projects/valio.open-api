@@ -81,6 +81,7 @@ func _test_operation_diagnostic() -> void:
 	reply.duration_ms = 9
 	var sample := Transport.OperationDiagnostic.new("Store.fetch-v2", reply)
 	_check(sample.operation == "Store.fetch-v2" and not sample.ok and sample.error == "OTHER"
+			and sample.issue_code == "OTHER"
 			and sample.status == 429 and sample.http_failure == Transport.HttpFailure.RATE_LIMITED,
 			"only the static identifier and known categories supply text")
 	_check(sample.duration_ms == 9 and sample.response_bytes == 7 and sample.issue_count == 1,
@@ -89,11 +90,14 @@ func _test_operation_diagnostic() -> void:
 		if property.usage & PROPERTY_USAGE_SCRIPT_VARIABLE:
 			_check(property.name in ["operation", "operation_id", "elapsed_ms", "phase_timings", "attempt",
 					"ok", "status", "error", "duration_ms", "issue_count", "response_bytes", "transport_failure",
-					"http_failure", "data_failure", "failed_stage", "engine_result", "start_error"],
+					"http_failure", "data_failure", "failed_stage", "engine_result", "start_error", "issue_code",
+					"client_status", "json_error_line", "body_size_limit", "web_https_to_http"],
 					"no request, response, headers, payload or validation object on a diagnostic")
 	reply.status = 700
 	reply.duration_ms = -1
 	reply.engine_result = 700
+	reply.client_status = 700
+	reply.json_error_line = 700
 	reply.validation = null
 	reply.raw.clear()
 	_check(sample.status == 429 and sample.issue_count == 1 and sample.response_bytes == 7,
@@ -101,6 +105,7 @@ func _test_operation_diagnostic() -> void:
 	for invalid: String in ["/items?token=private", "x".repeat(129), "fetch\nprivate"]:
 		sample = Transport.OperationDiagnostic.new(invalid, reply)
 		_check(sample.operation.is_empty() and sample.status == 0 and sample.engine_result == -1
+				and sample.client_status == -1 and sample.json_error_line == 0
 				and sample.duration_ms == 0 and sample.issue_count == 0, "normalize custom transport results")
 	reply = Response.new("INVALID_REQUEST", "private path", "REQUIRED")
 	sample = Transport.OperationDiagnostic.new("fetch", reply)
@@ -111,8 +116,15 @@ func _test_operation_diagnostic() -> void:
 	reply.start_error = ERR_CANT_CONNECT
 	reply.transport_failure = Transport.TransportFailure.START_FAILED
 	sample = Transport.OperationDiagnostic.new("fetch", reply)
-	_check(sample.start_error == ERR_CANT_CONNECT and sample.transport_failure == Transport.TransportFailure.START_FAILED,
+	_check(sample.start_error == ERR_CANT_CONNECT and sample.issue_code == "ERR_CANT_CONNECT"
+			and sample.transport_failure == Transport.TransportFailure.START_FAILED,
 			"preserve request start failures independently of completion results")
+	for code: Error in [ERR_UNCONFIGURED, ERR_BUSY, ERR_INVALID_PARAMETER, ERR_CANT_CONNECT, ERR_CANT_RESOLVE]:
+		reply.start_error = code
+		var event := Transport.OperationEvent.new(Transport.OperationCall.new("fetch", Signal()),
+				Transport.OperationPhase.FAILED, 0, reply)
+		_check(event.start_error == code and event.engine_result == -1 and event.issue_code.begins_with("ERR_"),
+				"the failure event retains dispatch errors without inventing an engine completion")
 
 
 func _check(condition: bool, label: String) -> void:

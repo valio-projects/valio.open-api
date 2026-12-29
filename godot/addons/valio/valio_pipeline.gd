@@ -15,6 +15,8 @@ var request: Request
 var response: Response
 var operation: Types.OperationCall
 var stage := Types.FailureStage.APPLICATION
+var body_size_limit := -1
+var web_https_to_http := false
 var _started_ms := Time.get_ticks_msec()
 var _base_url: String
 var _headers: Dictionary
@@ -103,6 +105,8 @@ func finish(reply: Response) -> void:
 		reply.failed_stage = Types.FailureStage.NONE
 	elif reply.failed_stage == Types.FailureStage.NONE:
 		reply.failed_stage = stage
+	reply.body_size_limit = body_size_limit
+	reply.web_https_to_http = web_https_to_http
 	if operation != null:
 		reply.operation_id = operation.operation_id
 		reply.attempt = operation.attempt

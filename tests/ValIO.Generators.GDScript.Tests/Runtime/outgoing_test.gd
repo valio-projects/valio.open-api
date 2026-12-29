@@ -51,6 +51,7 @@ func _initialize() -> void:
 	)
 	var missing := await api.submit_item_request(null)
 	_assert_rejected(missing.response, http, "request", "REQUIRED")
+	assert(missing.response.failed_stage == Transport.FailureStage.VALIDATION)
 	_assert_lifecycle("submitItem", [Phase.VALIDATION, Phase.FAILED], missing.response)
 	assert(_failures == ["submitItem INVALID_REQUEST 0 request"])
 	_failures.clear()
@@ -61,11 +62,14 @@ func _initialize() -> void:
 	_lifecycle.clear()
 	result = await api.submit_item(FailedWriter.new())
 	_assert_rejected(result, http, "request.body.values", "MAX_DEPTH")
+	assert(result.failed_stage == Transport.FailureStage.SERIALIZATION)
+	assert(result.issue_code() == "MAX_DEPTH")
 	_assert_lifecycle("submitItem", [Phase.VALIDATION, Phase.SERIALIZATION, Phase.FAILED], result)
 	result = await api.submit_batch([item, FailedWriter.new()])
 	_assert_rejected(result, http, "request.body[1].values", "MAX_DEPTH")
 	result = await api.submit_item(item)
 	_assert_rejected(result, http, "request.body.amount", "INVALID_INTEGER")
+	assert(result.issue_code() == "INVALID_INTEGER")
 
 	var request := Api.SubmitItemRequest.new()
 	request.body = item
@@ -118,6 +122,7 @@ func _initialize() -> void:
 	result = await api.submit_count(0)
 	assert(result.error == "private" and _failures.size() == 1)
 	assert(result.metric_error() == "OTHER")
+	assert(result.failed_stage == Transport.FailureStage.APPLICATION)
 	_assert_lifecycle("submitCount", [Phase.VALIDATION, Phase.SERIALIZATION, Phase.REQUEST, Phase.FAILED], result)
 	http.free()
 	var completions: Array[String] = []
@@ -139,6 +144,7 @@ func _assert_lifecycle(operation: String, phases: Array[Transport.OperationPhase
 		var event: Transport.OperationEvent = _lifecycle[index + 1]
 		assert(event.operation == operation and event.phase == phases[index] and event.elapsed_ms >= 0)
 		if event.phase == Phase.FAILED:
+			assert(event.failed_stage == response.failed_stage)
 			assert(event.status == response.status and event.error == response.metric_error())
 			assert(event.transport_failure == response.transport_failure and event.http_failure == response.http_failure())
 	_lifecycle.clear()

@@ -20,6 +20,8 @@ class Delayed extends Transport:
 			var failure := Response.new("HTTP_ERROR")
 			failure.status = 422
 			failure.duration_ms = 25
+			failure.body_size_limit = 1234
+			failure.web_https_to_http = true
 			failure.has_error_data = true
 			if path == "/error":
 				failure.error_data = {"items": [7]}
@@ -79,7 +81,8 @@ func _check_shared_errors() -> bool:
 				if not reply or reply.error != "INVALID_RESPONSE" or reply.validation.ok:
 					return false
 				continue
-			if not reply.has_error_data or reply.duration_ms != 25 or reply.status != 422:
+			if not reply.has_error_data or reply.duration_ms != 25 or reply.status != 422 \
+					or reply.body_size_limit != 1234 or not reply.web_https_to_http:
 				return false
 			if path == "/null" and reply.error_data != null:
 				return false

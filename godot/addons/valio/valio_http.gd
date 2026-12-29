@@ -123,6 +123,7 @@ func _send(source: Request, operation: OperationCall) -> Response:
 		return call.response
 
 	http.body_size_limit = body_size_limit
+	call.body_size_limit = http.body_size_limit
 	http.max_redirects = 0
 	http.process_mode = Node.PROCESS_MODE_ALWAYS
 	http.request_completed.connect(_on_completed.bind(http), CONNECT_ONE_SHOT)
@@ -143,6 +144,9 @@ func _send(source: Request, operation: OperationCall) -> Response:
 func _dispatch(message: Codec.Message, http: HTTPRequest) -> void:
 	var call := _pending[http]
 	call.stage = FailureStage.HTTP_SEND
+	if OS.has_feature("web") and message.url.begins_with("http://"):
+		var location := JavaScriptBridge.get_interface("location")
+		call.web_https_to_http = location != null and location.protocol == "https:"
 	if call.operation != null:
 		call.operation.enter(OperationPhase.HTTP_SEND)
 		if call.response != null:
@@ -159,8 +163,12 @@ func _dispatch(message: Codec.Message, http: HTTPRequest) -> void:
 
 func _abort(http: HTTPRequest, code: String) -> void:
 	if _pending.has(http):
-		http.cancel_request()
 		var reply := Response.new(code)
+		if _pending[http].stage == FailureStage.HTTP_SEND:
+			reply.client_status = http.get_http_client_status()
+			if reply.client_status == HTTPClient.STATUS_BODY:
+				reply.failed_stage = FailureStage.HTTP_RECEIVE
+		http.cancel_request()
 		if code == "TIMEOUT":
 			reply.transport_failure = TransportFailure.TIMEOUT
 			reply.validation.add("transport.timeout", "TIMEOUT")
@@ -174,9 +182,11 @@ func _on_completed(result: int, status: int, response_headers: PackedStringArray
 		return
 	call.stage = FailureStage.HTTP_RECEIVE
 	var reply := Codec.decode(result, status, response_headers, body)
-	if OS.has_feature("web") and status == 0 and reply.error == "NETWORK":
+	reply.body_size_limit = call.body_size_limit
+	reply.web_https_to_http = call.web_https_to_http
+	if OS.has_feature("web") and status == 0 and result == HTTPRequest.RESULT_CONNECTION_ERROR:
 		reply.transport_failure = _browser_failure()
-		if reply.transport_failure in [TransportFailure.WEB_OFFLINE, TransportFailure.WEB_CSP_BLOCKED]:
+		if reply.transport_failure == TransportFailure.WEB_CSP_BLOCKED:
 			reply.failed_stage = FailureStage.HTTP_SEND
 	if call.operation != null:
 		call.operation.enter(OperationPhase.HTTP_RECEIVE, reply)
