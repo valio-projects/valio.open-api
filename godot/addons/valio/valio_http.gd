@@ -96,6 +96,12 @@ func send(source: Request) -> Response:
 	return await _send(source, null)
 
 
+## Sends [param source] on behalf of [param operation], retaining middleware metadata and phase signals.
+## A retry decorator can pass a fresh request while keeping the generated operation's clock.
+func send_operation(source: Request, operation: OperationCall) -> Response:
+	return await _send(source, operation)
+
+
 func _send(source: Request, operation: OperationCall) -> Response:
 	if _exiting or not is_inside_tree() or is_queued_for_deletion():
 		return Response.new("CANCELLED")

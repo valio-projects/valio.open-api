@@ -65,6 +65,10 @@ class OperationCall extends RefCounted:
 	## Allocate a snapshot only when observed. An observer cannot mutate the live reply.
 	func enter(stage: OperationPhase, reply: Response = null) -> void:
 		var elapsed := Time.get_ticks_msec() - _started_ms
+		# Live listeners see all attempts. The response describes only the final exchange.
+		if stage == OperationPhase.HTTP_SEND:
+			_timings.erase(OperationPhase.HTTP_RECEIVE)
+			_timings.erase(OperationPhase.HTTP_SEND)
 		_timings[stage] = elapsed
 		if not _phases.is_null() and _phases.has_connections():
 			_phases.emit(OperationEvent.new(self, stage, elapsed, reply))
