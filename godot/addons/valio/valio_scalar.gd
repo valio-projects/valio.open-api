@@ -75,6 +75,49 @@ static func as_bool(value: Variant) -> Variant:
 	return null
 
 
+## Return lowercase text for a declared boolean field, or null on invalid input.
+## Numeric zero and one are logical here only because the caller selected this codec.
+static func as_bool_text(value: Variant) -> Variant:
+	var flag: Variant = as_bool(value)
+	if not flag is bool:
+		return null
+	return "true" if flag else "false"
+
+
+## Preserve signed 64-bit precision when an integer must travel as text.
+## Opaque strings such as order references must bypass this conversion.
+static func as_int_text(value: Variant) -> Variant:
+	var number: Variant = as_int(value)
+	return str(number) if number is int else null
+
+
+## Return plain decimal text for a declared numeric field. Do not round a decimal
+## string through binary64 or turn a nonfinite value into a JSON null literal.
+static func as_number_text(value: Variant) -> Variant:
+	var whole: Variant = as_int_text(value)
+	if whole is String:
+		return whole
+	var number: Variant = as_float(value)
+	if not number is float or absf(number) > MAX_SAFE_FLOAT_INTEGER:
+		return null
+	if value is String:
+		var decimal := _decimal.search(value.strip_edges())
+		var integral := decimal.get_string(1).lstrip("+-0")
+		var sign := "-" if decimal.get_string(1).begins_with("-") else ""
+		return sign + ("0" if integral.is_empty() else integral) + "." + decimal.get_string(2).rstrip("0")
+	# The shortest full precision representation may use a negative exponent.
+	# Positive exponents here would imply an integral double already handled above.
+	var text := String.num_scientific(absf(number)).to_lower()
+	var sign := "-" if number < 0.0 else ""
+	if not text.contains("e"):
+		return sign + text
+	var exponent := text.get_slice("e", 1).to_int()
+	var digits := text.get_slice("e", 0).replace(".", "")
+	if exponent >= 0:
+		return null
+	return sign + "0." + "0".repeat(-exponent - 1) + digits
+
+
 ## Validate a complete UTC timestamp including Gregorian leap years.
 ## Preserve fractional digits and allow an explicit +00:00 offset.
 static func as_utc_datetime(value: Variant) -> Variant:

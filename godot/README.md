@@ -258,6 +258,8 @@ Enable `coerce` only for fields whose wire contract allows alternative represent
 | `TextValue` | String with its original spelling, including leading zeros and whitespace. | None. |
 | `UtcValue` | Trimmed UTC timestamp with a valid Gregorian date, year 0001–9999, uppercase `T`, hours, minutes, seconds and `Z` or `+00:00`. Optional fractional seconds retain every digit. | None. |
 
+When the destination contract requires scalar **text**, use `as_bool_text`, `as_int_text` or `as_number_text`. These functions return canonical strings or `null`. Keep `TextValue` strict for identifiers, signed material and formatted labels.
+
 Decimal text allows surrounding whitespace, an optional sign and digits, optionally followed by a decimal point and more digits. Exponents, thousands separators and booleans are rejected as numeric input.
 
 ```gdscript
@@ -265,6 +267,9 @@ const Scalar := preload("res://addons/valio/valio_scalar.gd")
 
 func check_scalar_examples() -> void:
     assert(Scalar.as_int("9223372036854775807") == 9223372036854775807)
+    assert(Scalar.as_bool_text(0) == "false")
+    assert(Scalar.as_int_text(123) == "123")
+    assert(Scalar.as_number_text("001.2500") == "1.25")
     assert(Scalar.as_float("1e3") == null)
     assert(Scalar.as_bool(" FaLSe ") == false)
     assert(Scalar.as_utc_datetime("2025-02-29T00:00:00Z") == null)

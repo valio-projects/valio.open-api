@@ -1,5 +1,7 @@
 extends SceneTree
 ## Exercise nullable wire values through the runtime, without generated classes.
+## Bidirectional codecs for fields declared as scalar text.
+const Scalar := preload("res://addons/valio/valio_scalar.gd")
 const Optional := preload("res://addons/valio/valio_optional.gd")
 const Validation := preload("res://addons/valio/valio_validation.gd")
 
@@ -45,6 +47,7 @@ func _presence() -> void:
 ## Check explicit defaults, independent conversions, bad dates and invalid numbers.
 func _initialize() -> void:
 	_presence()
+	_text_scalars()
 	var source := {"n": 0, "x": 0.0, "b": false, "s": "", "t": "2024-02-29T13:10:17.1234567Z"}
 	var n := Optional.IntValue.new(source, "n")
 	var x := Optional.FloatValue.new(source, "x")
@@ -68,3 +71,22 @@ func _initialize() -> void:
 	_check(not Optional.FloatValue.new({"f":INF}, "f").has_value(), "finite")
 	print("ValIO nullable: %d checks, %d failures" % [_checks, _failed])
 	quit(1 if _failed else 0)
+
+
+## Assert exact output and type. Opaque text continues to use the strict TextValue path.
+func _text_scalars() -> void:
+	for raw: Variant in [false, 0, 0.0, "0", " FALSE "]:
+		_check(is_same(Scalar.as_bool_text(raw), "false"), "canonical false")
+	for raw: Variant in [true, 1, 1.0, "1", " TrUe "]:
+		_check(is_same(Scalar.as_bool_text(raw), "true"), "canonical true")
+	for raw: Variant in [null, [], {}, "yes", "01", 2, NAN]:
+		_check(Scalar.as_bool_text(raw) == null, "reject malformed boolean")
+	for raw: Variant in [null, true, [], {}, "1x", INF, NAN, 9007199254740992.0]:
+		_check(Scalar.as_int_text(raw) == null and Scalar.as_number_text(raw) == null, "reject malformed number")
+	_check(Scalar.as_int_text(" -000.0 ") == "0", "canonical integer zero")
+	_check(Scalar.as_int_text(9223372036854775807) == "9223372036854775807", "preserve int64")
+	_check(Scalar.as_int_text(1.25) == null, "no truncation")
+	_check(Scalar.as_number_text(" -000.1200 ") == "-0.12", "decimal text")
+	_check(Scalar.as_number_text(" +001.00000000000000001 ") == "1.00000000000000001", "exact decimal digits")
+	_check(Scalar.as_number_text(-0.0000000125) == "-0.0000000125", "plain decimal for tiny measurement")
+	_check(Scalar.as_number_text(42.5) == "42.5", "native decimal")
