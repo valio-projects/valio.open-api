@@ -270,6 +270,25 @@ func check_scalar_examples() -> void:
     assert(Scalar.as_utc_datetime("2025-02-29T00:00:00Z") == null)
 ```
 
+## Opt-in operation diagnostics
+
+Connect `api.operation_diagnosed` to receive one `Transport.OperationDiagnostic` per generated call after request validation or response decoding. This includes local rejections, HTTP and transport failures, timeouts and cancellations. Concurrent callers sharing one GET each receive their own completion. Direct calls to `http.request()` or `http.send()` bypass the generated client. With no subscribers the client skips creating the snapshot.
+
+```gdscript
+var failed_calls := 0
+
+func _connect_diagnostics() -> void:
+    api.operation_diagnosed.connect(_observe_operation)
+
+func _observe_operation(sample: Transport.OperationDiagnostic) -> void:
+    if not sample.ok:
+        failed_calls += 1
+```
+
+The snapshot contains `operation`, `ok`, `status`, `error`, transport `duration_ms`, `issue_count` and `response_bytes` (the size of `reply.raw`). It preserves `http_failure` and `transport_failure` independently, plus the Godot `engine_result` and `start_error`. Operation IDs use the metrics rules below. An invalid ID becomes an empty string. Custom error text becomes `OTHER`. The snapshot excludes paths, headers, payloads and individual validation issues.
+
+Subscribers share the same snapshot independently of the caller's response. Treat it as read-only. The application chooses which fields to retain, how often to sample and where to send them. Exclude the operation used to submit diagnostics if it uses this client.
+
 ## Opt-in operation metrics
 
 Keep a reference to [valio_metrics.gd](addons/valio/valio_metrics.gd) and connect it once to the generated client. Collection stays in memory. The collector does no logging or network I/O.
@@ -299,6 +318,6 @@ godot --headless --path godot --script res://tests/optional_test.gd
 godot --headless --path godot --script res://tests/callbacks_test.gd
 ```
 
-The first test starts a TCP server on an ephemeral IPv4 loopback port. It verifies wire bytes for JSON, binary and form requests, status handling, malformed error responses, token injection, anonymous calls, middleware timing and order, parallelism and cancellation. It exits with a nonzero status on failure or a stalled request. The second test uses a delayed transport to check sharing, independent diagnostics and payloads, and isolation between sessions. The third checks validation paths, decoding eligibility, nesting, branch isolation and form metadata. The fourth uses a local completion signal to check metric grouping, error filtering, capacity and reset.
+The first test starts a TCP server on an ephemeral IPv4 loopback port. It verifies wire bytes for JSON, binary and form requests, status handling, malformed error responses, token injection, anonymous calls, middleware timing and order, parallelism and cancellation. It exits with a nonzero status on failure or a stalled request. The second test uses a delayed transport to check sharing, independent diagnostics and payloads, and isolation between sessions. The third checks validation paths, decoding eligibility, nesting, branch isolation and form metadata. The fourth checks the diagnostic field list, snapshot isolation, metric grouping, error filtering, capacity and reset.
 
 `optional_test.gd` exercises all five wrappers across required, optional, nullable and non-nullable inputs, including round trips and rejected values. `callbacks_test.gd` covers callable lifetimes, bound arguments, trailing defaults, predicate results, missing responses, early cancellation and cleanup while a callback is suspended.

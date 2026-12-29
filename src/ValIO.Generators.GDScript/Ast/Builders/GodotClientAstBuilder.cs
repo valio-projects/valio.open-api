@@ -42,7 +42,11 @@ internal sealed class GodotClientAstBuilder(
         var bodies = new GodotRequestBodyAstBuilder(document, typeMapper, context.Configuration.GenerateModels,
             json, model => Id(Import(model)));
         var methods = new List<MethodDeclarationNode>();
-        var names = new HashSet<string>(StringComparer.Ordinal) { GodotClientValidationAstBuilder.SignalName, GodotClientValidationAstBuilder.CompletedSignalName };
+        var names = new HashSet<string>(StringComparer.Ordinal)
+        {
+            GodotClientValidationAstBuilder.SignalName, GodotClientValidationAstBuilder.CompletedSignalName,
+            GodotClientValidationAstBuilder.DiagnosedSignalName
+        };
         var contracts = new List<(string Name, IrOperation Operation, IReadOnlyList<GodotArgument> Arguments)>();
         var needsRequestError = false;
         var validators = new GodotParameterValidationAstBuilder(naming, document);
@@ -108,6 +112,7 @@ internal sealed class GodotClientAstBuilder(
             .. _imports.Values,
             GodotClientValidationAstBuilder.Signal(),
             GodotClientValidationAstBuilder.Completed(),
+            GodotClientValidationAstBuilder.Diagnosed(),
             new PropertyDeclarationNode(new("_transport"), TypeOf("Transport")),
             new MethodDeclarationNode(new("_init"), TypeOf("void"),
                 [new ParameterDeclarationNode(new("transport"), TypeOf("Transport"))],

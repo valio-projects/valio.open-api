@@ -52,6 +52,10 @@ func _test_request() -> void:
 			{"a &b": ["x+y", "z #"], "b": false, "omit": null},
 			{"X-List": ["one", "two"], "X-Skip": null}, {&"text": &"你好", "number": 123})
 	_check(response.ok and response.status == 201 and response.error.is_empty(), "PATCH status")
+	var success := Transport.OperationDiagnostic.new("patch", response)
+	_check(success.ok and success.status == 201 and success.error.is_empty()
+			and success.response_bytes == response.raw.size() and success.engine_result == HTTPRequest.RESULT_SUCCESS,
+			"successful operation diagnostic")
 	_check(response.data is Dictionary and response.data.get("ok") == true, "JSON envelope")
 	_check(response.headers.has("X-Repeat: 1") and response.headers.has("X-Repeat: 2"), "repeated headers")
 	if _received.is_empty():
@@ -172,6 +176,9 @@ func _test_responses() -> void:
 	paused = false
 	_check(not response.ok and response.error == "TIMEOUT" and response.status == 0, "real-time timeout while paused")
 	_check(response.duration_ms > 0, "timeout reports elapsed real time")
+	var timeout := Transport.OperationDiagnostic.new("wait", response)
+	_check(timeout.error == "TIMEOUT" and timeout.transport_failure == Transport.TransportFailure.TIMEOUT
+			and timeout.duration_ms == response.duration_ms and timeout.issue_count == 1, "deadline diagnostic")
 	_issue(response, "transport.timeout", "TIMEOUT")
 	_client.timeout = 2.0
 
@@ -213,9 +220,15 @@ func _test_failure_diagnostics() -> void:
 		var reply := Codec.decode(result, 0, [], [])
 		_check(reply.error == "NETWORK" and reply.engine_result == result
 				and reply.transport_failure == mapped[result], "separate Godot failure diagnostic")
+		var sample := Transport.OperationDiagnostic.new("fetch", reply)
+		_check(sample.error == "NETWORK" and sample.engine_result == result
+				and sample.transport_failure == mapped[result], "retain the transport category after completion")
 	var forbidden := Codec.decode(HTTPRequest.RESULT_SUCCESS, 403, ["cOnTeNt-TyPe: application/problem+json"], "{".to_utf8_buffer())
 	_check(forbidden.error == "INVALID_RESPONSE" and forbidden.http_failure() == Transport.HttpFailure.FORBIDDEN,
 			"malformed body keeps forbidden status category")
+	var rejected := Transport.OperationDiagnostic.new("fetch", forbidden)
+	_check(rejected.error == "INVALID_RESPONSE" and rejected.issue_count == 1
+			and rejected.http_failure == Transport.HttpFailure.FORBIDDEN, "retain HTTP and decoding failures together")
 	var limited := Codec.decode(HTTPRequest.RESULT_SUCCESS, 429, ["Retry-After: Fri, 31 Dec 2032 10:30:45 GMT"], [])
 	_check(limited.http_failure() == Transport.HttpFailure.RATE_LIMITED
 			and limited.header_value("retry-after") == "Fri, 31 Dec 2032 10:30:45 GMT", "rate limit and complete header value")
@@ -273,6 +286,9 @@ func _test_lifecycle() -> void:
 	await process_frame
 	_check(results.size() == 2 and results[0].error == "CANCELLED" and results[1].error == "CANCELLED",
 			"cancelled each outstanding request exactly once")
+	var cancelled := Transport.OperationDiagnostic.new("wait", results[0])
+	_check(not cancelled.ok and cancelled.error == "CANCELLED" and cancelled.status == 0
+			and cancelled.engine_result == -1, "cancellation diagnostic without an HTTP result")
 	_collect(results)
 	root.remove_child(_client)
 	_check(results.size() == 3 and results[2].error == "CANCELLED", "exit tree wakes callers")

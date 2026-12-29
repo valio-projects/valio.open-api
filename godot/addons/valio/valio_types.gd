@@ -172,3 +172,58 @@ class Response extends RefCounted:
 				return code
 			_:
 				return "OTHER"
+
+
+## Detached snapshot for the generated client's operation_diagnosed signal.
+## Only the static contract ID and fixed categories may supply text.
+class OperationDiagnostic extends RefCounted:
+	## Accepted shape of a static operation identifier.
+	static var _operation_id := RegEx.create_from_string(r"^[A-Za-z_][A-Za-z0-9_.-]*\z")
+
+	## Static operation ID or an empty string when the supplied ID is malformed.
+	var operation: String
+	## True only when transport and schema decoding both succeeded.
+	var ok: bool
+	## HTTP status in 100..599 or zero if no HTTP status was available.
+	var status: int
+	## Closed error category, empty on success. Never derived from the response body.
+	var error: String
+	## Nonnegative elapsed transport time in milliseconds.
+	var duration_ms: int
+	## Number of schema issues, bounded by the validation budget.
+	var issue_count: int
+	## Size of buffered response bytes, excluding headers. Zero when no bytes were buffered.
+	var response_bytes: int
+	## Transport diagnosis after checking the enumeration range.
+	var transport_failure: TransportFailure
+	## HTTP category derived from the response status.
+	var http_failure: HttpFailure
+	## Godot HTTPRequest completion code or -1 before dispatch or when unknown.
+	var engine_result: int
+	## Godot error returned by the initial dispatch, normalized to a known error.
+	var start_error: Error
+
+	## Copies only safe scalars from [param response] under the static contract name [param operation_id].
+	func _init(operation_id: String, response: Response) -> void:
+		operation = operation_id if is_valid_operation(operation_id) else ""
+		ok = response.ok
+		status = response.status if response.status >= 100 and response.status <= 599 else 0
+		error = Response.metric_error_code(response.error)
+		duration_ms = maxi(0, response.duration_ms)
+		if response.validation != null:
+			issue_count = mini(Validation.MAX_ISSUES, response.validation.issues.size())
+		response_bytes = response.raw.size()
+		transport_failure = response.transport_failure
+		if transport_failure < TransportFailure.NONE or transport_failure > TransportFailure.WEB_CSP_BLOCKED:
+			transport_failure = TransportFailure.ENGINE_FAILURE
+		http_failure = response.http_failure()
+		engine_result = response.engine_result
+		if engine_result < HTTPRequest.RESULT_SUCCESS or engine_result > HTTPRequest.RESULT_TIMEOUT:
+			engine_result = -1
+		start_error = response.start_error
+		if start_error < OK or start_error > ERR_PRINTER_ON_FIRE:
+			start_error = FAILED
+
+	## Use only IDs from the contract. A user-provided value could resemble an identifier.
+	static func is_valid_operation(operation_id: String) -> bool:
+		return operation_id.length() <= 128 and _operation_id.search(operation_id) != null

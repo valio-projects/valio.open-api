@@ -2,8 +2,7 @@ extends RefCounted
 ## Opt-in, in-memory counters for the generated client's operation_completed signal.
 
 const Response := preload("valio_types.gd").Response
-
-static var _operation_id := RegEx.create_from_string(r"^[A-Za-z_][A-Za-z0-9_.-]*\z")
+const OperationDiagnostic := preload("valio_types.gd").OperationDiagnostic
 
 var _max_series: int
 var _series: Dictionary[String, Dictionary] = {}
@@ -18,7 +17,7 @@ func _init(max_series := 256) -> void:
 ## Records one completion using a static operation ID. Never supply request values as IDs.
 func record(operation: String, status: int, error: String, duration_ms: int, issue_count: int) -> void:
 	var counters := _overflow
-	if operation.length() <= 128 and _operation_id.search(operation) != null:
+	if OperationDiagnostic.is_valid_operation(operation):
 		var http_status := status if status >= 100 and status <= 599 else 0
 		var category := Response.metric_error_code(error)
 		var key := "%s|%d|%s" % [operation, http_status, category]

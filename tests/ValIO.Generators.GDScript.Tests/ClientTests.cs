@@ -67,6 +67,27 @@ public sealed class ClientTests
             .And.Contain("validation_failed.emit(", Exactly.Once());
     }
 
+    /// <summary>Checks that all operations share a lazy snapshot emitter and reserve its signal name.</summary>
+    /// <returns>A task that completes after rendering both client entry points.</returns>
+    [Test]
+    public async Task DiagnosticSignalIsAllocatedOnceAndCannotBeShadowed()
+    {
+        var operation = new IrOperation(Operation())
+        {
+            MethodName = "operationDiagnosed",
+            RequestBody = null,
+            QueryParameters = [
+                new() { Name = "operationDiagnosed", OriginalName = "flag", Type = Text, IsRequired = true }
+            ]
+        };
+        var code = await GenerateAsync(Context(operation, Operation()));
+        code.Should().Contain("signal operation_diagnosed(diagnostic: Transport.OperationDiagnostic)", Exactly.Once())
+            .And.Contain("func operation_diagnosed_2(operation_diagnosed_2: String)")
+            .And.Contain("operation_completed.emit(", Exactly.Once())
+            .And.Contain("if operation_diagnosed.has_connections():\n\t\toperation_diagnosed.emit(Transport.OperationDiagnostic.new(operation, response))")
+            .And.Contain("Transport.OperationDiagnostic.new(", Exactly.Once());
+    }
+
     /// <summary>Exercises argument collisions, original wire names and a nullable typed request body.</summary>
     /// <returns>A task that completes after rendering the client.</returns>
     [Test]

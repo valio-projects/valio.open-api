@@ -18,6 +18,15 @@ internal static class GodotClientValidationAstBuilder
     /// <summary>Reserves the completion hook for observations after status-specific validation.</summary>
     internal const string CompletedSignalName = "operation_completed";
 
+    /// <summary>Reserves the name of the optional per-operation diagnostic signal.</summary>
+    internal const string DiagnosedSignalName = "operation_diagnosed";
+
+    /// <summary>Describes the detached snapshot emitted after local validation or response decoding.</summary>
+    /// <returns>The typed signal shared by both client entry points.</returns>
+    public static GDScriptSignalNode Diagnosed() => new(new(DiagnosedSignalName), [
+        new(new("diagnostic"), TypeOf("Transport.OperationDiagnostic"))
+    ], new CommentNode("Emitted once per call with a diagnostic snapshot, without request or response payloads."));
+
     /// <summary>Exposes a bounded diagnostic surface with no user inputs, tokens or response payloads.</summary>
     /// <returns>The client completion signal shared by all transports and entry points.</returns>
     public static GDScriptSignalNode Completed() => new(new(CompletedSignalName), [
@@ -67,6 +76,10 @@ internal static class GodotClientValidationAstBuilder
             Expr(Invoke(Id(CompletedSignalName), "emit", Id("operation"), Member(response, "status"),
                 Invoke(response, "metric_error"), Member(response, "duration_ms"),
                 Invoke(Member(Member(response, "validation"), "issues"), "size"))),
+            new IfStatementNode(Invoke(Id(DiagnosedSignalName), "has_connections"), new BlockNode([
+                Expr(Invoke(Id(DiagnosedSignalName), "emit",
+                    Invoke(Member(Id("Transport"), "OperationDiagnostic"), "new", Id("operation"), response)))
+            ])),
             new IfStatementNode(Member(response, "ok"), new BlockNode([finish])),
             new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot, Invoke(codes, "has", error)),
                 new BlockNode([finish])),

@@ -6,6 +6,7 @@ extends Node
 const Types := preload("valio_types.gd")
 const Request := Types.Request
 const Response := Types.Response
+const OperationDiagnostic := Types.OperationDiagnostic
 const TransportFailure := Types.TransportFailure
 const HttpFailure := Types.HttpFailure
 const Validation := Types.Validation

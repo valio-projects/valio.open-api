@@ -98,7 +98,11 @@ func _enter_tree() -> void:
 	assert(cart.samples[0].amount == 2)
 ```
 
-Connect `client.validation_failed` to a method accepting `(operation: String, error: String, status: int, issues: Array[Api.Validation.Issue])`. Each invalid request or response emits once. The signal supplies an independent copy of the issues, without the model or raw response. A valid HTTP error only emits `operation_completed(operation, status, error, duration_ms, issue_count)`. Connect this signal to `metrics.record` from `valio_metrics.gd` for bounded local counters. Duration covers the transport and middleware. A local rejection has status zero. Keep dynamic keys and payloads out of metrics. The [runtime guide](../../godot/README.md) covers interceptors, cancellation and credential handling.
+Connect `client.validation_failed` to a method accepting `(operation: String, error: String, status: int, issues: Array[Api.Validation.Issue])`. Each invalid request or response emits once. The signal supplies an independent copy of the issues, without the model or raw response. Valid HTTP errors skip this signal.
+
+Connect `client.operation_completed(operation, status, error, duration_ms, issue_count)` to `metrics.record` from `valio_metrics.gd` for bounded local counters. Duration covers the transport and middleware. A local rejection has status zero.
+
+For detailed diagnostics, connect `client.operation_diagnosed` to a method accepting `(diagnostic: Api.Transport.OperationDiagnostic)`. Both entry points share one snapshot per call, created only for connected observers after request validation or response decoding. It includes the final error, response size and transport failure details without headers, request values or response bodies. Update the [runtime](../../godot/README.md) alongside regenerated clients. Custom transports must expose `OperationDiagnostic` through the transport contract.
 
 ## Tests
 

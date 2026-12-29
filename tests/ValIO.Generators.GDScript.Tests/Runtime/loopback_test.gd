@@ -37,8 +37,15 @@ func _run() -> void:
 	http.timeout = 3.0
 	var api := Api.new(http)
 	api.validation_failed.connect(_on_validation_failed)
+	var diagnostics: Array[Http.OperationDiagnostic] = []
+	api.operation_diagnosed.connect(func(event: Http.OperationDiagnostic) -> void:
+		diagnostics.append(event)
+	)
 	var result: Api.ChangeItemResponse = await api.change_item_request(null)
 	_issue(result.validation, "request", "REQUIRED")
+	_check(diagnostics.size() == 1 and diagnostics[0].operation == "changeItem"
+			and diagnostics[0].error == "INVALID_REQUEST" and diagnostics[0].status == 0
+			and diagnostics[0].issue_count == 1, "one diagnostic before dispatch")
 	_check(result.status_case == Api.ChangeItemResponse.Status.UNDECLARED, "local rejection has no HTTP case")
 	var request := Api.ChangeItemRequest.new()
 	request.path = null
@@ -81,8 +88,11 @@ func _run() -> void:
 	_events.clear()
 
 	request.headers.x_client_id = "editor-42"
+	diagnostics.clear()
 	result = await api.change_item_request(request)
 	_check(result.ok, "omit unset optional parameters")
+	_check(diagnostics.size() == 1 and diagnostics[0].ok and diagnostics[0].status == 200,
+			"typed and positional entry points share one diagnostic")
 	_check(result.validation.ok and result.validation.issues.is_empty(), "fresh validation per response")
 	request.path.item_id = "a/b +?"
 	request.query.notify = false
@@ -97,7 +107,11 @@ func _run() -> void:
 			"original headers and bytes")
 
 	request.path.item_id = "malformed"
+	diagnostics.clear()
 	result = await api.change_item_request(request)
+	_check(diagnostics.size() == 1 and not diagnostics[0].ok and diagnostics[0].status == 200
+			and diagnostics[0].error == "INVALID_RESPONSE" and diagnostics[0].issue_count == 1
+			and diagnostics[0].response_bytes == result.raw.size(), "diagnostic includes the final schema error")
 	_check(not result.ok and not result.has_data and result.data == null and result.status == 200
 			and result.error == "INVALID_RESPONSE" and result.response.data == {"revision": "wrong"},
 			"wrong JSON field type preserves the wire value outside typed data")
