@@ -272,6 +272,34 @@ func check_scalar_examples() -> void:
 
 ## Opt-in operation diagnostics
 
+Every generated call emits `operation_started(operation: String)` before its first validation check and one `operation_completed` at the end. Calling a typed request wrapper emits the same pair as a positional call. A batch produces one pair for the entire call. Use `operation_phase(event: Transport.OperationEvent)` for the intermediate stages.
+
+```gdscript
+func _connect_phases() -> void:
+    api.operation_phase.connect(_observe_phase)
+
+func _observe_phase(event: Transport.OperationEvent) -> void:
+    if event.phase == Transport.OperationPhase.FAILED:
+        print(event.operation, " ", event.operation_id, " ", event.error, " ", event.elapsed_ms)
+```
+
+| Phase | When emitted |
+|---|---|
+| `VALIDATION` | Before checking the request wrapper and parameters. |
+| `SERIALIZATION` | Before preparing wire values and validating the serialized body. |
+| `REQUEST` | Before handing off to the transport. |
+| `JOIN` | An eligible GET joined an in-flight call in `valio_queries.gd`. Only the owner emits HTTP events. Completed GETs are never cached. |
+| `HTTP_SEND` | The HTTP middleware and codec have prepared the request for dispatch. |
+| `HTTP_RECEIVE` | Godot completed the request and the HTTP codec classified its result, before response middleware. |
+| `DESERIALIZATION` | The generated decoder can inspect the status and select a schema, including declared error responses. |
+| `FAILED` | The operation failed, immediately before completion. |
+
+Only reached phases emit events. A missing request emits `VALIDATION` and `FAILED`. The built-in transport emits no polling events. A phase carries the static `operation`, process-local `operation_id`, enum `phase`, monotonic `elapsed_ms`, normalized HTTP `status`, fixed `error` code and separate `http_failure` and `transport_failure` categories. No address, headers, payload or arbitrary error text is included.
+
+Correlate concurrent calls by `operation_id`, including `request.context.operation_id` and `reply.operation_id` in HTTP middleware. Each waiter gets a separate number. The final `Transport.Response` and `OperationDiagnostic` carry `elapsed_ms` and a `phase_timings` dictionary keyed by `OperationPhase`. Each value is the entry time in milliseconds since the generated call started. Subtract adjacent entries for stage durations and use `elapsed_ms` as the endpoint for the last stage. The existing `duration_ms` still measures only the transport. For a typed response, read the timing fields on `result.response`.
+
+The generated client calls `Transport.request_operation`. Existing custom adapters keep implementing the five-argument `request` method. Custom subclasses of the built-in transports also use their own `request` path. Override `request_operation` to propagate the per-call context through a custom decorator or report its own HTTP boundaries.
+
 Connect `api.operation_diagnosed` to receive one `Transport.OperationDiagnostic` per generated call after request validation or response decoding. This includes local rejections, HTTP and transport failures, timeouts and cancellations. Concurrent callers sharing one GET each receive their own completion. Direct calls to `http.request()` or `http.send()` bypass the generated client. With no subscribers the client skips creating the snapshot.
 
 ```gdscript

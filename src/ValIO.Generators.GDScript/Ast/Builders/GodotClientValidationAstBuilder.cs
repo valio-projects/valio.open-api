@@ -15,11 +15,29 @@ internal static class GodotClientValidationAstBuilder
     /// <summary>Reserves the public signal name when allocating method and argument identifiers.</summary>
     internal const string SignalName = "validation_failed";
 
+    /// <summary>Reserves the public entry notification across positional and typed calls.</summary>
+    internal const string StartedSignalName = "operation_started";
+
+    /// <summary>Reserves the optional signal for per-call execution stages.</summary>
+    internal const string PhaseSignalName = "operation_phase";
+
     /// <summary>Reserves the completion hook for observations after status-specific validation.</summary>
     internal const string CompletedSignalName = "operation_completed";
 
     /// <summary>Reserves the name of the optional per-operation diagnostic signal.</summary>
     internal const string DiagnosedSignalName = "operation_diagnosed";
+
+    /// <summary>Announces the static operation identifier before any preflight checks.</summary>
+    /// <returns>The typed entry signal paired with the completion signal.</returns>
+    public static GDScriptSignalNode Started() => new(new(StartedSignalName), [
+        new(new("operation"), TypeOf("String"))
+    ], new CommentNode("Emitted once before validation, including calls that never reach the transport."));
+
+    /// <summary>Exposes detached stage events from the client and the selected transport.</summary>
+    /// <returns>The typed signal receiving only bounded categories and elapsed time.</returns>
+    public static GDScriptSignalNode Phase() => new(new(PhaseSignalName), [
+        new(new("event"), TypeOf("Transport.OperationEvent"))
+    ], new CommentNode("Emitted at operation boundaries, without request or response content."));
 
     /// <summary>Describes the detached snapshot emitted after local validation or response decoding.</summary>
     /// <returns>The typed signal shared by both client entry points.</returns>
@@ -48,11 +66,35 @@ internal static class GodotClientValidationAstBuilder
         "Emitted once for INVALID_REQUEST or INVALID_RESPONSE with the operation identifier, HTTP status "
         + "(zero before dispatch) and a detached copy of the issues."));
 
-    /// <summary>Captures the operation identifier locally so concurrent requests cannot overwrite one another.</summary>
+    /// <summary>Creates one local observation context for each public entry point.</summary>
     /// <param name="operation">The normalized operation before generator-specific naming.</param>
     /// <returns>A local declaration shared by the method's early returns.</returns>
     public static VariableDeclarationStatementNode Operation(IrOperation operation) =>
-        new(new("_operation"), TypeOf("String"), Str(operation.OriginalMethodName));
+        new(new("_operation"), TypeOf("Transport.OperationCall"), Call("_start", Str(operation.OriginalMethodName)));
+
+    /// <summary>Pairs both public entry points with one start before validation.</summary>
+    /// <returns>A method initializing the operation-local clock and phase signal.</returns>
+    public static MethodDeclarationNode Starter() =>
+        new(new("_start"), TypeOf("Transport.OperationCall"), [
+            new(new("operation"), TypeOf("String"))
+        ], new BlockNode([
+            new VariableDeclarationStatementNode(new("_operation"), TypeOf("Transport.OperationCall"),
+                Invoke(Member(Id("Transport"), "OperationCall"), "new", Id("operation"), Id(PhaseSignalName))),
+            Expr(Invoke(Id(StartedSignalName), "emit", Member(Id("_operation"), "operation"))),
+            Enter("VALIDATION"),
+            new ReturnStatementNode(Id("_operation"))
+        ]), documentation: new CommentNode("Starts one call before either request entry point can reject it."));
+
+    /// <summary>Marks a fixed boundary on the current invocation without embedding wire values.</summary>
+    /// <param name="phase">The member of the runtime operation phase enumeration.</param>
+    /// <param name="response">Whether the transport has supplied a response to classify.</param>
+    /// <returns>A call to the runtime's typed phase emitter.</returns>
+    public static ExpressionStatementNode Enter(string phase, bool response = false)
+    {
+        var stage = Member(Member(Id("Transport"), "OperationPhase"), phase);
+        return Expr(response ? Invoke(Id("_operation"), "enter", stage, Id("response"))
+            : Invoke(Id("_operation"), "enter", stage));
+    }
 
     /// <summary>Routes a final result through the signal emitter without changing the response object.</summary>
     /// <param name="response">The completed local or transport response.</param>
@@ -70,9 +112,11 @@ internal static class GodotClientValidationAstBuilder
         var finish = new ReturnStatementNode(response);
         var snapshot = Id("snapshot");
         return new MethodDeclarationNode(new("_complete"), TypeOf("Transport.Response"), [
-            new(new("operation"), TypeOf("String")),
+            new(new("_operation"), TypeOf("Transport.OperationCall")),
             new(new("response"), TypeOf("Transport.Response"))
         ], new BlockNode([
+            new VariableDeclarationStatementNode(new("operation"), TypeOf("String"), Member(Id("_operation"), "operation")),
+            Expr(Invoke(Id("_operation"), "finish", response)),
             Expr(Invoke(Id(CompletedSignalName), "emit", Id("operation"), Member(response, "status"),
                 Invoke(response, "metric_error"), Member(response, "duration_ms"),
                 Invoke(Member(Member(response, "validation"), "issues"), "size"))),
@@ -94,7 +138,7 @@ internal static class GodotClientValidationAstBuilder
     /// <returns>The private helper used by both request entry points.</returns>
     public static MethodDeclarationNode InvalidRequest() =>
         new(new("_invalid_request"), TypeOf("Transport.Response"), [
-            new(new("_operation"), TypeOf("String")),
+            new(new("_operation"), TypeOf("Transport.OperationCall")),
             new(new("validation"), TypeOf("Validation"))
         ], new BlockNode([
             new VariableDeclarationStatementNode(new("response"), TypeOf("Transport.Response"),

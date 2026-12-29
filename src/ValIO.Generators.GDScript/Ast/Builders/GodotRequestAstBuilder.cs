@@ -46,7 +46,7 @@ internal sealed class GodotRequestAstBuilder(
     }
 
     /// <summary>Builds a typed request overload with no duplicate URL, body or response serialization.</summary>
-    /// <param name="name">The direct HTTP method to call.</param>
+    /// <param name="name">The shared operation implementation taking an existing call context.</param>
     /// <param name="wrapper">The unique request method name.</param>
     /// <param name="requestType">The request script alias.</param>
     /// <param name="responseType">The response script alias.</param>
@@ -69,7 +69,7 @@ internal sealed class GodotRequestAstBuilder(
             statements.Add(Guard(missing, "request." + group, "REQUIRED", "object", responseType));
         }
 
-        var values = new List<ExpressionNode>();
+        var values = new List<ExpressionNode> { Id("_operation") };
         foreach (var argument in arguments)
         {
             ExpressionNode owner = argument.Parameter is null ? request : Member(request, argument.Group);

@@ -7,6 +7,9 @@ const Types := preload("valio_types.gd")
 const Request := Types.Request
 const Response := Types.Response
 const OperationDiagnostic := Types.OperationDiagnostic
+const OperationPhase := Types.OperationPhase
+const OperationEvent := Types.OperationEvent
+const OperationCall := Types.OperationCall
 const TransportFailure := Types.TransportFailure
 const HttpFailure := Types.HttpFailure
 const Validation := Types.Validation
@@ -43,3 +46,9 @@ static func _can_call(handler: Callable, count: int) -> bool:
 ## [param body] may be JSON, Form, bytes or null for a request without a body.
 @abstract func request(method: HTTPClient.Method, path: String, query: Dictionary = {},
 		request_headers: Dictionary = {}, body: Variant = null) -> Response
+
+
+## Generated entry point. Existing transport implementations keep their five-argument request.
+func request_operation(_operation: OperationCall, method: HTTPClient.Method, path: String,
+		query: Dictionary, request_headers: Dictionary, body: Variant) -> Response:
+	return await request(method, path, query, request_headers, body)

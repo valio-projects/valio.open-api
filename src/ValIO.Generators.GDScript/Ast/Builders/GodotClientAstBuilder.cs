@@ -45,9 +45,10 @@ internal sealed class GodotClientAstBuilder(
         var names = new HashSet<string>(StringComparer.Ordinal)
         {
             GodotClientValidationAstBuilder.SignalName, GodotClientValidationAstBuilder.CompletedSignalName,
-            GodotClientValidationAstBuilder.DiagnosedSignalName
+            GodotClientValidationAstBuilder.DiagnosedSignalName, GodotClientValidationAstBuilder.StartedSignalName,
+            GodotClientValidationAstBuilder.PhaseSignalName, "_start"
         };
-        var contracts = new List<(string Name, IrOperation Operation, IReadOnlyList<GodotArgument> Arguments)>();
+        var contracts = new List<(string Name, string Target, IrOperation Operation, IReadOnlyList<GodotArgument> Arguments)>();
         var needsRequestError = false;
         var validators = new GodotParameterValidationAstBuilder(naming, document);
         var decoder = new GodotResponseDecoderAstBuilder(naming, typeMapper, document, context.Configuration.GenerateModels, Import);
@@ -62,11 +63,11 @@ internal sealed class GodotClientAstBuilder(
 
             var name = GDScriptNames.Unique(GDScriptNames.Identifier(naming, operation.MethodName), names);
             var arguments = GodotArgument.Bind(operation, naming, document);
-            var (method, checksRequest) = BuildMethod(name, operation, arguments, validators, bodies, decoder);
-            methods.Add(method);
+            var target = options.GenerateContracts ? GDScriptNames.Unique("_execute_" + name, names) : name;
+            var checksRequest = BuildMethod(methods, name, target, operation, arguments, validators, bodies, decoder);
             needsRequestError |= options.GenerateContracts || checksRequest;
             if (options.GenerateContracts)
-                contracts.Add((name, operation, arguments));
+                contracts.Add((name, target, operation, arguments));
         }
 
         // Keep model aliases visible on the public client when decoding moves to another script.
@@ -75,7 +76,7 @@ internal sealed class GodotClientAstBuilder(
         var aliases = new HashSet<string>(_imports.Keys, StringComparer.Ordinal);
         var requests = new GodotRequestAstBuilder(naming, typeMapper, context, document);
         var responses = new GodotResponseAstBuilder(naming, typeMapper, context, document);
-        foreach (var (name, operation, arguments) in contracts)
+        foreach (var (name, target, operation, arguments) in contracts)
         {
             ct.ThrowIfCancellationRequested();
             var folder = $"operations/{name}/";
@@ -89,7 +90,7 @@ internal sealed class GodotClientAstBuilder(
             files.Add(folder + "response.gd", responses.BuildFile(operation, options.TransportPath));
 
             var wrapper = GDScriptNames.Unique(name + "_request", names);
-            methods.Add(GodotRequestAstBuilder.BuildMethod(name, wrapper, request, response, operation, arguments));
+            methods.Add(GodotRequestAstBuilder.BuildMethod(target, wrapper, request, response, operation, arguments));
         }
 
         if (needsRequestError)
@@ -104,6 +105,7 @@ internal sealed class GodotClientAstBuilder(
             files.Add("response_decoder.gd", decoderFile);
             _imports.Add("ResponseDecoder", Preload("ResponseDecoder", "response_decoder.gd"));
         }
+        methods.Add(GodotClientValidationAstBuilder.Starter());
         methods.Add(GodotClientValidationAstBuilder.Reporter());
 
         files.Add("api_client.gd", new GDScriptFileNode([
@@ -111,6 +113,8 @@ internal sealed class GodotClientAstBuilder(
             new GDScriptConstantNode(new("Validation"), Member(Id("Transport"), "Validation")),
             .. _imports.Values,
             GodotClientValidationAstBuilder.Signal(),
+            GodotClientValidationAstBuilder.Started(),
+            GodotClientValidationAstBuilder.Phase(),
             GodotClientValidationAstBuilder.Completed(),
             GodotClientValidationAstBuilder.Diagnosed(),
             new PropertyDeclarationNode(new("_transport"), TypeOf("Transport")),
@@ -123,15 +127,17 @@ internal sealed class GodotClientAstBuilder(
         return files;
     }
 
-    /// <summary>Builds the direct method used by both positional callers and the typed request wrapper.</summary>
+    /// <summary>Builds a positional entry and shares execution with the optional request wrapper.</summary>
+    /// <param name="methods">The client methods in declaration order.</param>
     /// <param name="name">The unique method name within this script.</param>
+    /// <param name="target">The shared implementation, or the public name for positional-only clients.</param>
     /// <param name="operation">The normalized operation contract.</param>
     /// <param name="arguments">Bound arguments in their public positional order.</param>
     /// <param name="validators">Shared parameter checks for paths, queries and headers.</param>
     /// <param name="decoder">The status dispatcher and shared payload readers.</param>
     /// <param name="bodies">The outgoing payload preparation and validation rules.</param>
-    /// <returns>The typed coroutine and the validation helpers it requires.</returns>
-    private (MethodDeclarationNode Method, bool ChecksRequest) BuildMethod(string name,
+    /// <returns>Whether the operation requires a local validation result.</returns>
+    private bool BuildMethod(List<MethodDeclarationNode> methods, string name, string target,
         IrOperation operation, IReadOnlyList<GodotArgument> arguments, GodotParameterValidationAstBuilder validators,
         GodotRequestBodyAstBuilder bodies, GodotResponseDecoderAstBuilder decoder)
     {
@@ -147,11 +153,25 @@ internal sealed class GodotClientAstBuilder(
 
         var statements = new List<StatementNode>();
         validators.Validate(arguments, statements);
+        var serializationIndex = statements.Count;
         var body = bodies.Build(operation.RequestBody, statements);
         var requestChecks = statements.Count > 0;
+        statements.Insert(serializationIndex, GodotClientValidationAstBuilder.Enter("SERIALIZATION"));
         if (requestChecks)
             statements.Insert(0, GodotRequestAstBuilder.NewValidation());
-        statements.Insert(0, GodotClientValidationAstBuilder.Operation(operation));
+        var entry = GodotClientValidationAstBuilder.Operation(operation);
+        var documentation = GodotOperationDocumentation.Method(operation, arguments, grouped: false);
+        if (target == name)
+            statements.Insert(0, entry);
+        else
+        {
+            var execute = Invoke(Id("self"), target, [Id("_operation"), .. arguments.Select(a => Id(a.Name))]);
+            methods.Add(new MethodDeclarationNode(new(name), TypeOf("Transport.Response"), parameters,
+                new BlockNode([entry, new ReturnStatementNode(new AwaitExpressionNode(execute))]),
+                isAsync: true, documentation: documentation));
+            parameters = [new(new("_operation"), TypeOf("Transport.OperationCall")), .. parameters];
+            documentation = new CommentNode("Executes an operation that has already started.");
+        }
         var paths = arguments.Where(argument => argument.Group == "path")
             .ToDictionary<GodotArgument, IrParameter, string>(argument => argument.Parameter!, argument => argument.Name, ReferenceEqualityComparer.Instance);
         var pathExpression = OpenApiPathExpressionBuilder.Build(operation,
@@ -159,19 +179,20 @@ internal sealed class GodotClientAstBuilder(
         var query = WireValues(arguments, "query");
         var headers = BuildHeaders(operation, arguments, statements);
         var method = Member(Id("HTTPClient"), "METHOD_" + operation.HttpMethod.ToUpperInvariant());
+        statements.Add(GodotClientValidationAstBuilder.Enter("REQUEST"));
         // A client retained across scene changes can outlive its transport node.
         statements.Add(new IfStatementNode(
             new UnaryExpressionNode(UnaryOperator.LogicalNot, Call("is_instance_valid", Id("_transport"))),
             new BlockNode([GodotClientValidationAstBuilder.Report(
                 Invoke(Member(Id("Transport"), "Response"), "new", Str("CANCELLED")))])));
-        var send = new AwaitExpressionNode(Invoke(Id("_transport"), "request", method, pathExpression,
+        var send = new AwaitExpressionNode(Invoke(Id("_transport"), "request_operation", Id("_operation"), method, pathExpression,
             new GDScriptDictionaryExpressionNode(query), headers, body));
         statements.Add(new VariableDeclarationStatementNode(new("response"), TypeOf("Transport.Response"), send));
         decoder.Dispatch(operation, statements);
 
-        var declaration = new MethodDeclarationNode(new(name), TypeOf("Transport.Response"), parameters, new BlockNode(statements),
-            isAsync: true, documentation: GodotOperationDocumentation.Method(operation, arguments, grouped: false));
-        return (declaration, requestChecks);
+        methods.Add(new MethodDeclarationNode(new(target), TypeOf("Transport.Response"), parameters,
+            new BlockNode(statements), isAsync: true, documentation: documentation));
+        return requestChecks;
     }
 
     /// <summary>Keeps nullable object references typed and uses Variant for omittable value types.</summary>

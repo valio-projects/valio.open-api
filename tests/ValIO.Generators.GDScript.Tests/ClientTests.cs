@@ -61,7 +61,7 @@ public sealed class ClientTests
         var code = await GenerateAsync(Context(operation));
         code.Should().Contain("signal validation_failed(operation: String, error: String, status: int, issues: Array[Validation.Issue])", Exactly.Once())
             .And.Contain("func validation_failed_2(body: ModelEntry)")
-            .And.Contain("var _operation: String = \"saveEntry\"", Exactly.Times(2))
+            .And.Contain("var _operation: Transport.OperationCall = _start(\"saveEntry\")", Exactly.Times(2))
             .And.Contain("snapshot.merge(response.validation)")
             .And.Contain("validation_failed.emit(operation, response.error, response.status, snapshot.issues)")
             .And.Contain("validation_failed.emit(", Exactly.Once());
@@ -86,6 +86,30 @@ public sealed class ClientTests
             .And.Contain("operation_completed.emit(", Exactly.Once())
             .And.Contain("if operation_diagnosed.has_connections():\n\t\toperation_diagnosed.emit(Transport.OperationDiagnostic.new(operation, response))")
             .And.Contain("Transport.OperationDiagnostic.new(", Exactly.Once());
+    }
+
+    /// <summary>Reserves observation hooks and routes both public entry points through one shared dispatch.</summary>
+    /// <returns>A task that completes after rendering operations that collide with the new signals.</returns>
+    [Test]
+    public async Task BothEntryPointsStartBeforeGuardsAndShareOneExecution()
+    {
+        var operation = new IrOperation(Operation())
+        {
+            MethodName = "operationStarted",
+            OriginalMethodName = "saveEntry",
+            QueryParameters = [
+                new() { Name = "operationPhase", OriginalName = "flag", Type = Text, IsRequired = true }
+            ]
+        };
+        var code = await GenerateAsync(Context(operation));
+        code.Should().Contain("signal operation_started(operation: String)", Exactly.Once())
+            .And.Contain("signal operation_phase(event: Transport.OperationEvent)", Exactly.Once())
+            .And.Contain("func operation_started_2(body: ModelEntry, operation_phase_2: String)")
+            .And.Contain("operation_started.emit(_operation.operation)", Exactly.Once())
+            .And.Contain("var _operation: Transport.OperationCall = _start(\"saveEntry\")", Exactly.Times(2))
+            .And.Contain("await self._execute_operation_started_2(_operation,", Exactly.Times(2))
+            .And.Contain("_transport.request_operation(_operation,", Exactly.Once())
+            .And.Contain("_operation.finish(response)", Exactly.Once());
     }
 
     /// <summary>Exercises argument collisions, original wire names and a nullable typed request body.</summary>
@@ -152,7 +176,7 @@ public sealed class ClientTests
         code.IndexOf("if not validation.ok:", StringComparison.Ordinal)
             .Should().BeLessThan(code.IndexOf("ModelEntry.from_dict(payload,", StringComparison.Ordinal));
         code.IndexOf("ModelEntry.from_dict(payload,", StringComparison.Ordinal)
-            .Should().BeLessThan(code.IndexOf("_transport.request(", StringComparison.Ordinal));
+            .Should().BeLessThan(code.IndexOf("_transport.request_operation(", StringComparison.Ordinal));
         context.GeneratedFiles.Should().ContainSingle();
     }
 
@@ -299,7 +323,7 @@ public sealed class ClientTests
         context.Configuration.GenerateModels = false;
         var code = await GenerateAsync(context);
         code.Should().Contain("const Transport = preload(\"res://custom/http.gd\")")
-            .And.Contain("body: Dictionary").And.Contain("await _transport.request(HTTPClient.METHOD_PATCH")
+            .And.Contain("body: Dictionary").And.Contain("await _transport.request_operation(_operation, HTTPClient.METHOD_PATCH")
             .And.NotContain("models/").And.NotContain(".to_dict()").And.NotContain(".from_dict(");
         context.GeneratedFiles.Should().OnlyContain(file => !file.Content.Contains("models/", StringComparison.Ordinal));
         context.GeneratedFiles.Single(file => file.RelativePath == "operations/update_entry/request.gd")
@@ -360,14 +384,14 @@ public sealed class ClientTests
         var code = await GenerateAsync(context);
         var scripts = context.GeneratedFiles.ToDictionary(file => file.RelativePath, file => file.Content);
         code.Should().Contain("func update_entry_request(request: UpdateEntryRequest) -> UpdateEntryResponse")
-            .And.Contain("await self.update_entry(request.path.id, request.body, request.query.id, request.headers.revision, ")
+            .And.Contain("await self._execute_update_entry(_operation, request.path.id, request.body, request.query.id, request.headers.revision, ")
             .And.Contain("if request.query.has_value(\"filter\"):")
             .And.Contain("_arg_filter = request.query.filter")
             .And.Contain("validation.add(\"request.path.id\", \"REQUIRED\", \"assigned value\")")
             .And.Contain("validation.add(\"request.query.id\", \"REQUIRED\", \"assigned value\")")
             .And.Contain("validation.add(\"request.headers.revision\", \"REQUIRED\", \"assigned value\")")
             .And.Contain("RequestValidator.check_bool(filter, validation, \"request.query.filter\")")
-            .And.Contain("_transport.request(", Exactly.Once());
+            .And.Contain("_transport.request_operation(", Exactly.Once());
         scripts["request_validator.gd"].Should().Contain("validation.add(path, \"TYPE_MISMATCH\", \"bool\")");
         scripts["operations/update_entry/request.gd"].Should().Contain("var path: Path = Path.new()")
             .And.Contain("var query: Query = Query.new()").And.Contain("var headers: Headers = Headers.new()")

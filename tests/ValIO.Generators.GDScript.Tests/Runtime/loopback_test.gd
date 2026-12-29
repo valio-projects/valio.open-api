@@ -3,9 +3,11 @@ extends SceneTree
 
 const Http := preload("res://addons/valio/valio_http.gd")
 const Api := preload("res://client/api_client.gd")
+const Phase := Http.OperationPhase
 
 var _failed := false
 var _events: Array[String] = []
+var _lifecycle: Array[Variant] = []
 
 
 class StatusTransport extends Http:
@@ -37,12 +39,18 @@ func _run() -> void:
 	http.timeout = 3.0
 	var api := Api.new(http)
 	api.validation_failed.connect(_on_validation_failed)
+	api.operation_started.connect(func(operation: String) -> void: _lifecycle.append(operation))
+	api.operation_phase.connect(func(event: Http.OperationEvent) -> void: _lifecycle.append(event))
+	api.operation_completed.connect(func(operation: String, status: int, error: String, _duration: int, issues: int) -> void:
+		_lifecycle.append([operation, status, error, issues])
+	)
 	var diagnostics: Array[Http.OperationDiagnostic] = []
 	api.operation_diagnosed.connect(func(event: Http.OperationDiagnostic) -> void:
 		diagnostics.append(event)
 	)
 	var result: Api.ChangeItemResponse = await api.change_item_request(null)
 	_issue(result.validation, "request", "REQUIRED")
+	_check_lifecycle([Phase.VALIDATION, Phase.FAILED], result.response)
 	_check(diagnostics.size() == 1 and diagnostics[0].operation == "changeItem"
 			and diagnostics[0].error == "INVALID_REQUEST" and diagnostics[0].status == 0
 			and diagnostics[0].issue_count == 1, "one diagnostic before dispatch")
@@ -66,8 +74,10 @@ func _run() -> void:
 	result = await api.change_item_request(request)
 	_issue(result.validation, "request.body", "REQUIRED")
 	request.body = Api.ModelItemRequest.new()
+	_lifecycle.clear()
 	result = await api.change_item_request(request)
 	_issue(result.validation, "request.query.search_term", "REQUIRED")
+	_check_lifecycle([Phase.VALIDATION, Phase.FAILED], result.response)
 	request.query.search_term = "blue & green"
 	request.body.display_name = "Café 🌍"
 	request.headers.x_client_id = "editor-42"
@@ -89,10 +99,24 @@ func _run() -> void:
 
 	request.headers.x_client_id = "editor-42"
 	diagnostics.clear()
+	_lifecycle.clear()
+	var dispatched: Array[int] = []
+	http.before_request(func(message: Http.Request) -> void: dispatched.append(message.context.operation_id))
+	http.after_response(func(_message: Http.Request, reply: Http.Response) -> void: dispatched.append(reply.operation_id))
 	result = await api.change_item_request(request)
 	_check(result.ok, "omit unset optional parameters")
+	var http_phases: Array[Http.OperationPhase] = [Phase.VALIDATION, Phase.SERIALIZATION, Phase.REQUEST,
+		Phase.HTTP_SEND, Phase.HTTP_RECEIVE, Phase.DESERIALIZATION]
+	_check_lifecycle(http_phases, result.response)
 	_check(diagnostics.size() == 1 and diagnostics[0].ok and diagnostics[0].status == 200,
 			"typed and positional entry points share one diagnostic")
+	var call_id := result.response.operation_id
+	_check(call_id > 0 and dispatched == [call_id, call_id] and diagnostics[0].operation_id == call_id,
+			"same operation ID in middleware, response and diagnostic")
+	_check(diagnostics[0].phase_timings == result.response.phase_timings
+			and diagnostics[0].elapsed_ms == result.response.elapsed_ms, "diagnostic includes the full operation clock")
+	diagnostics[0].phase_timings.clear()
+	_check(result.response.phase_timings.size() == http_phases.size(), "diagnostic timings are detached")
 	_check(result.validation.ok and result.validation.issues.is_empty(), "fresh validation per response")
 	request.path.item_id = "a/b +?"
 	request.query.notify = false
@@ -108,7 +132,10 @@ func _run() -> void:
 
 	request.path.item_id = "malformed"
 	diagnostics.clear()
+	_lifecycle.clear()
 	result = await api.change_item_request(request)
+	http_phases.append(Phase.FAILED)
+	_check_lifecycle(http_phases, result.response)
 	_check(diagnostics.size() == 1 and not diagnostics[0].ok and diagnostics[0].status == 200
 			and diagnostics[0].error == "INVALID_RESPONSE" and diagnostics[0].issue_count == 1
 			and diagnostics[0].response_bytes == result.raw.size(), "diagnostic includes the final schema error")
@@ -123,6 +150,7 @@ func _run() -> void:
 
 	request.path.item_id = "conflict"
 	result = await api.change_item_request(request)
+	_check_lifecycle(http_phases, result.response)
 	_check(not result.ok and not result.has_data and result.data == null and result.status == 409
 			and result.error == "HTTP_ERROR" and result.response.data == {"reason": "changed"},
 			"HTTP errors remain available through the transport response")
@@ -223,6 +251,33 @@ func _status_cases() -> void:
 			and conflicts[0].reason == "another edit" and result.response.data[0] is Dictionary,
 			"default decodes typed error objects without replacing the original array")
 	transport.free()
+
+
+func _check_lifecycle(phases: Array[Http.OperationPhase], response: Http.Response) -> void:
+	var lifecycle := _lifecycle
+	_lifecycle = []
+	var operation := "changeItem"
+	_check(lifecycle.size() == phases.size() + 2, "one start and one completion around the expected phases")
+	if lifecycle.size() != phases.size() + 2:
+		return
+	_check(lifecycle.front() == operation, "operation starts before any phase")
+	_check(lifecycle.back() == [operation, response.status, response.metric_error(), response.validation.issues.size()],
+			"operation completes with the final response")
+	var previous := 0
+	for index in phases.size():
+		var event := lifecycle[index + 1] as Http.OperationEvent
+		_check(event != null, "expected an operation phase")
+		if event == null:
+			continue
+		_check(event.operation == operation and event.phase == phases[index] and event.elapsed_ms >= previous,
+				"phase order and timing")
+		_check(event.operation_id == response.operation_id and event.elapsed_ms <= response.elapsed_ms
+				and event.elapsed_ms == response.phase_timings.get(event.phase), "matching local ID and timestamp")
+		previous = event.elapsed_ms
+		if event.phase == Phase.FAILED:
+			_check(event.status == response.status and event.error == response.metric_error(), "final failure status and error")
+			_check(event.transport_failure == response.transport_failure and event.http_failure == response.http_failure(),
+					"final transport and HTTP failure categories")
 
 
 func _on_validation_failed(operation: String, error: String, status: int, issues: Array[Api.Validation.Issue]) -> void:

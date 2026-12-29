@@ -53,6 +53,7 @@ internal sealed class GodotResponseDecoderAstBuilder(
             new BlockNode([GodotClientValidationAstBuilder.Report(Invoke(Member(Id("Transport"), "Response"), "missing"))])));
         statements.Add(new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot, Invoke(response, "can_decode")),
             new BlockNode([Expr(Invoke(response, "normalize_failure")), finish])));
+        statements.Add(GodotClientValidationAstBuilder.Enter("DESERIALIZATION", response: true));
 
         foreach (var item in operation.Responses)
             if (int.TryParse(item.StatusCode, out var exact) && exact is >= 100 and < 600)

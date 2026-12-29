@@ -31,6 +31,7 @@ internal sealed record GodotArgument(
         var names = new HashSet<string>(StringComparer.Ordinal)
         {
             "response", "payload", "validation", "form", "_operation", GodotClientValidationAstBuilder.SignalName,
+            GodotClientValidationAstBuilder.StartedSignalName, GodotClientValidationAstBuilder.PhaseSignalName,
             GodotClientValidationAstBuilder.CompletedSignalName, GodotClientValidationAstBuilder.DiagnosedSignalName
         };
         if (operation.RequestBody is not null)

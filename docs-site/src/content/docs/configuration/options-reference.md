@@ -410,10 +410,14 @@ Select `gdscript` for Godot 4.5 or newer. Copy the full `godot/addons/valio` dir
 | `generateContracts` | Bool | `true` | Generate separate request, response and parameter types alongside direct methods. |
 
 Use `Model.parse(input)` and `model.serialize()` to inspect issues in the
-editor or in the game. Pure data models are marked `@tool`. The client emits
-`validation_failed(operation, error, status, issues)` for a contract violation
-and `operation_completed(operation, status, error, duration_ms, issue_count)`
-once for every call. Direct and grouped methods decode declared HTTP errors
+editor or in the game. Pure data models are marked `@tool`. Each generated call
+emits `operation_started(operation)` before validation and one
+`operation_completed(operation, status, error, duration_ms, issue_count)`.
+`operation_phase(event)` reports typed execution stages, including local failures
+and shared GETs. Use `event.operation_id` to correlate concurrent phases with
+`operation_diagnosed(diagnostic)` and its `phase_timings` in milliseconds.
+Contract violations emit `validation_failed(operation, error, status, issues)`.
+Direct and grouped methods decode declared HTTP errors
 into `error_data` before returning. Grouped responses also expose `status_case`
 and typed readers for the matching status, range or default.
 The HTTP transport is a runtime dependency only.

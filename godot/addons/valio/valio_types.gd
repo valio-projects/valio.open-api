@@ -19,6 +19,65 @@ enum HttpFailure {
 	CLIENT_ERROR, SERVER_ERROR, BAD_GATEWAY, SERVICE_UNAVAILABLE, GATEWAY_TIMEOUT,
 }
 
+## Ordered boundaries for one generated call. Only a shared read's owner sends HTTP.
+enum OperationPhase {
+	VALIDATION, SERIALIZATION, REQUEST, JOIN, HTTP_SEND, HTTP_RECEIVE, DESERIALIZATION, FAILED,
+}
+
+## Detached snapshot. No request values, response content or user-supplied error text.
+class OperationEvent extends RefCounted:
+	var operation: String
+	var operation_id: int
+	var phase: OperationPhase
+	var elapsed_ms: int
+	var status := 0
+	var error := ""
+	var transport_failure: TransportFailure = TransportFailure.NONE
+	var http_failure: HttpFailure = HttpFailure.NONE
+
+	func _init(call: OperationCall, stage: OperationPhase, elapsed: int, reply: Response) -> void:
+		operation = call.operation
+		operation_id = call.operation_id
+		phase = stage
+		elapsed_ms = elapsed
+		if reply != null:
+			status = reply.status if reply.status >= 100 and reply.status <= 599 else 0
+			error = Response.metric_error_code(reply.error)
+			transport_failure = reply.safe_transport_failure()
+			http_failure = reply.http_failure()
+
+
+## Per-invocation clock and signal, shared by the generated client and its transport.
+class OperationCall extends RefCounted:
+	static var _next_id := 0
+	var operation_id: int
+	var operation: String
+	var _started_ms := Time.get_ticks_msec()
+	var _timings: Dictionary[OperationPhase, int] = {}
+	var _phases: Signal
+
+	func _init(name: String, phases: Signal) -> void:
+		_next_id += 1
+		operation_id = _next_id
+		operation = name if OperationDiagnostic.is_valid_operation(name) else ""
+		_phases = phases
+
+	## Allocate a snapshot only when observed. An observer cannot mutate the live reply.
+	func enter(stage: OperationPhase, reply: Response = null) -> void:
+		var elapsed := Time.get_ticks_msec() - _started_ms
+		_timings[stage] = elapsed
+		if not _phases.is_null() and _phases.has_connections():
+			_phases.emit(OperationEvent.new(self, stage, elapsed, reply))
+
+	## Attach this caller's own timing data after model decoding, including shared reads.
+	func finish(reply: Response) -> void:
+		if not reply.ok:
+			enter(OperationPhase.FAILED, reply)
+		reply.operation_id = operation_id
+		reply.elapsed_ms = Time.get_ticks_msec() - _started_ms
+		reply.phase_timings = _timings.duplicate()
+
+
 ## A typed call. Middleware operates on a private copy for each send.
 class Request extends RefCounted:
 	var method: HTTPClient.Method
@@ -56,6 +115,12 @@ class Request extends RefCounted:
 
 ## One completed request, including the original payload for non-2xx and decoding failures.
 class Response extends RefCounted:
+	## Process-local generated call number. Zero for direct transport calls.
+	var operation_id := 0
+	## Elapsed time since entering the generated method, including model conversion.
+	var elapsed_ms := 0
+	## Entry time for each observed phase relative to the generated call's start.
+	var phase_timings: Dictionary[OperationPhase, int] = {}
 	## True for successfully decoded 2xx responses, including empty responses.
 	var ok := false
 	## HTTP status, or zero when no HTTP response was received.
@@ -165,6 +230,12 @@ class Response extends RefCounted:
 	func metric_error() -> String:
 		return metric_error_code(error)
 
+	## Keep custom transport values within the documented categories.
+	func safe_transport_failure() -> TransportFailure:
+		if transport_failure < TransportFailure.NONE or transport_failure > TransportFailure.WEB_CSP_BLOCKED:
+			return TransportFailure.ENGINE_FAILURE
+		return transport_failure
+
 	## Allows only the transport's fixed error codes in signals and metric series.
 	static func metric_error_code(code: String) -> String:
 		match code:
@@ -178,10 +249,14 @@ class Response extends RefCounted:
 ## Only the static contract ID and fixed categories may supply text.
 class OperationDiagnostic extends RefCounted:
 	## Accepted shape of a static operation identifier.
-	static var _operation_id := RegEx.create_from_string(r"^[A-Za-z_][A-Za-z0-9_.-]*\z")
+	static var _operation_name := RegEx.create_from_string(r"^[A-Za-z_][A-Za-z0-9_.-]*\z")
 
 	## Static operation ID or an empty string when the supplied ID is malformed.
 	var operation: String
+	## Local invocation identity and a detached copy of its stage entry times.
+	var operation_id: int
+	var elapsed_ms: int
+	var phase_timings: Dictionary[OperationPhase, int]
 	## True only when transport and schema decoding both succeeded.
 	var ok: bool
 	## HTTP status in 100..599 or zero if no HTTP status was available.
@@ -203,9 +278,12 @@ class OperationDiagnostic extends RefCounted:
 	## Godot error returned by the initial dispatch, normalized to a known error.
 	var start_error: Error
 
-	## Copies only safe scalars from [param response] under the static contract name [param operation_id].
-	func _init(operation_id: String, response: Response) -> void:
-		operation = operation_id if is_valid_operation(operation_id) else ""
+	## Copies safe scalar fields and phase timings from [param response] under the static contract [param name].
+	func _init(name: String, response: Response) -> void:
+		operation = name if is_valid_operation(name) else ""
+		operation_id = response.operation_id
+		elapsed_ms = response.elapsed_ms
+		phase_timings = response.phase_timings.duplicate()
 		ok = response.ok
 		status = response.status if response.status >= 100 and response.status <= 599 else 0
 		error = Response.metric_error_code(response.error)
@@ -213,9 +291,7 @@ class OperationDiagnostic extends RefCounted:
 		if response.validation != null:
 			issue_count = mini(Validation.MAX_ISSUES, response.validation.issues.size())
 		response_bytes = response.raw.size()
-		transport_failure = response.transport_failure
-		if transport_failure < TransportFailure.NONE or transport_failure > TransportFailure.WEB_CSP_BLOCKED:
-			transport_failure = TransportFailure.ENGINE_FAILURE
+		transport_failure = response.safe_transport_failure()
 		http_failure = response.http_failure()
 		engine_result = response.engine_result
 		if engine_result < HTTPRequest.RESULT_SUCCESS or engine_result > HTTPRequest.RESULT_TIMEOUT:
@@ -225,5 +301,5 @@ class OperationDiagnostic extends RefCounted:
 			start_error = FAILED
 
 	## Use only IDs from the contract. A user-provided value could resemble an identifier.
-	static func is_valid_operation(operation_id: String) -> bool:
-		return operation_id.length() <= 128 and _operation_id.search(operation_id) != null
+	static func is_valid_operation(name: String) -> bool:
+		return name.length() <= 128 and _operation_name.search(name) != null

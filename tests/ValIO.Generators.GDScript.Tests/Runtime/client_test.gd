@@ -2,6 +2,7 @@ extends SceneTree
 ## Consumer of two independently generated API directories in a clean Godot project.
 
 const Transport := preload("res://addons/valio/valio_transport.gd")
+const Queries := preload("res://addons/valio/valio_queries.gd")
 const Entries := preload("res://native/api_client.gd")
 const Entry := preload("res://native/models/entry.gd")
 const Items := preload("res://items/api_client.gd")
@@ -14,6 +15,7 @@ var _failed := false
 
 
 class RecordingTransport extends Transport:
+	var calls := 0
 	var verb: HTTPClient.Method
 	var route: String
 	var parameters: Dictionary
@@ -24,6 +26,7 @@ class RecordingTransport extends Transport:
 
 	func request(method: HTTPClient.Method, path: String, query: Dictionary = {},
 			request_headers: Dictionary = {}, body: Variant = null) -> Response:
+		calls += 1
 		verb = method
 		route = path
 		parameters = query
@@ -72,6 +75,7 @@ func _run() -> void:
 	response = await entries.list_entries()
 	_check(response.data.size() == 2 and response.data[0] is Entry and response.data[1] is Entry, "array of models")
 	_check(http.reply[0] is Dictionary, "decoding does not overwrite the source array")
+	await _shared_query(http)
 
 	var malformed := wire.duplicate()
 	malformed.id = "invalid"
@@ -135,6 +139,41 @@ func _run() -> void:
 	if not _failed:
 		print("VALIO_GODOT_OK")
 	quit(1 if _failed else 0)
+
+
+func _shared_query(http: RecordingTransport) -> void:
+	var reads := Queries.new(http)
+	root.add_child(reads)
+	reads.include_path = func(_path: String) -> bool: return true
+	var api := Entries.new(reads)
+	var started: Array[String] = []
+	var completed: Array[Transport.OperationDiagnostic] = []
+	var joins: Array[int] = []
+	api.operation_started.connect(func(name: String) -> void: started.append(name))
+	api.operation_diagnosed.connect(func(event: Transport.OperationDiagnostic) -> void: completed.append(event))
+	api.operation_phase.connect(func(event: Transport.OperationEvent) -> void:
+		if event.phase == Transport.OperationPhase.JOIN:
+			joins.append(event.operation_id)
+	)
+	var previous := http.calls
+	_start_read(api)
+	var result := await api.list_entries_request(Entries.ListEntriesRequest.new())
+	_check(result.ok and http.calls == previous + 1 and started.size() == 2, "one dispatch for two generated calls")
+	_check(joins == [result.response.operation_id] and result.response.phase_timings.has(Transport.OperationPhase.JOIN),
+			"only the waiter records JOIN")
+	await process_frame
+	_check(completed.size() == 2 and completed[0].operation_id != completed[1].operation_id,
+			"concurrent completions retain their local IDs")
+	for sample in completed:
+		_check(sample.phase_timings.has(Transport.OperationPhase.JOIN) == joins.has(sample.operation_id),
+				"shared payloads have separate timing snapshots")
+	await api.list_entries()
+	_check(http.calls == previous + 2 and joins.size() == 1, "completed GETs are never reused")
+	reads.queue_free()
+
+
+func _start_read(api: Entries) -> void:
+	await api.list_entries()
 
 
 func _check(condition: bool, label: String) -> void:

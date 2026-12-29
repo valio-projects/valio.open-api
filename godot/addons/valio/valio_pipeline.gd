@@ -13,6 +13,7 @@ signal completed(response: Response)
 
 var request: Request
 var response: Response
+var operation: Types.OperationCall
 var _started_ms := Time.get_ticks_msec()
 var _base_url: String
 var _headers: Dictionary
@@ -23,8 +24,11 @@ var _errors: Array[Callable]
 var _statuses: Dictionary[int, Array]
 
 
-func _init(source: Request, policy: Policy) -> void:
+func _init(source: Request, policy: Policy, observer: Types.OperationCall = null) -> void:
 	request = source.copy()
+	operation = observer
+	if operation != null:
+		request.context.operation_id = operation.operation_id
 	_base_url = policy.base_url
 	_headers = policy.headers.duplicate(true)
 	_provider = policy.bearer_token_provider
@@ -72,6 +76,8 @@ func start() -> void:
 func accept(reply: Response) -> void:
 	if response != null:
 		return
+	if operation != null:
+		reply.operation_id = operation.operation_id
 	reply.duration_ms = Time.get_ticks_msec() - _started_ms
 	for handler in _after:
 		if not Transport._can_call(handler, 2):
@@ -89,6 +95,8 @@ func accept(reply: Response) -> void:
 func finish(reply: Response) -> void:
 	if response != null:
 		return
+	if operation != null:
+		reply.operation_id = operation.operation_id
 	reply.duration_ms = Time.get_ticks_msec() - _started_ms
 	response = reply
 	completed.emit(response)

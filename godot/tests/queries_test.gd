@@ -2,6 +2,7 @@ extends SceneTree
 ## Verifies isolation across users, concurrent decoding and non-idempotent operations.
 const Transport := preload("res://addons/valio/valio_transport.gd")
 const Queries := preload("res://addons/valio/valio_queries.gd")
+signal _phase(event: Transport.OperationEvent)
 
 class Delayed extends Transport:
 	signal release
@@ -77,6 +78,20 @@ func _check_shared_errors() -> bool:
 				reply.error_data.items[0] = 0
 	return true
 
+func _check_synchronous_join() -> bool:
+	var replies: Array[Transport.Response] = []
+	var operation := Transport.OperationCall.new("list", _phase)
+	var previous := _source.calls
+	_collect("/items", replies)
+	_phase.connect(func(event: Transport.OperationEvent) -> void:
+		if event.phase == Transport.OperationPhase.JOIN:
+			_source.release.emit()
+	, CONNECT_ONE_SHOT)
+	var joined := await _reads.request_operation(operation, HTTPClient.METHOD_GET, "/items", {}, {}, null)
+	operation.finish(joined)
+	return _source.calls == previous + 1 and replies.size() == 1 and joined != replies[0] \
+			and joined.phase_timings.has(Transport.OperationPhase.JOIN) and joined.data == replies[0].data
+
 func _run() -> void:
 	root.add_child(_source)
 	root.add_child(_reads)
@@ -97,5 +112,6 @@ func _run() -> void:
 		"create_again":5, "new_session":6, "refresh":7}
 	ok = ok and _issues == {"first":"TYPE_MISMATCH", "second":"TYPE_MISMATCH"}
 	ok = ok and _check_shared_errors()
+	ok = ok and await _check_synchronous_join()
 	print("Concurrent query isolation ", ok)
 	quit(0 if ok else 1)

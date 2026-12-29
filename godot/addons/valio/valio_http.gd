@@ -83,13 +83,25 @@ func request(method: HTTPClient.Method, path: String, query: Dictionary = {},
 	return await send(Request.new(method, path, query, request_headers, body))
 
 
+## Keep custom request overrides in control of their own dispatch.
+func request_operation(operation: OperationCall, method: HTTPClient.Method, path: String,
+		query: Dictionary, request_headers: Dictionary, body: Variant) -> Response:
+	if get_script().get_base_script() != preload("valio_transport.gd"):
+		return await request(method, path, query, request_headers, body)
+	return await _send(Request.new(method, path, query, request_headers, body), operation)
+
+
 ## Sends one isolated copy of a typed request. No operation is retried automatically.
 func send(source: Request) -> Response:
+	return await _send(source, null)
+
+
+func _send(source: Request, operation: OperationCall) -> Response:
 	if _exiting or not is_inside_tree() or is_queued_for_deletion():
 		return Response.new("CANCELLED")
 	if source == null:
 		return Response.new("INVALID_REQUEST", "request", "REQUIRED", "Request")
-	var call := Pipeline.new(source, _policy)
+	var call := Pipeline.new(source, _policy, operation)
 	var http := HTTPRequest.new()
 	var deadline := Timer.new()
 	http.add_child(deadline)
@@ -122,6 +134,10 @@ func send(source: Request) -> Response:
 
 func _dispatch(message: Codec.Message, http: HTTPRequest) -> void:
 	var call := _pending[http]
+	if call.operation != null:
+		call.operation.enter(OperationPhase.HTTP_SEND)
+		if call.response != null:
+			return
 	var result := http.request_raw(message.url, message.headers, call.request.method, message.body)
 	if result != OK:
 		var reply := Response.new("NETWORK", "transport.connection", "START_FAILED")
@@ -150,6 +166,8 @@ func _on_completed(result: int, status: int, response_headers: PackedStringArray
 	var reply := Codec.decode(result, status, response_headers, body)
 	if OS.has_feature("web") and status == 0 and reply.error == "NETWORK":
 		reply.transport_failure = _browser_failure()
+	if call.operation != null:
+		call.operation.enter(OperationPhase.HTTP_RECEIVE, reply)
 	call.accept(reply)
 
 

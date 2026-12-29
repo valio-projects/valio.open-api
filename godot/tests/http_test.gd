@@ -4,6 +4,7 @@ extends SceneTree
 const Transport := preload("res://addons/valio/valio_http.gd")
 const Codec := preload("res://addons/valio/valio_codec.gd")
 signal _resume
+signal _phase(event: Transport.OperationEvent)
 
 var _server := TCPServer.new()
 var _client := Transport.new()
@@ -276,6 +277,21 @@ func _test_validation() -> void:
 
 
 func _test_lifecycle() -> void:
+	var phases: Array[Transport.OperationPhase] = []
+	var observer := func(event: Transport.OperationEvent) -> void:
+		phases.append(event.phase)
+		_check(event.operation.is_empty(), "malformed operation IDs are never included")
+		if event.phase == Transport.OperationPhase.HTTP_SEND:
+			_client.cancel_all()
+	_phase.connect(observer)
+	var operation := Transport.OperationCall.new("/private?token=hidden", _phase)
+	var previous := _received.size()
+	var aborted := await _client.request_operation(operation, HTTPClient.METHOD_GET, "/empty", {}, {}, null)
+	operation.finish(aborted)
+	_phase.disconnect(observer)
+	_check(aborted.error == "CANCELLED" and _received.size() == previous
+			and phases == [Transport.OperationPhase.HTTP_SEND, Transport.OperationPhase.FAILED],
+			"a phase listener can cancel before dispatch")
 	var results: Array[Transport.Response] = []
 	_collect(results)
 	_collect(results)

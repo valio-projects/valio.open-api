@@ -3,8 +3,10 @@ extends SceneTree
 
 const Api := preload("res://outgoing/api_client.gd")
 const Transport := preload("res://addons/valio/valio_http.gd")
+const Phase := Transport.OperationPhase
 
 var _failures: Array[String] = []
+var _lifecycle: Array[Variant] = []
 
 
 class FailedWriter extends Api.ModelItem:
@@ -18,6 +20,7 @@ class Recorder extends Transport:
 	var calls := 0
 	var payload: Variant
 	var forced_error := ""
+	var forced_failure := Transport.TransportFailure.NONE
 
 	## Records the original wire value and returns an empty success.
 	func request(_method: HTTPClient.Method, _path: String, _query: Dictionary = {},
@@ -28,6 +31,7 @@ class Recorder extends Transport:
 		if not forced_error.is_empty():
 			response.status = 200
 			response.error = forced_error
+			response.transport_failure = forced_failure
 			response.validation.add("response.body", "INVALID_JSON", "JSON")
 			response.raw = "private".to_utf8_buffer()
 			return response
@@ -40,16 +44,24 @@ func _initialize() -> void:
 	var http := Recorder.new()
 	var api := Api.new(http)
 	api.validation_failed.connect(_on_validation_failed)
+	api.operation_started.connect(func(operation: String) -> void: _lifecycle.append(operation))
+	api.operation_phase.connect(func(event: Transport.OperationEvent) -> void: _lifecycle.append(event))
+	api.operation_completed.connect(func(operation: String, status: int, error: String, _duration: int, issues: int) -> void:
+		_lifecycle.append([operation, status, error, issues])
+	)
 	var missing := await api.submit_item_request(null)
 	_assert_rejected(missing.response, http, "request", "REQUIRED")
+	_assert_lifecycle("submitItem", [Phase.VALIDATION, Phase.FAILED], missing.response)
 	assert(_failures == ["submitItem INVALID_REQUEST 0 request"])
 	_failures.clear()
 	var item := Api.ModelItem.new()
 	item.amount = "oops"
 	var result := await api.submit_item(null)
 	_assert_rejected(result, http, "request.body", "TYPE_MISMATCH")
+	_lifecycle.clear()
 	result = await api.submit_item(FailedWriter.new())
 	_assert_rejected(result, http, "request.body.values", "MAX_DEPTH")
+	_assert_lifecycle("submitItem", [Phase.VALIDATION, Phase.SERIALIZATION, Phase.FAILED], result)
 	result = await api.submit_batch([item, FailedWriter.new()])
 	_assert_rejected(result, http, "request.body[1].values", "MAX_DEPTH")
 	result = await api.submit_item(item)
@@ -77,11 +89,16 @@ func _initialize() -> void:
 
 	item.values[0] = null
 	item.values.append(5)
+	_lifecycle.clear()
 	typed = await api.submit_item_request(request)
 	assert(typed.validation.ok and typed.validation.issues.is_empty())
 	assert(typed.ok and http.calls == 1 and http.payload == {"amount": 0, "values": [null, 5]})
+	_assert_lifecycle("submitItem", [Phase.VALIDATION, Phase.SERIALIZATION, Phase.REQUEST, Phase.DESERIALIZATION],
+			typed.response)
 	result = await api.submit_batch([item])
 	assert(result.ok and http.calls == 2 and http.payload == [item.to_dict()])
+	_assert_lifecycle("submitBatch", [Phase.VALIDATION, Phase.SERIALIZATION, Phase.REQUEST, Phase.DESERIALIZATION],
+			result)
 	result = await api.submit_batch()
 	assert(result.ok and http.calls == 3 and http.payload == null)
 	result = await api.submit_count(null)
@@ -96,8 +113,12 @@ func _initialize() -> void:
 	assert(typed.validation.issues[0].code == "INVALID_JSON")
 	assert(typed.raw.get_string_from_utf8() == "private")
 	http.forced_error = "private"
+	http.forced_failure = Transport.TransportFailure.INCOMPLETE_BODY
+	_lifecycle.clear()
 	result = await api.submit_count(0)
 	assert(result.error == "private" and _failures.size() == 1)
+	assert(result.metric_error() == "OTHER")
+	_assert_lifecycle("submitCount", [Phase.VALIDATION, Phase.SERIALIZATION, Phase.REQUEST, Phase.FAILED], result)
 	http.free()
 	var completions: Array[String] = []
 	api.operation_completed.connect(func(operation: String, status: int, error: String, _duration: int, issues: int) -> void:
@@ -108,6 +129,19 @@ func _initialize() -> void:
 	assert(completions == ["submitItem 0 CANCELLED 0"] and _failures.size() == 1)
 	print("VALIO_OUTGOING_OK")
 	quit()
+
+
+func _assert_lifecycle(operation: String, phases: Array[Transport.OperationPhase], response: Transport.Response) -> void:
+	assert(_lifecycle.size() == phases.size() + 2)
+	assert(_lifecycle.front() == operation)
+	assert(_lifecycle.back() == [operation, response.status, response.metric_error(), response.validation.issues.size()])
+	for index in phases.size():
+		var event: Transport.OperationEvent = _lifecycle[index + 1]
+		assert(event.operation == operation and event.phase == phases[index] and event.elapsed_ms >= 0)
+		if event.phase == Phase.FAILED:
+			assert(event.status == response.status and event.error == response.metric_error())
+			assert(event.transport_failure == response.transport_failure and event.http_failure == response.http_failure())
+	_lifecycle.clear()
 
 
 func _on_validation_failed(operation: String, error: String, status: int, issues: Array[Api.Validation.Issue]) -> void:
