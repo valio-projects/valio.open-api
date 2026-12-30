@@ -251,7 +251,8 @@ public partial class CSharpAstBuilder
             new CallExpressionNode(new IdentifierExpressionNode(new IdentifierNode("ApiValidation")), [
                 ValidationString(operation.OriginalMethodName),
                 new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("this")),
-                    new IdentifierNode("ValidationOptions"))
+                    new IdentifierNode("ValidationOptions")),
+                new LiteralExpressionNode(_options.AllowReadingNumbersFromString, LiteralKind.Boolean)
             ], isNewExpression: true));
 
         foreach (var (group, parameters) in ParameterGroups(operation))

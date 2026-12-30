@@ -80,6 +80,10 @@ public sealed class CSharpGenerationOptions
     /// <value>False by default to preserve the existing client guards and exceptions.</value>
     public bool DetailedValidation { get; set; }
 
+    /// <summary>Gets or sets whether response numbers may also use JSON string tokens.</summary>
+    /// <value>True to enable exact numeric-string parsing; false preserves strict default parsing.</value>
+    public bool AllowReadingNumbersFromString { get; set; }
+
     /// <summary>Gets or sets the generated query-parameter calling convention.</summary>
     /// <value>The calling convention; unsupported styles are rejected before generation.</value>
     public QueryParametersStyle QueryParametersStyle { get; set; } = QueryParametersStyle.IndividualParameters;

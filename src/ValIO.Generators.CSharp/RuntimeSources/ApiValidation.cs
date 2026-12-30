@@ -237,7 +237,8 @@ public sealed class ApiValidationRuleAttribute(bool required, bool nullable, int
 /// <summary>Accumulates bounded diagnostics for one client invocation.</summary>
 /// <param name="operation">The original operation identifier.</param>
 /// <param name="options">The caller's optional scalar selection.</param>
-internal sealed class ApiValidation(string operation, ApiValidationOptions? options)
+/// <param name="allowReadingNumbersFromString">Whether response bodies accept numeric JSON strings.</param>
+internal sealed class ApiValidation(string operation, ApiValidationOptions? options, bool allowReadingNumbersFromString)
 {
     /// <summary>Limits memory retained after a malformed batch.</summary>
     private const int MaxIssues = 64;
@@ -540,9 +541,9 @@ internal sealed class ApiValidation(string operation, ApiValidationOptions? opti
         try
         {
             using var document = parse();
-            Visit(path, document.RootElement, typeof(T), rules, 0, 0);
+            Visit(path, document.RootElement, typeof(T), rules, 0, 0, allowReadingNumbersFromString);
             ThrowIfInvalid();
-            return document.RootElement.Deserialize<T>(JsonSerializerOptions.Default)!;
+            return document.RootElement.Deserialize<T>(allowReadingNumbersFromString ? QuotedNumbers : JsonSerializerOptions.Default)!;
         }
         catch (Exception error) when (error is JsonException or FormatException or NotSupportedException)
         {
@@ -758,7 +759,7 @@ internal sealed class ApiValidation(string operation, ApiValidationOptions? opti
                 if (_issues.Count >= MaxIssues)
                     break;
                 var childPath = array ? path + "[" + index++.ToString(CultureInfo.InvariantCulture) + "]" : path + "[*]";
-                Visit(childPath, child, element, rules, level + 1, depth + 1);
+                Visit(childPath, child, element, rules, level + 1, depth + 1, quoted);
             }
             if (array && rule.UniqueItems == true && before == _issues.Count && before < MaxIssues)
                 CheckUnique(path, value, type);
@@ -793,7 +794,7 @@ internal sealed class ApiValidation(string operation, ApiValidationOptions? opti
                     continue;
                 }
                 var child = _status == 0 ? member.Property.GetValue(value) : json.GetProperty(member.Name);
-                Visit(childPath, child, member.Property.PropertyType, member.Rules, 0, depth + 1, member.Quoted);
+                Visit(childPath, child, member.Property.PropertyType, member.Rules, 0, depth + 1, quoted || member.Quoted);
             }
             return;
         }

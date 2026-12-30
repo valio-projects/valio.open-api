@@ -76,6 +76,8 @@ public sealed class CSharpOptionsDescriptor : IGeneratorOptionsDescriptor
             Kind: OptionKind.Bool, Group: "Validation"),
         new("detailedValidation", "Report structured request and response issues through ApiValidationException.", "false", false,
             Kind: OptionKind.Bool, Group: "Validation"),
+        new("allowReadingNumbersFromString", "Accept exact numeric JSON strings when deserializing HTTP responses.", "false", false,
+            Kind: OptionKind.Bool, Group: "Clients"),
         new("queryParametersStyle", "Query argument convention; currently only IndividualParameters is implemented.", "IndividualParameters", false,
             Kind: OptionKind.String, Group: "Clients"),
         new("generateSignalRHubs", "Generate typed ASP.NET Core hub bases for declared SignalR contracts.", "false", false,
