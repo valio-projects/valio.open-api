@@ -17,6 +17,8 @@ export class ValioResponseParseError extends Error {
     readonly phase: ParsePhase;
     readonly contentType?: string;
     readonly requestId?: string;
+    /** Identifies this server response even when retrying the same request. */
+    readonly responseId?: string;
     readonly traceId?: string;
 
     constructor(operationId: string, status: number, phase: ParsePhase, cause: unknown,
@@ -28,9 +30,11 @@ export class ValioResponseParseError extends Error {
         this.phase = phase;
         const contentType = readHeader("content-type");
         const requestId = readHeader("x-request-id");
+        const responseId = readHeader("x-response-id");
         const traceId = readHeader("x-trace-id");
         if (contentType != null) this.contentType = contentType;
         if (requestId != null) this.requestId = requestId;
+        if (responseId != null) this.responseId = responseId;
         if (traceId != null) this.traceId = traceId;
     }
 }

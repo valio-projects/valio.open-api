@@ -85,6 +85,7 @@ public sealed class ResponseParseErrorRuntimeIntegrationTests
             const { readReport } = require(path.join(root, 'api', 'readReport', 'readReport.' + transport + '.js'));
             const requestId = 'cee0874e-62f9-4ad3-9c64-560aa84f1df1';
             const traceId = 'e4e6590a6806d7bcfaf4c853421f21da';
+            const responseId = '16b923c6-3197-435a-847c-38e519a93040';
             const clientFailure = new Error('test callback failed');
             const seen = [];
             const json = 'application/json';
@@ -104,7 +105,7 @@ public sealed class ResponseParseErrorRuntimeIntegrationTests
               ? require('axios').create({ adapter: async config => (received = { config, status, data, headers }) })
               : async () => (received = new Response(data ?? null, { status, headers }));
             const read = (status, body, mediaType, { called = true, interrupt = false, decision, extraHeaders } = {}) => {
-              const headers = { 'X-Request-ID': requestId, 'X-Trace-ID': traceId, ...extraHeaders };
+              const headers = { 'X-Request-ID': requestId, 'X-Response-ID': responseId, 'X-Trace-ID': traceId, ...extraHeaders };
               if (mediaType !== undefined) headers['Content-Type'] = mediaType;
               const options = { headers: { [fixtureHeader]: fixtureHeaderValue } };
               if (called) options.onResponseParseError = context => {
@@ -123,6 +124,7 @@ public sealed class ResponseParseErrorRuntimeIntegrationTests
               assert.equal(error.contentType, contentType);
               assert.equal(error.requestId, requestId);
               assert.equal(error.traceId, traceId);
+              assert.equal(error.responseId, responseId);
               assert.equal(typeof error.cause.message, 'string');
               if (phase === 'schema') assert.ok(Array.isArray(error.cause.issues));
               assert.notEqual(error.cause, clientFailure);
@@ -146,6 +148,7 @@ public sealed class ResponseParseErrorRuntimeIntegrationTests
               }
               assert.equal(result.headers['x-request-id'], requestId);
               assert.equal(result.headers['x-trace-id'], traceId);
+              assert.equal(result.headers['x-response-id'], responseId);
             };
             const verifyUndefinedBody = (result, status) => {
               assert.equal(result.isSuccessful, false);
@@ -236,6 +239,7 @@ public sealed class ResponseParseErrorRuntimeIntegrationTests
                   assert.equal(error.phase, 'json');
                   assert.equal(error.requestId, undefined);
                   assert.equal(error.traceId, undefined);
+                  assert.equal(error.responseId, undefined);
                   return true;
                 });
               }
