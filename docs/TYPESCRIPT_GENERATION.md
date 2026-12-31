@@ -37,6 +37,7 @@ ValIO создаёт модели, функции HTTP-клиента и тип�
 | `transports` | Одно имя или массив из `fetch`, `axios`, `ky`, `ofetch`, `got`, `undici`, `nextjs`, `solid`, `angular-rxjs`, `angular-promise`. По умолчанию используется Fetch |
 | `validation` | `zod3`, `zod4`, `valibot` или `typebox`. Без настройки генератор обычно пропускает схемы. Сокращение `zod` выбирает Zod 3 |
 | `detailedValidation` | Включает структурированные ошибки и функцию предварительной проверки. Если библиотека не указана, выбирает Zod 4 |
+| `axiosDiagnostics` | Включает типизированные события вызова и исключения `ValioCallError` для Axios |
 | `generateDefaultValues` | Включает экспорт явно заданных значений по умолчанию |
 | `exactJsonNumbers` | Сохраняет десятичные и 64-битные числа через `lossless-json`. Требуется Zod 4 |
 | `queryWrapper` | Для TanStack Query выберите `tanstack-react`, `tanstack-vue`, `tanstack-angular`, `tanstack-solid` или `tanstack-svelte` |
@@ -161,7 +162,42 @@ const result = await getReport({
 
 Возврат `undefined` оставляет настроенное поведение, `"throw"` отклоняет вызов, `"return-undefined"` возвращает неуспешный результат с исходным статусом и `body: undefined`. Исключение из самого обработчика сохраняет исходную ошибку и политику. Обработчик получает исходные данные транспорта, которые могут содержать приватную информацию. Выбирайте для телеметрии только необходимые поля. Отмена запроса и сетевые ошибки обрабатываются транспортом отдельно.
 
+### Этапы вызова Axios
+
+При `axiosDiagnostics: true` клиент Axios принимает `onValioDiagnostic` и оборачивает исключения операции в `ValioCallError`. Импортируйте `ValioCallError` и типы `ValioCallDiagnostic`, `ValioCallFailure`, `ValioCallOptions` из сгенерированного `index.ts`. Без этой опции остаются прежние типы исключений. Для проверки моделей задайте `validation`, для строгого разбора HTTP-отказов включите `throwOnResponseParseError`.
+
+```typescript
+const options: ValioCallOptions = {
+  onValioDiagnostic(event) {
+    report(event)
+  }
+}
+try {
+  const result = await getReport(options)
+  if (result.isFailed) handleHttpFailure(result)
+} catch (error) {
+  if (error instanceof ValioCallError && error.diagnostic.code === "cancelled") return
+  throw error
+}
+```
+
+Событие содержит `operationId`, метод, шаблон пути из OpenAPI, `stage` и `code`. После получения ответа доступен `status`. Идентификаторы `requestId` и `responseId` допускают UUID, `traceId` допускает 32 шестнадцатеричные цифры. Нулевые идентификаторы пропускаются. SDK читает заголовки корреляции и дополняет их одноимёнными полями верхнего уровня разобранного JSON. Данные не проходят прикладную проверку соответствия операции и служат только для диагностики.
+
+| Этап | Коды |
+|---|---|
+| Проверка аргументов и сериализация | `request_validation_failed`, `request_serialization_failed` |
+| Интерцепторы Axios | `request_interceptor_failed`, `response_interceptor_failed` |
+| Передача адаптеру и транспорт | `request_sent`, `transport_failed`, `timeout`, `cancelled` |
+| Получение и обработка ответа | `response_received`, `response_receive_failed`, `response_processing_failed` |
+| HTTP-отказ, разбор JSON и проверка схемы | `http_error`, `invalid_json`, `response_validation_failed` |
+
+События `request_sent` и `response_received` отмечают границы вызова адаптера. Повторы через интерцепторы Axios остаются под управлением клиента. Если интерцептор заменяет адаптер или массив преобразований целиком, он может удалить соответствующую точку наблюдения. При обычном ответе с HTTP-отказом сохраняется типизированный результат. Обработчик `onResponseParseError` по-прежнему управляет разбором. Наблюдатель `onValioDiagnostic` получает только неизменяемые метаданные.
+
+Для журналирования используйте только событие или `error.diagnostic`. Свойство `cause` сохраняет исходное исключение для локального разбора и может содержать конфиденциальные данные. При `detailedValidation` в него попадает структурированная ошибка валидации.
+
 ## Проверки
+
+- [AxiosDiagnosticsRuntimeTests](../tests/ValIO.Generators.TypeScript.Tests/Integration/AxiosDiagnosticsRuntimeTests.cs) проверяет типы событий, интерцепторы, повтор, исключения и фильтрацию данных с Axios и Zod 4.
 
 - [ZodWireRulesTests](../tests/ValIO.Generators.TypeScript.Tests/Integration/ZodWireRulesTests.cs) охватывает предварительную проверку, React Query, экспорт правил, точность и передачу значений в Fetch.
 - [ValibotConstraintsTests](../tests/ValIO.Generators.TypeScript.Tests/Integration/ValibotConstraintsTests.cs) и [TypeBoxConstraintTests](../tests/ValIO.Generators.TypeScript.Tests/Integration/TypeBoxConstraintTests.cs) проверяют формы, запросы и ответы с настоящими библиотеками.

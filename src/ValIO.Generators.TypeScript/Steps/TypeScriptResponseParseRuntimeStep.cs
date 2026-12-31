@@ -18,7 +18,13 @@ internal sealed class TypeScriptResponseParseRuntimeStep : ICodeGenerationStep
         context.PluginOptions is TypeScriptGenerationOptions options &&
         options.Transports.Any(transport => transport is "axios" or "fetch" or "nextjs" || options.DetailedValidation && transport == "solid") &&
         context.IrDocument.Clients.SelectMany(client => client.Operations)
-            .Any(operation => TypeScriptResponseParsing.Enabled(operation, options));
+            .Any(operation => TypeScriptResponseParsing.Enabled(operation, options) || HasAxiosDiagnostics(options));
+
+    /// <summary>Requires both the diagnostic option and an emitted Axios client.</summary>
+    /// <param name="options">The resolved transport settings.</param>
+    /// <returns>Whether to emit the Axios-specific runtime alongside the parser.</returns>
+    private static bool HasAxiosDiagnostics(TypeScriptGenerationOptions options) =>
+        options.AxiosDiagnostics && options.Transports.Contains(TypeScriptOptionIds.Transport.Axios);
 
     /// <inheritdoc />
     public async Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
@@ -32,5 +38,17 @@ internal sealed class TypeScriptResponseParseRuntimeStep : ICodeGenerationStep
             new("ValioResponseParseError", IsType: false), new("ValioResponseParseContext", IsType: true),
             new("ValioResponseParseDecision", IsType: true), new("ValioResponseParseOptions", IsType: true)
         ]);
+        if (context.PluginOptions is not TypeScriptGenerationOptions options || !HasAxiosDiagnostics(options))
+            return;
+
+        using var diagnostics = typeof(TypeScriptResponseParseRuntimeStep).Assembly
+            .GetManifestResourceStream("ValIO.TypeScript.axios-diagnostics.ts")
+            ?? throw new InvalidOperationException("The TypeScript Axios diagnostics runtime is missing.");
+        using var diagnosticsReader = new StreamReader(diagnostics);
+        TypeScriptModuleFiles.EmitSource(context, TypeScriptResponseParsing.AxiosDiagnosticsModule + ".ts",
+            await diagnosticsReader.ReadToEndAsync(ct), [
+                new("ValioCallError", IsType: false), new("ValioCallDiagnostic", IsType: true),
+                new("ValioCallOptions", IsType: true), new("ValioCallFailure", IsType: true)
+            ]);
     }
 }

@@ -3,6 +3,10 @@ namespace ValIO.Generators.TypeScript.Options;
 /// <summary>Controls the TypeScript contracts, runtime validators and client adapters.</summary>
 public sealed class TypeScriptGenerationOptions
 {
+    /// <summary>Whether Axios operations expose safe, stage-specific diagnostics and preserve native causes.</summary>
+    /// <value>False to retain the native exceptions and request options of existing clients.</value>
+    public bool AxiosDiagnostics { get; set; }
+
     /// <summary>Whether to normalize request and response validation failures into safe structural diagnostics.</summary>
     /// <value>False by default. Enabling this without choosing a validator selects Zod 4.</value>
     public bool DetailedValidation { get; set; }

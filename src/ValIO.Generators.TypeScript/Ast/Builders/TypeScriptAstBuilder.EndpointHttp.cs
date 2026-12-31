@@ -39,8 +39,9 @@ public partial class TypeScriptAstBuilder
 
     /// <summary>Prepares validated parameter groups and native multipart request data.</summary>
     /// <param name="operation">The operation whose request is generated.</param>
+    /// <param name="axiosDiagnostics">Whether to mark the serialization boundary before constructing a form.</param>
     /// <returns>The parameter sources and statements needed by the endpoint.</returns>
-    private HttpParamSourcesContext PrepareHttpParamSourcesWithOptionalZod(IrOperation operation)
+    private HttpParamSourcesContext PrepareHttpParamSourcesWithOptionalZod(IrOperation operation, bool axiosDiagnostics = false)
     {
         var ctx = new HttpParamSourcesContext();
 
@@ -56,6 +57,8 @@ public partial class TypeScriptAstBuilder
         if (_validation.IsEnabled)
             TypeScriptClientValidation.AddRequest(_validation, operation, _namingConverter.ToPascalCase(operation.MethodName),
                 sources, ctx.LeadingStatements);
+        if (axiosDiagnostics)
+            ctx.LeadingStatements.Add(new ExpressionStatementNode(new CallExpressionNode(Member(Id("valioCall"), "serializing"), [])));
         var bodySource = sources.BodySource;
         if (rb is { IsForm: true } && bodySource != null)
         {

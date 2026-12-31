@@ -18,14 +18,30 @@ internal static class TypeScriptResponseParsing
     /// <summary>The output module that owns the public parse error and hook contracts.</summary>
     internal const string ModulePath = "runtime/response-parse-error";
 
+    /// <summary>The opt-in Axios operation diagnostic module.</summary>
+    internal const string AxiosDiagnosticsModule = "runtime/axios-diagnostics";
+
     /// <summary>Determines whether an operation can decode a response under the opt-in policy.</summary>
     /// <param name="operation">The endpoint contract.</param>
     /// <param name="options">The TypeScript generation settings.</param>
+    /// <param name="axios">Whether the operation uses the Axios-specific diagnostic policy.</param>
     /// <returns>True when a body-bearing operation opts into diagnostics or strict errors.</returns>
-    internal static bool Enabled(IrOperation operation, TypeScriptGenerationOptions? options) =>
-        options is { ThrowOnResponseParseError: true } or { EmitResponseParseErrorHook: true } or { DetailedValidation: true }
+    internal static bool Enabled(IrOperation operation, TypeScriptGenerationOptions? options, bool axios = false) =>
+        (options is { ThrowOnResponseParseError: true } or { EmitResponseParseErrorHook: true } or { DetailedValidation: true }
+            || axios && options?.AxiosDiagnostics == true)
         && !operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
         && operation.Responses.Any(response => response.Type is not null);
+
+    /// <summary>Builds a relative module specifier from the configured operation location.</summary>
+    /// <param name="fileOrganization">The generated client layout.</param>
+    /// <param name="modulePath">The runtime module path relative to the output root.</param>
+    /// <returns>A portable TypeScript module specifier.</returns>
+    internal static string RelativeModule(FileOrganization? fileOrganization, string modulePath)
+    {
+        var clientsPath = fileOrganization?.ClientsPath ?? "api";
+        var module = Path.GetRelativePath(Path.Combine(clientsPath, "operation"), modulePath).Replace('\\', '/');
+        return module.StartsWith('.') ? module : $"./{module}";
+    }
 
     /// <summary>Collects the runtime and optional hook type imports for an operation.</summary>
     /// <param name="fileOrganization">The configured endpoint source layout.</param>
@@ -35,10 +51,7 @@ internal static class TypeScriptResponseParsing
     /// <returns>The imports relative to the generated endpoint module.</returns>
     internal static IEnumerable<ImportNode> Imports(FileOrganization? fileOrganization, bool axios, bool emitHook, bool readsAxiosText = false)
     {
-        var clientsPath = fileOrganization?.ClientsPath ?? "api";
-        var module = Path.GetRelativePath(Path.Combine(clientsPath, "operation"), ModulePath).Replace('\\', '/');
-        if (!module.StartsWith('.'))
-            module = $"./{module}";
+        var module = RelativeModule(fileOrganization, ModulePath);
         var names = new List<string> { "createValioResponseParser", "wasValioResponseParseErrorHandled" };
         if (!axios)
             names.AddRange(["readValioJson", "isValioResponseParseFailure"]);
@@ -163,8 +176,11 @@ internal static class TypeScriptResponseParsing
         var headerReader = new ArrowFunctionExpressionNode([new(new IdentifierNode("name"), type: null)], readHeader);
         var args = new List<ExpressionNode> { context, Str(operation.OriginalMethodName), headerReader,
             new LiteralExpressionNode(options.ThrowOnResponseParseError || options.DetailedValidation, LiteralKind.Boolean) };
-        if (options.EmitResponseParseErrorHook)
-            args.Add(new MemberAccessExpressionNode(Id("options"), new IdentifierNode("onResponseParseError"), useOptionalChaining: true));
+        var hook = new MemberAccessExpressionNode(Id("options"), new IdentifierNode("onResponseParseError"), useOptionalChaining: true);
+        if (transport == TypeScriptOptionIds.Transport.Axios && options.AxiosDiagnostics)
+            args.Add(Call(Member(Id("valioCall"), "parseHook"), options.EmitResponseParseErrorHook ? hook : Id("undefined")));
+        else if (options.EmitResponseParseErrorHook)
+            args.Add(hook);
         statements.Add(Local("parseResponse", Call(Id("createValioResponseParser"), args.ToArray())));
     }
 

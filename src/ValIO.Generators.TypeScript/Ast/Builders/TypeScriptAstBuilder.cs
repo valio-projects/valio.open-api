@@ -1122,9 +1122,11 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         return specifier;
     }
 
-    /// <summary>
-    /// Добавляет импорты axios и params
-    /// </summary>
+    /// <summary>Collects Axios, schema, parameter and optional diagnostic imports for an operation.</summary>
+    /// <param name="existingImports">Imports already associated with the operation.</param>
+    /// <param name="operation">The endpoint contract.</param>
+    /// <param name="fileOrganization">The generated file layout.</param>
+    /// <returns>The ordered endpoint imports.</returns>
     private IReadOnlyList<ImportNode> AddAxiosAndParamsImports(
         IReadOnlyList<ImportNode> existingImports,
         IrOperation operation,
@@ -1135,7 +1137,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         var (_, axiosInstanceImport) = GetAxiosInstanceImport();
         result.Add(axiosInstanceImport);
 
-        var parsingPolicy = TypeScriptResponseParsing.Enabled(operation, _options);
+        var parsingPolicy = TypeScriptResponseParsing.Enabled(operation, _options, axios: true);
         var emitHook = parsingPolicy && _options!.EmitResponseParseErrorHook;
         var axiosTypes = new List<IdentifierNode> { new("AxiosRequestConfig"), new("AxiosInstance") };
         if (emitHook)
@@ -1149,6 +1151,12 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
 
         AddCommonEndpointImports(result, operation, fileOrganization);
         AddExactJsonImport(result, operation, needsResponseCodec: HasExactAxiosResponse(operation));
+        if (_options?.AxiosDiagnostics == true)
+        {
+            var module = TypeScriptResponseParsing.RelativeModule(fileOrganization, TypeScriptResponseParsing.AxiosDiagnosticsModule);
+            result.Add(new ImportNode([new IdentifierNode("createValioAxiosCall")], module, ImportKind.Named));
+            result.Add(new ImportNode([new IdentifierNode("ValioCallOptions")], module, ImportKind.Named, isTypeOnly: true));
+        }
         if (parsingPolicy)
             result.AddRange(TypeScriptResponseParsing.Imports(fileOrganization, axios: true, emitHook: emitHook,
                 readsAxiosText: HasExactAxiosResponse(operation)));
@@ -1308,6 +1316,8 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             TypeNode optionsType = new SimpleTypeNode(new IdentifierNode(optionsTypeName), isPrimitive: false, isNullable: false, isOptional: false);
             if (TypeScriptResponseParsing.Enabled(operation, _options) && _options!.EmitResponseParseErrorHook)
                 optionsType = TypeScriptResponseParsing.OptionsType(optionsType, axios: transport == "axios");
+            if (transport == TypeScriptOptionIds.Transport.Axios && _options?.AxiosDiagnostics == true)
+                optionsType = new IntersectionTypeNode([optionsType, new SimpleTypeNode(new IdentifierNode("ValioCallOptions"))]);
             var optionsDoc = transport == "axios"
                 ? "Optional Axios request config (headers, timeout, etc.)"
                 : "Optional RequestInit (headers, credentials, etc.)";
@@ -1390,7 +1400,8 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
     private BlockNode BuildAxiosFunctionBody(IrOperation operation)
     {
         var statements = new List<StatementNode>();
-        var ctx = PrepareHttpParamSourcesWithOptionalZod(operation);
+        var diagnostics = _options?.AxiosDiagnostics == true;
+        var ctx = PrepareHttpParamSourcesWithOptionalZod(operation, diagnostics);
         statements.AddRange(ctx.LeadingStatements);
 
         var routeSource = ctx.RouteSource;
@@ -1427,7 +1438,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         var binaryResponse = TypeScriptRawBody.HasBinary(operation);
         var rawResponse = binaryResponse || TypeScriptRawBody.HasText(operation);
         var includeResponseHeaders = _options?.IncludeResponseHeaders == true;
-        var parsingPolicy = TypeScriptResponseParsing.Enabled(operation, _options);
+        var parsingPolicy = TypeScriptResponseParsing.Enabled(operation, _options, axios: true);
         var emitHook = parsingPolicy && _options!.EmitResponseParseErrorHook;
         var preserveFailureMetadata = includeResponseHeaders || parsingPolicy;
         var readsAxiosText = parsingPolicy && HasExactAxiosResponse(operation);
@@ -1502,9 +1513,9 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             type: axiosConfigGeneric,
             initializer: new ObjectLiteralExpressionNode(mergedConfigProps.ToImmutableList(), type: null, metadata: null, preferMultilineFormat: true)));
 
-        var axiosCall = new Axios.Ast.Nodes.AxiosCallExpressionNode(
-            new IdentifierExpressionNode(new IdentifierNode("axiosInstance")),
-            new IdentifierExpressionNode(new IdentifierNode("axiosConfig")));
+        ExpressionNode axiosCall = diagnostics
+            ? new CallExpressionNode(Member(Id("valioCall"), "request"), [Id("axiosInstance"), Id("axiosConfig")])
+            : new Axios.Ast.Nodes.AxiosCallExpressionNode(Id("axiosInstance"), Id("axiosConfig"));
 
         statements.Add(CreateBlankLineStatement());
         statements.Add(new VariableDeclarationStatementNode(
@@ -1512,6 +1523,8 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             type: null,
             initializer: new AwaitExpressionNode(axiosCall)));
         statements.Add(CreateBlankLineStatement());
+        if (diagnostics && !useResultType)
+            statements.Add(new ExpressionStatementNode(new CallExpressionNode(Member(Id("valioCall"), "decoded"), [Member(Id("response"), "data")])));
 
         if (useResultType)
         {
@@ -1563,6 +1576,8 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             }
             statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseData"), initializer: responseBody));
             var responseDataRef = Id("responseData");
+            if (diagnostics)
+                statements.Add(new ExpressionStatementNode(new CallExpressionNode(Member(Id("valioCall"), "decoded"), [responseDataRef])));
             var hasResponseData = TypeScriptResponseBody.AddResponseDataAvailability(operation, responseDataRef,
                 statements, preserveFailureMetadata);
             var responsesWithType = operation.Responses
@@ -1654,7 +1669,19 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             }
         }
 
-        return new BlockNode(statements.ToImmutableList());
+        if (!diagnostics)
+            return new BlockNode(statements.ToImmutableList());
+
+        var observer = new MemberAccessExpressionNode(Id("options"), new IdentifierNode("onValioDiagnostic"), useOptionalChaining: true);
+        var call = new VariableDeclarationStatementNode(new IdentifierNode("valioCall"),
+            initializer: new CallExpressionNode(Id("createValioAxiosCall"), [
+                Str(operation.OriginalMethodName), Str(operation.HttpMethod.ToUpperInvariant()), Str(operation.Path), observer
+            ]));
+        var failure = new ThrowStatementNode(new CallExpressionNode(Member(Id("valioCall"), "failure"), [Id("cause")]));
+        var guarded = new TryCatchStatementNode(new BlockNode(statements), [
+            new CatchClauseNode(new BlockNode([failure]), exceptionVariable: new IdentifierNode("cause"))
+        ]);
+        return new BlockNode([call, guarded]);
     }
 
     /// <summary>
