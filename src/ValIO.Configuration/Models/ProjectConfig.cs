@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace ValIO.Configuration.Models;
 
 /// <summary>
@@ -49,6 +51,11 @@ public class ProjectConfig
     /// Namespace (для C#) или не используется (для TypeScript)
     /// </summary>
     public string? Namespace { get; set; }
+
+    /// <summary>Defines the optional commands that the CLI can run around this project's generation.</summary>
+    /// <value>The hook phases, or <see langword="null"/> when the project defines no hooks.</value>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public GenerationHooksConfig? Hooks { get; set; }
 }
 
 /// <summary>

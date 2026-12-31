@@ -50,6 +50,7 @@ C#-Server), die dann mit einem einzigen
 | `generateEnums`   | bool (Standard true) | |
 | `fileOrganization`| object               | Dateistruktur pro Ziel überschreiben. |
 | `namingConvention`| object               | Schreibweisen je Identifikatortyp überschreiben. |
+| `hooks`           | object               | Projektbefehle für die [Generierung per CLI](/de/cli/generate/). |
 | `options`         | object               | Plugin-spezifische Optionen. Siehe [Sprachen](/de/languages/). |
 
 ## Ausführung

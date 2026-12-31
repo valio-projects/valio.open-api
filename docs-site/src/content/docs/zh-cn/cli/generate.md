@@ -13,6 +13,7 @@ valio [--lang <culture>] generate
     [-p|--projects  <name>...]
     [--format       folder|zip|auto]
     [--zip]
+    [--allow-hooks | --skip-hooks]
 ```
 
 ## 选项
@@ -26,6 +27,33 @@ valio [--lang <culture>] generate
 | `-p` / `--projects`   | 配置文件中的项目名称。默认值：全部。                                 |
 | `--format`            | `folder`、`zip` 或 `auto`。默认 `auto`。                             |
 | `--zip`               | `--format zip` 的快捷方式。                                          |
+| `--allow-hooks`       | 执行来自可信配置且已审查的项目命令。 |
+| `--skip-hooks`        | 生成文件并跳过项目命令。 |
+
+## 生成钩子
+
+可在 JSON 或 YAML 项目中添加 `hooks`。只要所选项目中有命令，就必须在 `--allow-hooks` 和 `--skip-hooks` 中选择一个。只有 CLI 会运行这些命令。脚本将以您的权限运行，请先审查其内容。
+
+```yaml
+hooks:
+  beforeGenerate:
+    - executable: node
+      arguments: ["node_modules/prettier/bin/prettier.cjs", "--version"]
+  afterGenerate:
+    - executable: node
+      arguments: ["node_modules/prettier/bin/prettier.cjs", "--write", "{output}"]
+      showOutput: true
+```
+
+```bash
+valio generate --config valio.config.yaml --allow-hooks
+```
+
+命令在生成前和成功写入后依次执行。默认情况下，一旦失败，CLI 会停止处理当前项目并返回非零退出码。`timeoutSeconds` 为每条命令设置 1–3600 秒的超时时间，默认值为 120。可选步骤可以设置 `continueOnError: true`。设置 `showOutput: true` 会显示工具输出，其中可能包含敏感信息。
+
+`workingDirectory` 默认为配置文件所在目录，相对路径也以此目录为基准。`arguments` 中的每一项都直接作为一个参数传递，无需 shell。参数和工作目录均支持替换 `{project}`（项目名）、`{configDir}`（配置文件所在目录的绝对路径）、`{format}`（`folder` 或 `zip`）和 `{output}`（应用命令行覆盖并按需补上 `.zip` 后的绝对目标路径）。
+
+[oxfmt、oxlint、Biome、Prettier 和可选 Git 提交示例](https://github.com/valio-projects/valio.open-api/tree/main/samples/generation-hooks)
 
 ## 输出格式的解析规则
 

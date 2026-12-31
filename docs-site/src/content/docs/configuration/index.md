@@ -126,6 +126,7 @@ defined by `ProjectConfig` in `src/ValIO.Configuration/Models/ProjectConfig.cs`.
 | `options`          | object  | `{}`    | Per-plugin options. See the [Options reference](/configuration/options-reference/) for every key by language.                                                         |
 | `fileOrganization` | object  | plugin defaults | Controls how generated files are laid out. See [File organization](/configuration/file-organization/).                                                            |
 | `namingConvention` | object  | plugin defaults | Per-identifier-kind casing rules. See [Naming conventions](/configuration/naming-conventions/).                                                                   |
+| `hooks`           | object  | `{}`    | Per-project commands for [CLI generation](/cli/generate/). |
 
 See [Projects](/configuration/projects/) for a deep dive into each key with examples.
 

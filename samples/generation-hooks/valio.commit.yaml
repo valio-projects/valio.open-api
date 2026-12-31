@@ -1,0 +1,17 @@
+projects:
+  inventory:
+    language: typescript
+    schema: ./openapi.json
+    outputPath: ./generated
+    hooks:
+      beforeGenerate:
+        - executable: node
+          arguments: ["commit-generated.mjs", "before", "{output}", "{format}"]
+          showOutput: true
+      afterGenerate:
+        - executable: node
+          arguments: ["node_modules/prettier/bin/prettier.cjs", "--write", "{output}"]
+          showOutput: true
+        - executable: node
+          arguments: ["commit-generated.mjs", "after", "{output}", "{format}"]
+          showOutput: true

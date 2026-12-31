@@ -49,6 +49,7 @@ translationKey: configuration
 | `generateEnums`   | bool（默认 true）   | |
 | `fileOrganization`| 对象                | 按目标覆盖文件结构。 |
 | `namingConvention`| 对象                | 按标识符类型覆盖命名风格规则。 |
+| `hooks`           | 对象                | [CLI 生成](/zh-cn/cli/generate/)时运行的项目命令。 |
 | `options`         | 对象                | 插件特定选项。参见 [语言](/zh-cn/languages/)。 |
 
 ## 运行

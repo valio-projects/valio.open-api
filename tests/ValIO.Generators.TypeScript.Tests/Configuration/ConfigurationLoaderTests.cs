@@ -61,11 +61,41 @@ public class ConfigurationLoaderTests
         act.Should().Throw<InvalidOperationException>();
     }
 
+    /// <summary>Checks that enabling hooks does not change the plugin options compared with a JSON project.</summary>
+    [Test]
+    public void YamlOptionsAndHooksPreserveTheirSeparateTypes()
+    {
+        const string yaml = """
+            projects:
+              client:
+                language: typescript
+                schema: input.json
+                outputPath: out
+                options:
+                  transports: [axios, fetch]
+                  useStrictNullChecks: true
+                  validation: zod4
+                hooks:
+                  afterGenerate:
+                    - executable: node
+                      arguments: [format.mjs, "003", "true", "{output}"]
+                      timeoutSeconds: 30
+            """;
+
+        var project = _sut.LoadConfigFromYaml(yaml).Projects["client"];
+        var generation = _sut.MapToGenerationConfiguration(project);
+
+        project.Options!["useStrictNullChecks"].GetBoolean().Should().BeTrue();
+        project.Hooks!.AfterGenerate.Single().Arguments.Should().Equal("format.mjs", "003", "true", "{output}");
+        var options = (TypeScriptGenerationOptions)generation.PluginOptions!;
+        options.Transports.Should().BeEquivalentTo(new[] { "axios", "fetch" });
+        options.ValidationLibrary.Should().Be("zod4");
+    }
+
+    /// <summary>Checks that existing PascalCase configurations can still be read.</summary>
     [Test]
     public void LoadConfigFromYaml_ParsesProjectsDictionary()
     {
-        // Default YamlDotNet deserializer uses case-sensitive exact match,
-        // so YAML keys mirror PascalCase property names.
         const string yaml = @"
 Projects:
   myProj:

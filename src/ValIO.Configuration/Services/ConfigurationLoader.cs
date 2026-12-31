@@ -4,31 +4,50 @@ using ValIO.Configuration.Interfaces;
 using ValIO.Configuration.Models;
 using ValIO.Core.Models;
 using ValIO.Core.Plugins;
+using YamlDotNet.Core;
 using YamlDotNet.Serialization;
 
 namespace ValIO.Configuration.Services;
 
-/// <summary>
-/// Загрузчик конфигурации
-/// </summary>
+/// <summary>Reads configuration files and maps each project's settings to generator options.</summary>
 public class ConfigurationLoader : IConfigurationLoader
 {
+    /// <summary>Reports configuration failures without disclosing hook command lines.</summary>
     private readonly ILogger<ConfigurationLoader> _logger;
+    /// <summary>Provides language-specific option parsers.</summary>
     private readonly IGeneratorRegistry _registry;
+    /// <summary>Reads both supported naming conventions and typed plugin options from YAML.</summary>
     private readonly IDeserializer _yamlDeserializer;
+    /// <summary>Reads project settings from JSON with matching property names.</summary>
     private readonly JsonSerializerOptions _jsonOptions;
 
+    /// <summary>Initializes the JSON and YAML loaders for the installed generator plugins.</summary>
+    /// <param name="logger">The logger for configuration diagnostics.</param>
+    /// <param name="registry">The registry used to resolve language-specific options.</param>
     public ConfigurationLoader(ILogger<ConfigurationLoader> logger, IGeneratorRegistry registry)
     {
         _logger = logger;
         _registry = registry;
-        _yamlDeserializer = new DeserializerBuilder().Build();
+        _yamlDeserializer = new DeserializerBuilder()
+            .WithCaseInsensitivePropertyMatching()
+            .WithDuplicateKeyChecking()
+            .WithAttemptingUnquotedStringTypeDeserialization()
+            .WithTypeConverter(new YamlOptionValueConverter())
+            .Build();
         _jsonOptions = new JsonSerializerOptions
         {
-            PropertyNameCaseInsensitive = true
+            PropertyNameCaseInsensitive = true,
+            AllowDuplicateProperties = false
         };
     }
 
+    /// <summary>Reads a JSON or YAML configuration based on its file extension.</summary>
+    /// <param name="filePath">The input configuration path.</param>
+    /// <returns>The configured projects with hooks preserved as data.</returns>
+    /// <exception cref="ArgumentException">The path is empty.</exception>
+    /// <exception cref="FileNotFoundException">The file is unavailable.</exception>
+    /// <exception cref="NotSupportedException">The file has an unsupported extension.</exception>
+    /// <exception cref="InvalidOperationException">The configuration cannot be parsed.</exception>
     public async Task<ValIOConfig> LoadConfigFromFileAsync(string filePath)
     {
         if (string.IsNullOrWhiteSpace(filePath))
@@ -48,6 +67,11 @@ public class ConfigurationLoader : IConfigurationLoader
         };
     }
 
+    /// <summary>Deserializes project settings from JSON.</summary>
+    /// <param name="json">The serialized configuration.</param>
+    /// <returns>The configured projects.</returns>
+    /// <exception cref="ArgumentException">The input is empty.</exception>
+    /// <exception cref="InvalidOperationException">The input is not a valid JSON configuration.</exception>
     public ValIOConfig LoadConfigFromJson(string json)
     {
         if (string.IsNullOrWhiteSpace(json))
@@ -63,11 +87,17 @@ public class ConfigurationLoader : IConfigurationLoader
         }
         catch (JsonException ex)
         {
-            _logger.LogError(ex, "Failed to parse JSON configuration");
-            throw new InvalidOperationException("Invalid JSON configuration", ex);
+            var line = ex.LineNumber.GetValueOrDefault() + 1;
+            _logger.LogError("Failed to parse JSON configuration at line {Line}", line);
+            throw new InvalidOperationException($"Invalid JSON configuration at line {line}");
         }
     }
 
+    /// <summary>Deserializes project settings from YAML while accepting camelCase and PascalCase keys.</summary>
+    /// <param name="yaml">The serialized configuration.</param>
+    /// <returns>The configured projects.</returns>
+    /// <exception cref="ArgumentException">The input is empty.</exception>
+    /// <exception cref="InvalidOperationException">The input is not a valid YAML configuration.</exception>
     public ValIOConfig LoadConfigFromYaml(string yaml)
     {
         if (string.IsNullOrWhiteSpace(yaml))
@@ -81,16 +111,25 @@ public class ConfigurationLoader : IConfigurationLoader
 
             return config;
         }
-        catch (Exception ex)
+        catch (YamlException ex)
         {
-            _logger.LogError(ex, "Failed to parse YAML configuration");
-            throw new InvalidOperationException("Invalid YAML configuration", ex);
+            _logger.LogError("Failed to parse YAML configuration at line {Line}, column {Column}",
+                ex.Start.Line, ex.Start.Column);
+            throw new InvalidOperationException($"Invalid YAML configuration at line {ex.Start.Line}, column {ex.Start.Column}");
         }
     }
 
+    /// <summary>Validates project hooks and maps the generator settings to a language-specific configuration.</summary>
+    /// <param name="projectConfig">The project's settings from the config file.</param>
+    /// <returns>The generator configuration with hooks kept in the project settings.</returns>
+    /// <exception cref="ArgumentNullException">The project settings are missing.</exception>
+    /// <exception cref="InvalidOperationException">A hook or plugin option is invalid, or the language is unknown.</exception>
     public GenerationConfiguration MapToGenerationConfiguration(ProjectConfig projectConfig)
     {
-        // Определить язык и найти плагин
+        ArgumentNullException.ThrowIfNull(projectConfig);
+        projectConfig.Hooks?.Validate();
+
+        // Resolve the language plugin before parsing its options.
         var languageId = !string.IsNullOrWhiteSpace(projectConfig.Language)
             ? projectConfig.Language
             : "typescript";
@@ -99,7 +138,6 @@ public class ConfigurationLoader : IConfigurationLoader
             ?? throw new InvalidOperationException(
                 $"Unknown language: '{languageId}'. Available: {string.Join(", ", _registry.AllPlugins.Select(p => p.LanguageId))}");
 
-        // Делегировать парсинг опций плагину
         var rawOptions = projectConfig.Options ?? new Dictionary<string, JsonElement>();
         var pluginOptions = plugin.OptionsDescriptor.ParseOptions(rawOptions, out var optionErrors);
         if (optionErrors.Count > 0)
@@ -114,10 +152,9 @@ public class ConfigurationLoader : IConfigurationLoader
             Namespace = projectConfig.Namespace,
             GenerateModels = projectConfig.GenerateModels,
             GenerateClients = projectConfig.GenerateClients,
-            GenerateEnums = projectConfig.GenerateModels // Enums объединены с GenerateModels
+            GenerateEnums = projectConfig.GenerateModels
         };
 
-        // Маппинг организации файлов
         if (projectConfig.FileOrganization != null)
         {
             generationConfig.FileOrganization = new FileOrganization
@@ -131,7 +168,6 @@ public class ConfigurationLoader : IConfigurationLoader
             };
         }
 
-        // Маппинг конвенций именования
         if (projectConfig.NamingConvention != null)
         {
             var nc = projectConfig.NamingConvention;
@@ -153,12 +189,15 @@ public class ConfigurationLoader : IConfigurationLoader
         return generationConfig;
     }
 
-    /// <summary>
-    /// Нормализует значение affix: null/пробелы → пустая строка, иначе обрезает пробелы.
-    /// </summary>
+    /// <summary>Trims an optional naming affix and normalizes missing values.</summary>
+    /// <param name="affix">A prefix or suffix supplied by the user.</param>
+    /// <returns>The trimmed string or an empty string.</returns>
     private static string NormalizeAffix(string? affix)
         => string.IsNullOrWhiteSpace(affix) ? string.Empty : affix.Trim();
 
+    /// <summary>Maps a serialized grouping strategy to the generator setting.</summary>
+    /// <param name="strategy">The optional configuration value.</param>
+    /// <returns>The selected grouping or single-file mode.</returns>
     private static FileGroupingStrategy ParseFileGroupingStrategy(string? strategy)
     {
         return strategy?.ToLowerInvariant() switch
@@ -170,6 +209,9 @@ public class ConfigurationLoader : IConfigurationLoader
         };
     }
 
+    /// <summary>Maps a serialized identifier convention to the generator setting.</summary>
+    /// <param name="convention">The optional configuration value.</param>
+    /// <returns>The selected convention or PascalCase.</returns>
     private static NamingConvention ParseNamingConvention(string? convention)
     {
         return convention?.ToLowerInvariant() switch

@@ -1,0 +1,47 @@
+{
+  "projects": {
+    "oxc": {
+      "language": "typescript",
+      "schema": "./openapi.json",
+      "outputPath": "./out/oxc",
+      "hooks": {
+        "beforeGenerate": [
+          { "executable": "node", "arguments": ["node_modules/oxfmt/bin/oxfmt", "--version"] },
+          { "executable": "node", "arguments": ["node_modules/oxlint/bin/oxlint", "--version"] }
+        ],
+        "afterGenerate": [
+          { "executable": "node", "arguments": ["node_modules/oxfmt/bin/oxfmt", "--write", "{output}"], "showOutput": true },
+          { "executable": "node", "arguments": ["node_modules/oxlint/bin/oxlint", "{output}"], "showOutput": true }
+        ]
+      }
+    },
+    "biome": {
+      "language": "typescript",
+      "schema": "./openapi.json",
+      "outputPath": "./out/biome",
+      "generateClients": false,
+      "hooks": {
+        "beforeGenerate": [
+          { "executable": "node", "arguments": ["node_modules/@biomejs/biome/bin/biome", "--version"] }
+        ],
+        "afterGenerate": [
+          { "executable": "node", "arguments": ["node_modules/@biomejs/biome/bin/biome", "format", "--write", "{output}"], "showOutput": true },
+          { "executable": "node", "arguments": ["node_modules/@biomejs/biome/bin/biome", "lint", "{output}"], "showOutput": true }
+        ]
+      }
+    },
+    "prettier": {
+      "language": "typescript",
+      "schema": "./openapi.json",
+      "outputPath": "./out/prettier",
+      "hooks": {
+        "beforeGenerate": [
+          { "executable": "node", "arguments": ["node_modules/prettier/bin/prettier.cjs", "--version"] }
+        ],
+        "afterGenerate": [
+          { "executable": "node", "arguments": ["node_modules/prettier/bin/prettier.cjs", "--write", "{output}"], "showOutput": true }
+        ]
+      }
+    }
+  }
+}

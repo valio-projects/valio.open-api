@@ -32,6 +32,13 @@ dotnet build
 dotnet run --project src/ValIO.Cli -- generate -s ./openapi.yaml -o ./out -l typescript
 ```
 
+### Run a formatter or linter during generation
+
+Set `hooks.beforeGenerate` and `hooks.afterGenerate` on a project in JSON or YAML.
+Review the commands before enabling them with `valio generate --config valio.config.json --allow-hooks`.
+Use `--skip-hooks` to generate without running commands. See the [working examples](samples/generation-hooks/README.md)
+for oxfmt + oxlint, Biome, Prettier and an optional local Git commit.
+
 ## Why ValIO
 
 - **13 target languages** — TypeScript, C#, Java, Kotlin, Python, PHP, C++, Swift, Rust, Ruby, F#, Dart and GDScript.
