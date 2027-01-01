@@ -22,6 +22,28 @@ const SKIP_DIRS = new Set(["node_modules", ".git", "obj", "bin", ".nuget", "dist
 /** Maximum number of failing tests listed individually before truncating. */
 const MAX_LISTED_FAILURES = 50;
 
+/** A single Actions step can display at most ten errors. */
+const MAX_ANNOTATIONS = 10;
+
+/**
+ * Emits only distinct fixture and method names. Test parameters, failure
+ * messages and stack traces stay out of public check annotations.
+ *
+ * @param {string[]} failures Pairs of project and TRX test name.
+ * @returns {void}
+ */
+function annotateFailures(failures) {
+  if (process.env.GITHUB_ACTIONS !== "true") return;
+  const labels = new Set();
+  for (const failure of failures) {
+    const label = failure.split(/[[(]/, 1)[0].replace(/[^\p{L}\p{N}._/ ›-]/gu, "_").slice(0, 180).trim();
+    if (!label || labels.has(label)) continue;
+    labels.add(label);
+    console.log("::error title=NUnit test failed::%s", label);
+    if (labels.size >= MAX_ANNOTATIONS) break;
+  }
+}
+
 /**
  * Recursively collects every `.trx` file below a directory.
  *
@@ -200,6 +222,7 @@ function main() {
     "",
   );
 
+  annotateFailures(allFailures);
   const report = lines.join("\n");
   console.log(report);
 

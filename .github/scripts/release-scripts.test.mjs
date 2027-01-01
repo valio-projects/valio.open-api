@@ -55,6 +55,31 @@ test("TRX summary counts NUnit skipped outcomes even when its counter is zero", 
   assert.match(result.stdout, /\*\*3\*\* total · \*\*1\*\* passed · \*\*0\*\* failed · \*\*2\*\* skipped/);
 });
 
+test("Actions annotations identify failed NUnit methods without arguments or duplicate cases", t => {
+  const cwd = fixture(t);
+  const output = join(cwd, "ValIO.Sample.Tests", "TestResults");
+  mkdirSync(output, { recursive: true });
+  const cases = ["CheckTime(first)", "CheckTime(second)", "Read%0A::notice[private]", "Load\r\nname",
+    ...Array.from({ length: 11 }, (_, i) => "Other" + i)];
+  const failures = cases.map(name => '<UnitTestResult testName="' + name + '" outcome="Failed"/>');
+  writeFileSync(join(output, "example.trx"), '<TestRun><Results>' + failures.join("") +
+    '</Results><ResultSummary><Counters total="15" failed="15"/></ResultSummary></TestRun>');
+
+  for (const enabled of ["true", "false"]) {
+    const result = spawnSync(process.execPath, [join(root, ".github/scripts/summarize-trx.mjs")], {
+      cwd, encoding: "utf8", env: { ...process.env, GITHUB_ACTIONS: enabled, GITHUB_STEP_SUMMARY: "" },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const annotations = result.stdout.split(/\r?\n/).filter(line => line.startsWith("::error "));
+    assert.equal(annotations.length, enabled === "true" ? 10 : 0);
+    if (enabled === "true") {
+      assert.equal(annotations[0], "::error title=NUnit test failed::ValIO.Sample.Tests › CheckTime");
+      assert.equal(annotations[1], "::error title=NUnit test failed::ValIO.Sample.Tests › Read_0A__notice");
+      assert.equal(annotations[2], "::error title=NUnit test failed::ValIO.Sample.Tests › Load__name");
+    }
+  }
+});
+
 test("only main publishes stable packages to the public organizations", t => {
   const cwd = fixture(t);
   const stable = compute(cwd, "main");
