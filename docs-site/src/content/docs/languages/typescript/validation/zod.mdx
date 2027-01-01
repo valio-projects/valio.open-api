@@ -88,6 +88,14 @@ the parse APIs (`parse`, `safeParse`, `parseAsync`) work in both versions.
 
 ## Generated schema
 
+Both Zod versions use `z.enum(...)` for string enums, including values such as
+`"1"` and `"2"`. Integer enums use `z.union([z.literal(1), z.literal(2)])`, or
+`z.literal(1)` for an enum with one member.
+
+With Zod 4 and `exactJsonNumbers`, decoded safe integers are validated against
+the same literals. The option rejects enums with `format: int64` or
+`format: uint64` during generation.
+
 <Tabs>
 <TabItem label="Zod 4">
 

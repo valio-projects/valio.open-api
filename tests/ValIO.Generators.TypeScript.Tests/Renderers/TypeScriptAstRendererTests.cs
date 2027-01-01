@@ -26,6 +26,18 @@ public class TypeScriptAstRendererTests
     private static SimpleTypeNode Simple(string name, bool isPrimitive = false) =>
         new(new IdentifierNode(name), isPrimitive);
 
+    /// <summary>Applies the array suffix to the whole item union for both IR representations of nullable scalars.</summary>
+    [Test]
+    public void ArraysOfNullablePrimitives_KeepNullabilityOnTheElement()
+    {
+        var flag = new SimpleTypeNode(new IdentifierNode("boolean"), isPrimitive: true, isNullable: true);
+        var text = Simple("string", isPrimitive: true);
+
+        new ArrayTypeNode(flag).Accept(_renderer).Should().Be("(boolean | null)[]");
+        new ArrayTypeNode(new NullableTypeNode(text)).Accept(_renderer).Should().Be("(string | null)[]");
+        new ArrayTypeNode(text).Accept(_renderer).Should().Be("string[]");
+    }
+
     [Test]
     public void TypeLiteral_RendersInlineObjectShape_WithOptionalMember()
     {
