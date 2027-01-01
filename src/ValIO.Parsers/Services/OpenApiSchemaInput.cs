@@ -140,6 +140,13 @@ internal static partial class OpenApiSchemaInput
     /// <exception cref="InvalidOperationException">A divisor or paired bound cannot be represented exactly.</exception>
     private static void VisitSchema(JsonObject schema, bool modern)
     {
+        // Some OpenAPI emitters describe string enums using only the allowed values.
+        // Inspect the source tokens here, before the document reader drops null enum members.
+        if (!schema.ContainsKey("type") && schema["enum"] is JsonArray { Count: > 0 } values &&
+            !schema.Any(pair => pair.Key is "$ref" or "properties" or "allOf" or "oneOf" or "anyOf") &&
+            values.All(value => value?.GetValueKind() == JsonValueKind.String))
+            schema["type"] = "string";
+
         if (schema["multipleOf"] is { } divisor &&
             (!ExactDecimal.TryParse(divisor.ToJsonString(), out var step) || step <= 0m))
             throw new InvalidOperationException($"OpenAPI multipleOf at {divisor.GetPath()} must be an exact positive decimal.");

@@ -23,6 +23,24 @@ namespace ValIO.Core.Tests.IR;
 [TestFixture]
 public sealed class IrSchemaMetadataTests
 {
+    /// <summary>Infers strings only from homogeneous scalar sets and preserves references and descriptions.</summary>
+    /// <returns>The asynchronous document parsing and declaration assertions.</returns>
+    [Test]
+    public async Task EnumWithoutTypePreservesOnlyUnambiguousStringDeclarations()
+    {
+        var ir = await ReadAsync("CoreIR/string-enum-without-type.json");
+
+        var direction = ir.Enums.Should().ContainSingle().Which;
+        direction.Name.Should().Be("OrderByDirection");
+        direction.BaseType.Should().Be(IrEnumBaseType.String);
+        direction.Values.Select(item => item.Value?.ToString()).Should().Equal("ascending", "descending");
+        direction.Values.Select(item => item.Description).Should().Equal("Smaller values first", "Larger values first");
+        ir.Models.Select(item => item.Name).Should().BeEquivalentTo(
+            "Sort", "Mixed", "Uncertain", "ObjectWithMetadata", "Constrained");
+        var field = ir.Models.Single(item => item.Name == "Sort").Properties.Single();
+        field.Type.Should().BeOfType<IrModelReference>().Which.ModelName.Should().Be(direction.Name);
+    }
+
     /// <summary>Verifies copied rules remain equal and every new keyword contributes to value semantics.</summary>
     [Test]
     public void ConstraintEqualityIncludesEveryCollectionRuleAndExplicitNull()

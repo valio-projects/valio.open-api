@@ -1,0 +1,21 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Paging", "version": "1" },
+  "paths": {},
+  "components": {
+    "schemas": {
+      "OrderByDirection": {
+        "enum": ["ascending", "descending"],
+        "x-enum-descriptions": ["Smaller values first", "Larger values first"]
+      },
+      "Sort": {
+        "type": "object",
+        "properties": { "direction": { "$ref": "#/components/schemas/OrderByDirection" } }
+      },
+      "Mixed": { "enum": ["one", 2] },
+      "Uncertain": { "enum": ["one", null] },
+      "ObjectWithMetadata": { "properties": { "label": { "type": "string" } }, "enum": ["one"] },
+      "Constrained": { "allOf": [{ "type": "string" }], "enum": ["one"] }
+    }
+  }
+}
