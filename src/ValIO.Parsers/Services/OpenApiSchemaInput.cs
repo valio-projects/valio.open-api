@@ -1,24 +1,19 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
-using Microsoft.OpenApi.YamlReader;
-using SharpYaml;
-using SharpYaml.Serialization;
 using ValIO.Core.Utilities;
 
 namespace ValIO.Parsers.Services;
 
 /// <summary>Preserves schema keywords that the OpenAPI reader would otherwise round or discard.</summary>
 /// <remarks>The normalized tree is passed directly to the standard reader for validation and reference resolution.</remarks>
-internal static partial class OpenApiSchemaInput
+internal static class OpenApiSchemaInput
 {
     /// <summary>Reads the remaining input without taking ownership of the caller's stream.</summary>
     /// <param name="stream">The stream positioned at the document start.</param>
     /// <param name="format">The normalized JSON or YAML format.</param>
     /// <returns>The input tree with lossless numeric scalars and compatible schema wrappers.</returns>
-    /// <exception cref="InvalidOperationException">The document is empty or contains an unrepresentable divisor or bound.</exception>
-    /// <exception cref="YamlException">The input is malformed YAML.</exception>
+    /// <exception cref="InvalidOperationException">The document is empty, the YAML is invalid, or a numeric divisor or bound cannot be represented.</exception>
     /// <exception cref="IOException">The source cannot be read.</exception>
     internal static async Task<JsonNode> ReadAsync(Stream stream, string format)
     {
@@ -26,10 +21,7 @@ internal static partial class OpenApiSchemaInput
         if (format == "yaml")
         {
             using var reader = new StreamReader(stream, Encoding.UTF8, true, leaveOpen: true);
-            using var text = new StringReader(await reader.ReadToEndAsync());
-            var yaml = new YamlStream();
-            yaml.Load(text);
-            input = yaml.Documents.Count == 0 ? null : ConvertYaml(yaml.Documents[0].RootNode);
+            input = OpenApiYamlInput.Read(await reader.ReadToEndAsync());
         }
         else
         {
@@ -53,40 +45,6 @@ internal static partial class OpenApiSchemaInput
             VisitContract(root, modern);
         }
         return input;
-    }
-
-    /// <summary>Matches JSON numeric tokens in unquoted YAML, including exponents.</summary>
-    /// <returns>The culture-independent JSON number grammar.</returns>
-    [GeneratedRegex(@"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z", RegexOptions.CultureInvariant)]
-    private static partial Regex NumberToken();
-
-    /// <summary>Converts YAML using the reader's scalar semantics while keeping the original numeric lexeme.</summary>
-    /// <param name="node">The YAML subtree to convert.</param>
-    /// <returns>A JSON subtree suitable for the OpenAPI reader.</returns>
-    /// <exception cref="InvalidOperationException">A mapping has a non-scalar key.</exception>
-    private static JsonNode ConvertYaml(YamlNode node)
-    {
-        switch (node)
-        {
-            case YamlMappingNode map:
-                var result = new JsonObject();
-                foreach (var pair in map)
-                {
-                    if (pair.Key is not YamlScalarNode { Value: { } key })
-                        throw new InvalidOperationException("Failed to parse OpenAPI document: non-scalar YAML key.");
-                    result[key] = ConvertYaml(pair.Value);
-                }
-                return result;
-            case YamlSequenceNode sequence:
-                var items = new JsonArray();
-                foreach (var item in sequence)
-                    items.Add(ConvertYaml(item));
-                return items;
-            case YamlScalarNode { Style: ScalarStyle.Plain, Value: { } value } when NumberToken().IsMatch(value):
-                return JsonNode.Parse(value)!;
-            default:
-                return node.ToJsonNode();
-        }
     }
 
     /// <summary>Visits only OpenAPI contract positions, leaving examples, extensions and arbitrary payloads intact.</summary>

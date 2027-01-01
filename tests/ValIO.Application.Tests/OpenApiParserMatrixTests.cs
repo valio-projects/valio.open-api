@@ -298,6 +298,64 @@ public sealed class OpenApiParserMatrixTests
         await parse.Should().ThrowAsync<Exception>();
     }
 
+    /// <summary>Preserves the scalar kind and precision of OpenAPI defaults across YAML aliases and quoted literals.</summary>
+    /// <returns>The asynchronous parser assertions.</returns>
+    [Test]
+    public async Task YamlDefaults_RespectScalarStyleAndKeepExactNumbers()
+    {
+        const string yaml = """
+            openapi: 3.0.3
+            info: { title: Defaults, version: '1.0' }
+            paths: {}
+            components:
+              schemas:
+                Form:
+                  type: object
+                  properties:
+                    text: &flag { type: string, default: 'false' }
+                    copy: *flag
+                    explicit: { type: string, default: !!str 123 }
+                    empty: { type: string, default: "" }
+                    literal: { type: string, default: "null" }
+                    flag: { type: boolean, default: false }
+                    counter: { type: integer, format: int64, default: 9007199254740993 }
+                    rate: { type: number, default: 0.1234567890123456789012345678912345 }
+                    state: { type: string, enum: ['true', 'null', '01'] }
+            """;
+        await using var stream = new ForwardOnlyStream(Encoding.UTF8.GetBytes(yaml));
+
+        var document = await CreateParser().ParseFromStreamAsync(stream, "yml");
+
+        var fields = document.Components!.Schemas!["Form"].Properties!;
+        fields["text"].Default!.GetValue<string>().Should().Be("false");
+        fields["copy"].Default!.GetValue<string>().Should().Be("false");
+        fields["explicit"].Default!.GetValue<string>().Should().Be("123");
+        fields["empty"].Default!.GetValue<string>().Should().BeEmpty();
+        fields["literal"].Default!.GetValue<string>().Should().Be("null");
+        fields["flag"].Default!.GetValue<bool>().Should().BeFalse();
+        fields["counter"].Default!.ToJsonString().Should().Be("9007199254740993");
+        fields["rate"].Default!.ToJsonString().Should().Be("0.1234567890123456789012345678912345");
+        fields["state"].Enum!.Select(item => item!.GetValue<string>()).Should().Equal("true", "null", "01");
+        stream.CanRead.Should().BeTrue();
+    }
+
+    /// <summary>Rejects ambiguous OpenAPI sources without returning a partial document or closing the caller's stream.</summary>
+    /// <param name="suffix">Additional YAML appended to a complete description.</param>
+    /// <returns>The asynchronous failure and stream ownership assertions.</returns>
+    [TestCase("---\nopenapi: 3.0.3\ninfo: { title: Other, version: '2' }\npaths: {}")]
+    [TestCase("paths: {}")]
+    [TestCase("info: [")]
+    public async Task InvalidYaml_UsesTheParserFailureContract(string suffix)
+    {
+        const string source = "openapi: 3.0.3\ninfo: { title: Example, version: '1' }\npaths: {}\n";
+        await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(source + suffix));
+
+        Func<Task> parse = async () => await CreateParser().ParseFromStreamAsync(stream, "yaml");
+
+        await parse.Should().ThrowAsync<InvalidOperationException>().WithMessage("Failed to parse OpenAPI document:*");
+        stream.CanRead.Should().BeTrue();
+    }
+
     /// <summary>Sniffs a forward-only stream and preserves caller ownership of that stream.</summary>
     /// <param name="format">The actual serialization format, omitted from the parser call.</param>
     /// <returns>The asynchronous test operation.</returns>
