@@ -51,6 +51,7 @@ internal sealed class DateTimeModuleBuilder
 
         Reserve(DateTimeProjection.Instant, "runtime/date-time-adapter");
         Reserve(DateTimeProjection.InstantCodec, "runtime/date-time-codec");
+        Reserve(DateTimeProjection.WireCodec, "runtime/date-time-codec");
         var files = context.Configuration.FileOrganization;
         var root = files.ModelsPath ?? "models";
         foreach (var model in document.ModelsInDependencyOrder.Where(HasCompanion))
@@ -114,7 +115,7 @@ internal sealed class DateTimeModuleBuilder
                 imports.Add(new ImportNode([new("z")], "zod/v4"));
             else if (name == TypeScriptExactJson.RuntimeName)
                 imports.Add(TypeScriptExactJson.Import());
-            else if (_modules.TryGetValue(name, out var target) && module != target)
+            else if (_modules.TryGetValue(name, out var target) && module != target && target != ZodJsonValue.Module)
             {
                 var relative = Path.GetRelativePath(Path.GetDirectoryName(module)!, target).Replace('\\', '/');
                 imports.Add(new ImportNode([new(name)], relative.StartsWith('.') ? relative : "./" + relative, isTypeOnly: typeOnly));

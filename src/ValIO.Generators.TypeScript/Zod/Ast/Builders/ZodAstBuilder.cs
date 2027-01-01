@@ -12,6 +12,7 @@ using ValIO.Core.IR.Constraints;
 using ValIO.Core.IR.Utilities;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
+using ValIO.Generators.TypeScript.Ast.Builders;
 using ValIO.Generators.TypeScript.Zod.Ast.Enums;
 using ValIO.Generators.TypeScript.Zod.Ast.Nodes;
 using ValIO.Generators.TypeScript.Validation;
@@ -72,7 +73,8 @@ public class ZodAstBuilder : AstBuilderBase
         var rules = model.Constraints;
         if (model.ScalarType is not null || rules is not ({ MinProperties: not null } or { MaxProperties: not null }))
             return core;
-        return new ZodExpressionSchemaNode(ZodExpressionBuilder.ObjectRules(core, rules, $"{model.Name}RootConstraints.value"));
+        return new ZodExpressionSchemaNode(ZodExpressionBuilder.ObjectRules(core, rules, $"{model.Name}RootConstraints.value",
+            TimeProjection is null ? null : new SimpleTypeNode(new(model.Name))));
     }
 
     /// <summary>Gets the time projection for companion codecs. Normal validation preserves wire values.</summary>
@@ -108,6 +110,8 @@ public class ZodAstBuilder : AstBuilderBase
                         ? alternatives
                         : new ZodIntersectionNode([alternatives, ModelObject(model, model.Properties)]);
                 case IrCompositionKind.AllOf:
+                    if (TimeProjection is not null && ProjectInheritedObject(model) is { } projected)
+                        return projected;
                     var allOfSchemas = model.Composition.Types
                         .Select(t => BuildZodSchemaFromIrType(t, model.Name))
                         .ToList();
@@ -129,13 +133,64 @@ public class ZodAstBuilder : AstBuilderBase
         return ModelObject(model, model.Properties);
     }
 
+    /// <summary>Validates every original allOf arm before decoding each inherited field exactly once.</summary>
+    /// <param name="model">The derived object whose parents may constrain the same instant more than once.</param>
+    /// <returns>A single reversible object pipeline, or null for non-object and mixed composition arms.</returns>
+    private ZodSchemaNode? ProjectInheritedObject(IrModel model)
+    {
+        var fields = new Dictionary<string, (IrProperty Property, string Owner)>(StringComparer.Ordinal);
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new Queue<IrModel>();
+        pending.Enqueue(model);
+        while (pending.TryDequeue(out var current))
+        {
+            if (!visited.Add(current.Name))
+                continue;
+            if (current.ScalarType is not null || current.Composition is { Kind: not IrCompositionKind.AllOf })
+                return null;
+            foreach (var property in current.Properties)
+                fields.TryAdd(property.OriginalName, (property, current.Name));
+            if (current.Composition is null)
+                continue;
+            foreach (var member in current.Composition.Types)
+            {
+                if (member is not IrModelReference reference || !ModelsByName.TryGetValue(reference.ModelName, out var parent))
+                    return null;
+                pending.Enqueue(parent);
+            }
+        }
+
+        // Two independently decoded Dayjs objects cannot be intersected by identity. The original validator
+        // checks overlapping constraints, including those declared only on the parent we did not select.
+        var properties = fields.Values.Select(field =>
+            BuildZodProperty(field.Property, model.Name, $"{field.Owner}Constraints")).ToImmutableList();
+        var wire = WireCodec(new ZodPrimitiveSchemaNode(ZodSchemaKind.Any, schemaReference: model.Name + "Schema"));
+        var shape = ApplyAdditionalProperties(model, new ZodObjectNode(properties));
+        return new ZodExpressionSchemaNode(new CallExpressionNode(new MemberAccessExpressionNode(wire.Expression,
+            new("pipe")), [shape]));
+    }
+
+    /// <summary>Runs a wire validator in its supported direction on both sides of the time conversion.</summary>
+    /// <param name="validator">A model or number validator which may include a one-way preprocessor.</param>
+    /// <returns>A schema with the same checked wire type for input and output.</returns>
+    private static ZodExpressionSchemaNode WireCodec(ExpressionNode validator) =>
+        new(new CallExpressionNode(new IdentifierExpressionNode(new(DateTimeProjection.WireCodec)), [validator]));
+
     /// <summary>Checks additional JSON fields only on objects whose source contract permits them.</summary>
     /// <param name="model">The original object schema.</param>
     /// <param name="properties">The declarations belonging to this object or composition arm.</param>
     /// <returns>The object validator retaining undeclared JSON keys where permitted.</returns>
     private ZodSchemaNode ModelObject(IrModel model, IReadOnlyList<IrProperty> properties)
     {
-        var shape = BuildZodObject(model, properties);
+        return ApplyAdditionalProperties(model, BuildZodObject(model, properties));
+    }
+
+    /// <summary>Preserves and validates open object fields when detailed wire validation is enabled.</summary>
+    /// <param name="model">The declaring object schema.</param>
+    /// <param name="shape">Single object shape containing all fields that will be decoded.</param>
+    /// <returns>The shape with a JSON catchall when permitted.</returns>
+    private ZodSchemaNode ApplyAdditionalProperties(IrModel model, ZodObjectNode shape)
+    {
         return _detailedValidation && model.OriginalSchema?.AdditionalPropertiesAllowed == true
             ? new ZodExpressionSchemaNode(new CallExpressionNode(new MemberAccessExpressionNode(shape, new("catchall")),
                 [ZodJsonValue.Schema()]))
@@ -295,9 +350,12 @@ public class ZodAstBuilder : AstBuilderBase
         };
         ExpressionNode constrained = irType switch
         {
-            IrArrayType => ZodExpressionBuilder.ArrayRules(schema, constraints, reference),
-            IrDictionaryType => ZodExpressionBuilder.ObjectRules(schema, constraints, reference),
-            IrModelReference => ZodExpressionBuilder.ReferenceRules(schema, constraints),
+            IrArrayType => ZodExpressionBuilder.ArrayRules(schema, constraints, reference,
+                TimeProjection is null ? null : _typeBuilder(irType)),
+            IrDictionaryType => ZodExpressionBuilder.ObjectRules(schema, constraints, reference,
+                TimeProjection is null ? null : _typeBuilder(irType)),
+            IrModelReference => ZodExpressionBuilder.ReferenceRules(schema, constraints,
+                TimeProjection is null ? null : _typeBuilder(irType)),
             _ => schema
         };
         return ReferenceEquals(constrained, schema) ? schema : new ZodExpressionSchemaNode(constrained);
@@ -372,7 +430,11 @@ public class ZodAstBuilder : AstBuilderBase
 
         var wire = ZodExpressionBuilder.BuildPrimitiveExpression(kind, _useBigInt, constraints, constraintsRef, _uuidFormat, description,
             exactJsonType: _exactJsonNumbers ? primitiveType : null, format: primitiveType.Format);
-        if (TimeProjection == null || kind != IrPrimitiveKind.DateTime)
+        if (TimeProjection is null)
+            return wire;
+        if (_exactJsonNumbers && TypeScriptExactJson.UsesNumberCodec(primitiveType))
+            return WireCodec(wire.Expression);
+        if (kind != IrPrimitiveKind.DateTime)
             return wire;
 
         // Apply string constraints to the original text on decode and to the final formatted text on encode.
@@ -407,11 +469,7 @@ public class ZodAstBuilder : AstBuilderBase
         if (TimeProjection == null || TimeProjection.Contains(modelReference.ModelName))
             return schema;
 
-        // A non-projected validator exports ZodSchema<T, unknown> and checks every input at runtime.
-        // Narrow just this reference to its unchanged T -> T contract for bidirectional composition.
-        var wireType = new SimpleTypeNode(new(modelReference.ModelName));
-        var validatorType = new GenericTypeNode(new("ZodType"), [wireType, wireType]);
-        return new ZodExpressionSchemaNode(new CastExpressionNode(validatorType, schema, useAsOperator: true));
+        return WireCodec(schema);
     }
 
     /// <summary>Determines whether the referenced declaration can reach the containing model.</summary>

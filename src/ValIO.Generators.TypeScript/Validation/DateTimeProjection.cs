@@ -14,6 +14,9 @@ internal sealed class DateTimeProjection
     /// <summary>The Zod codec that maps a single wire date-time to the selected instant type.</summary>
     internal const string InstantCodec = "valioDateTimeCodec";
 
+    /// <summary>A bidirectional boundary for wire validators that preprocess lossless numeric tokens.</summary>
+    internal const string WireCodec = "valioWireCodec";
+
     /// <summary>Names of the wire models that require a companion, in ordinal spelling.</summary>
     private readonly HashSet<string> _projected = new(StringComparer.Ordinal);
 

@@ -219,12 +219,22 @@ public static class ZodExpressionBuilder
         return expr;
     }
 
+    /// <summary>Preserves the input contract of refinements that run before nested codecs decode the wire data.</summary>
+    /// <param name="wireType">Wire input with its original string fields, if a companion is emitted.</param>
+    /// <returns>A typed input for a subsequent validation pipeline, or an ordinary unknown input.</returns>
+    private static ExpressionNode GuardInput(TypeNode? wireType) =>
+        wireType is null
+            ? Call(MemberAccess(Identifier("z"), "unknown"), [])
+            : new CallExpressionNode(MemberAccess(Identifier("z"), "custom"), [], genericTypeArgument: wireType);
+
     /// <summary>Applies array bounds to validated values and detects repeated JSON values.</summary>
     /// <param name="schema">The base Zod array expression.</param>
     /// <param name="rules">The constraints for this particular array depth.</param>
     /// <param name="reference">An optional path to the exported rule object.</param>
+    /// <param name="wireType">Input type for an invertible companion pipeline, or null for an ordinary parser.</param>
     /// <returns>The array schema with any applicable checks.</returns>
-    internal static ExpressionNode ArrayRules(ExpressionNode schema, IrPropertyConstraints? rules, string? reference)
+    internal static ExpressionNode ArrayRules(ExpressionNode schema, IrPropertyConstraints? rules, string? reference,
+        TypeNode? wireType = null)
     {
         if (rules?.MinItems is { } min)
             schema = Chain(schema, "min", [reference is null ? Lit(min) : Ref(reference, "minItems")]);
@@ -233,20 +243,22 @@ public static class ZodExpressionBuilder
         if (rules?.UniqueItems != true)
             return schema;
         // Distinct wire objects may project to the same shape when unknown fields are stripped.
-        var input = Check(Call(MemberAccess(Identifier("z"), "unknown"), []), "uniqueItems", null, "UNIQUE_ITEMS");
+        var input = Check(GuardInput(wireType), "uniqueItems", null, "UNIQUE_ITEMS");
         return Chain(input, "pipe", [schema]);
     }
 
     /// <summary>Guards the original wire value before validation by a named schema can strip keys.</summary>
     /// <param name="schema">The reusable schema reference.</param>
     /// <param name="rules">The additional rules on the use site of the reference.</param>
+    /// <param name="wireType">Input type for an invertible companion pipeline, or null for an ordinary parser.</param>
     /// <returns>The reusable schema with any additional validation pipeline.</returns>
-    internal static ExpressionNode ReferenceRules(ExpressionNode schema, IrPropertyConstraints? rules)
+    internal static ExpressionNode ReferenceRules(ExpressionNode schema, IrPropertyConstraints? rules,
+        TypeNode? wireType = null)
     {
         ExpressionNode? input = null;
         foreach (var (predicate, code) in ConstraintPredicates.ReferenceRules(rules))
         {
-            input ??= Call(MemberAccess(Identifier("z"), "unknown"), []);
+            input ??= GuardInput(wireType);
             input = Chain(input, "refine", [predicate, Text(code)]);
         }
         return input is null ? schema : Chain(input, "pipe", [schema]);
@@ -256,12 +268,14 @@ public static class ZodExpressionBuilder
     /// <param name="schema">The model or dictionary expression.</param>
     /// <param name="rules">The constraints on the current object.</param>
     /// <param name="reference">An optional path to the exported rule object.</param>
+    /// <param name="wireType">Input type for an invertible companion pipeline, or null for an ordinary parser.</param>
     /// <returns>The original schema or an input check piped into that schema.</returns>
-    internal static ExpressionNode ObjectRules(ExpressionNode schema, IrPropertyConstraints? rules, string? reference)
+    internal static ExpressionNode ObjectRules(ExpressionNode schema, IrPropertyConstraints? rules, string? reference,
+        TypeNode? wireType = null)
     {
         if (rules == null || rules.MinProperties is null && rules.MaxProperties is null)
             return schema;
-        ExpressionNode input = Call(MemberAccess(Identifier("z"), "unknown"), []);
+        ExpressionNode input = GuardInput(wireType);
         if (rules.MinProperties is { } min)
             input = Check(input, "minProperties", reference is null ? Lit(min) : Ref(reference, "minProperties"), "MIN_PROPERTIES");
         if (rules.MaxProperties is { } max)

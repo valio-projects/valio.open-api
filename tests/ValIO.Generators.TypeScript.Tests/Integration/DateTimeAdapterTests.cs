@@ -316,6 +316,117 @@ public sealed class DateTimeAdapterTests
         output.Should().Contain("schedule passed");
     }
 
+    /// <summary>Compiles compound validators and checks that every constraint survives decoding and encoding.</summary>
+    /// <param name="adapter">The instant implementation to use in generated views.</param>
+    /// <param name="detailed">Preserve additional JSON keys on open schemas.</param>
+    /// <returns>The compiler and runtime contract assertions.</returns>
+    [TestCase("date", false)]
+    [TestCase("dayjs", true)]
+    [TestCase("dayjs", false)]
+    [Category("NodeIntegration")]
+    public async Task ValidatesConstrainedTimeModelsBeforeProjection(string adapter, bool detailed)
+    {
+        const string aggregate = """
+            {
+              "openapi":"3.1.0", "info":{"title":"Schedule","version":"1"}, "paths":{},
+              "components":{"schemas":{
+                "Origin":{"type":"object","required":["at"],"properties":{
+                  "at":{"type":"string","format":"date-time","pattern":"Z$"},
+                  "note":{"type":"string","minLength":1}
+                }},
+                "Recorded":{"type":"object","required":["at","seq"],"properties":{
+                  "at":{"type":"string","format":"date-time","maxLength":28},
+                  "seq":{"type":"integer","minimum":1}
+                }},
+                "Slot":{"allOf":[{"$ref":"#/components/schemas/Origin"},{"$ref":"#/components/schemas/Recorded"},
+                    {"type":"object","required":["label"],"properties":{"label":{"type":"string","minLength":2}}}]},
+                "History":{"type":"object","minProperties":2,"maxProperties":5,"additionalProperties":true,
+                  "required":["ticks"],"properties":{
+                  "ticks":{"type":"array","uniqueItems":true,"items":{"type":"string","format":"date-time"}},
+                  "byName":{"type":"object","minProperties":1,"additionalProperties":{"type":"string","format":"date-time"}},
+                  "slot":{"$ref":"#/components/schemas/Slot"}
+                }}
+              }}
+            }
+            """;
+        var context = await Generate(adapter, contract: aggregate, detailed: detailed);
+        await GeneratedTypeScriptCompiler.Compile(context.GeneratedFiles,
+            $"{adapter} compound validator, detailed: {detailed}", noUncheckedIndexedAccess: true);
+        var output = await GeneratedTypeScriptRuntime.Run(context, $$"""
+            const { z } = require("zod/v4");
+            const { SlotTimeCodec, HistoryTimeCodec, isValioInstant } = require(path.join(root, "index.js"));
+            const first = "2024-02-29T04:05:06.0100001Z";
+            const later = "2024-02-29T04:05:06.0100002Z";
+            const slot = { at: first, seq: 2, label: "ok", note: "kept" };
+            const input = { ticks: [first, later], byName: { premiere: first }, slot };
+            if ({{(detailed ? "true" : "false")}}) {
+                slot.extension = { at: first };
+                input.other = { at: first };
+            }
+            const projected = HistoryTimeCodec.parse(input);
+            assert.ok(isValioInstant(projected.slot.at));
+            assert.ok(isValioInstant(projected.byName.premiere));
+            assert.equal(projected.other?.at, input.other?.at);
+            assert.equal(projected.slot.extension?.at, input.slot.extension?.at);
+            assert.deepEqual(z.encode(HistoryTimeCodec, projected), input);
+            assert.equal(HistoryTimeCodec.safeParse({ ticks: [first] }).success, false);
+            assert.equal(HistoryTimeCodec.safeParse({ ...input, byName: {} }).success, false);
+            assert.equal(HistoryTimeCodec.safeParse({ ...input, ticks: [first, first] }).success, false);
+            assert.equal(z.safeEncode(HistoryTimeCodec, { ...projected, ticks: [projected.slot.at, projected.slot.at] }).success, false);
+            assert.equal(z.safeEncode(HistoryTimeCodec, { ...projected, byName: {} }).success, false);
+            for (const change of [{at:first.replace("Z","+01:00")}, { at:first.replace("1Z","12Z") }, { seq: 0 }, { note: "" }, { label: "X" }]) {
+                assert.equal(SlotTimeCodec.safeParse({ ...slot, ...change }).success, false);
+            }
+            assert.equal(z.safeEncode(SlotTimeCodec, { ...projected.slot, seq: 0 }).success, false);
+            console.log("compound checks passed");
+            """, adapter == "dayjs" ? ["dayjs"] : []);
+        output.Should().Contain("compound checks passed");
+    }
+
+    /// <summary>Preserves exact numeric tokens and ordinary integers when encoding a time-aware payload.</summary>
+    /// <returns>The compiler and runtime assertions for the lossless JSON profile.</returns>
+    [Test]
+    [Category("NodeIntegration")]
+    public async Task ProjectedInstantsCoexistWithLosslessNumbers()
+    {
+        const string aggregate = """
+            {
+              "openapi":"3.1.0", "info":{"title":"Ledger","version":"1"}, "paths":{},
+              "components":{"schemas":{
+                "Units":{"type":"object","required":["amount"],"properties":{"amount":{"type":"integer","format":"int32","minimum":1}}},
+                "Ledger":{"type":"object","required":["at","id","price","count","units"],"properties":{
+                  "at":{"type":"string","format":"date-time"},
+                  "id":{"type":"integer","format":"int64"},
+                  "price":{"type":"number","format":"decimal"},
+                  "count":{"type":"integer","format":"int32","minimum":1},
+                  "units":{"$ref":"#/components/schemas/Units"}
+                }}
+              }}
+            }
+            """;
+        var context = await Generate("dayjs", contract: aggregate, exact: true);
+        await GeneratedTypeScriptCompiler.Compile(context.GeneratedFiles, "lossless time codec", noUncheckedIndexedAccess: true);
+        var output = await GeneratedTypeScriptRuntime.Run(context, """
+            const { z } = require("zod/v4");
+            const json = require("lossless-json");
+            const { LedgerTimeCodec, LedgerSchema, isValioInstant } = require(path.join(root, "index.js"));
+            const raw = '{"at":"2024-02-29T04:05:06.0100001Z","id":9007199254740993,"price":0.0012300,"count":3,"units":{"amount":2}}';
+            const tokens = json.parse(raw);
+            const wire = LedgerSchema.parse(tokens);
+            for (const input of [tokens, wire]) {
+                const projected = LedgerTimeCodec.parse(input);
+                assert.ok(isValioInstant(projected.at));
+                assert.equal(projected.count, 3);
+                assert.equal(projected.units.amount, 2);
+                assert.equal(json.stringify(z.encode(LedgerTimeCodec, projected)), raw);
+                assert.equal(z.safeEncode(LedgerTimeCodec, { ...projected, count: 0 }).success, false);
+                assert.equal(z.safeEncode(LedgerTimeCodec, { ...projected, units: { amount: 0 } }).success, false);
+            }
+            console.log("lossless time passed");
+            """, "dayjs", "lossless-json");
+        output.Should().Contain("lossless time passed");
+    }
+
     /// <summary>Verifies that SDK path selection follows original names while references follow configured affixes.</summary>
     /// <returns>A task completed once the module layout and relative imports have been checked.</returns>
     [Test]
@@ -345,9 +456,11 @@ public sealed class DateTimeAdapterTests
     /// <param name="files">The optional file layout override.</param>
     /// <param name="naming">The optional type name policy.</param>
     /// <param name="contract">The OpenAPI test document to generate.</param>
+    /// <param name="detailed">Preserve additional JSON keys on open schemas.</param>
+    /// <param name="exact">Retain exact JSON numeric tokens.</param>
     /// <returns>The emitted model, validator, runtime, and transport modules.</returns>
     private static async Task<GenerationContext> Generate(string? adapter = null, FileOrganization? files = null,
-        NamingConventions? naming = null, string contract = Contract)
+        NamingConventions? naming = null, string contract = Contract, bool detailed = false, bool exact = false)
     {
         using var harness = new PipelineTestHarness();
         await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(contract));
@@ -357,6 +470,8 @@ public sealed class DateTimeAdapterTests
         {
             Transports = ["fetch"],
             ValidationLibrary = "zod4",
+            DetailedValidation = detailed,
+            ExactJsonNumbers = exact,
         };
         if (adapter is not null)
             options.DateTimeAdapter = adapter;
