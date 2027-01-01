@@ -9,7 +9,15 @@ if (existsSync(output)) {
         : statSync(output).isDirectory() && readdirSync(output, { recursive: true }).length > 0;
 }
 
-const workingDirectory = mode === 'cwd' ? process.cwd() : readFileSync('working directory.txt', 'utf8');
+// The child's cwd can resolve an alias used by the parent (e.g. /var vs /private/var on macOS).
+// Check the actual directory, keeping the original --output argument observable separately.
+function outputWorkingDirectory() {
+    const current = statSync('.', { bigint: true });
+    const target = statSync(output, { bigint: true });
+    return current.dev === target.dev && current.ino === target.ino ? 'output' : process.cwd();
+}
+
+const workingDirectory = mode === 'output-cwd' ? outputWorkingDirectory() : readFileSync('working directory.txt', 'utf8');
 appendFileSync(logPath, JSON.stringify({ label, output, format, args, outputReady, workingDirectory }) + '\n');
 
 if (mode === 'fail') {

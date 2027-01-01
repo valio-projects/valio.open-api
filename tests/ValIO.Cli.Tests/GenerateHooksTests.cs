@@ -178,14 +178,15 @@ public sealed class GenerateHooksTests
     {
         var output = Path.Combine(_root, "sdk {project} directory");
         var config = WriteJson(Project(
-            before: [Hook("before", mode: "cwd", workingDirectory: "{configDir}")],
-            after: [Hook("formatter", mode: "cwd", workingDirectory: "{output}")]));
+            before: [Hook("before", workingDirectory: "{configDir}")],
+            after: [Hook("formatter", mode: "output-cwd", workingDirectory: "{output}")]));
 
         var result = await GenerateAsync(config, "--allow-hooks", "--output", output);
 
         Assert.That(result.ExitCode, Is.Zero, result.Messages);
         var hooks = ReadHooks();
-        Assert.That(hooks.Select(hook => hook.WorkingDirectory), Is.EqualTo(new[] { _configDirectory, output }));
+        Assert.That(hooks.Select(hook => hook.WorkingDirectory), Is.EqualTo(new[] { "config", "output" }));
+        Assert.That(hooks.Select(hook => hook.Output), Is.All.EqualTo(output));
         Assert.That(hooks[1].OutputReady, Is.True);
         Assert.That(Directory.Exists(_output), Is.False);
     }
