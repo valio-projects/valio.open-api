@@ -33,11 +33,20 @@ public sealed class TypeScriptGenerationOptions
 
     public List<string> Transports { get; set; } = ["fetch"];
     public string EnumFormat { get; set; } = "union";
+
+    /// <summary>Selects optional schemas that adapt OpenAPI date-time values alongside the string-based HTTP contracts.</summary>
+    /// <value>One of <c>none</c>, <c>dayjs</c> or <c>date</c>. Defaults to <c>none</c>.</value>
+    public string DateTimeAdapter { get; set; } = TypeScriptOptionIds.DateTimeAdapter.None;
+
+    /// <summary>Indicates whether the selected adapter generates date-time codecs.</summary>
+    /// <value>True when the adapter is set to Day.js or JavaScript Date.</value>
+    internal bool UsesDateTimeAdapter => DateTimeAdapter is TypeScriptOptionIds.DateTimeAdapter.Dayjs or TypeScriptOptionIds.DateTimeAdapter.Date;
+
     /// <summary>Chooses the runtime schema library for models and operations.</summary>
-    /// <value>The configured library, or Zod 4 when only detailed validation was selected.</value>
+    /// <value>The configured library, or Zod 4 when detailed validation or a date-time adapter is selected without a library.</value>
     public string? ValidationLibrary
     {
-        get => field ?? (DetailedValidation ? TypeScriptOptionIds.Validation.Zod4 : null);
+        get => field ?? (DetailedValidation || UsesDateTimeAdapter ? TypeScriptOptionIds.Validation.Zod4 : null);
         set;
     }
     public string? QueryWrapper { get; set; }

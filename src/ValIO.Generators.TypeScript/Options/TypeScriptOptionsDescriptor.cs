@@ -36,6 +36,14 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         new("typebox", "TypeBox", "ts.validation.typebox.desc"),
     ];
 
+    /// <summary>The supported output types offered for date-time adapter schemas.</summary>
+    private static readonly OptionChoice[] DateTimeAdapterChoices =
+    [
+        new(TypeScriptOptionIds.DateTimeAdapter.None, "String contracts only"),
+        new(TypeScriptOptionIds.DateTimeAdapter.Dayjs, "Day.js"),
+        new(TypeScriptOptionIds.DateTimeAdapter.Date, "JavaScript Date"),
+    ];
+
     private static readonly OptionChoice[] QueryWrapperChoices =
     [
         new("tanstack-react",   "TanStack Query — React",   "ts.queryWrapper.tanstackReact.desc"),
@@ -133,8 +141,22 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         if (rawOptions.TryGetValue("enumFormat", out var enumFmt) && enumFmt.ValueKind == JsonValueKind.String)
             opts.EnumFormat = enumFmt.GetString() ?? "union";
 
-        if (rawOptions.TryGetValue("validation", out var validation) && validation.ValueKind == JsonValueKind.String)
-            opts.ValidationLibrary = NormalizeValidation(validation.GetString(), errorList);
+        if (rawOptions.TryGetValue("dateTimeAdapter", out var dateTimeAdapter))
+        {
+            if (dateTimeAdapter.ValueKind == JsonValueKind.String)
+                opts.DateTimeAdapter = dateTimeAdapter.GetString()!.Trim().ToLowerInvariant();
+            else
+                errorList.Add("Option 'dateTimeAdapter' must be a string");
+        }
+
+        if (rawOptions.TryGetValue("validation", out var validation))
+        {
+            var validationName = validation.ValueKind == JsonValueKind.String ? validation.GetString() : null;
+            // Only an omitted validation option can select the adapter's default library.
+            opts.ValidationLibrary = opts.UsesDateTimeAdapter
+                ? validationName?.Trim().ToLowerInvariant() ?? string.Empty
+                : NormalizeValidation(validationName, errorList);
+        }
 
         if (rawOptions.TryGetValue("queryWrapper", out var qw) && qw.ValueKind == JsonValueKind.String)
             opts.QueryWrapper = NormalizeQueryWrapper(qw.GetString(), errorList);
@@ -204,6 +226,7 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
             opts.TanStack = ParseTanStackOptions(tanstack, opts.QueryWrapper, errorList);
 
         errorList.AddRange(ValidateExactJsonNumbers(opts));
+        errorList.AddRange(ValidateDateTimeAdapter(opts));
         errors = errorList.AsReadOnly();
         return opts;
     }
@@ -223,14 +246,28 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         return false;
     }
 
+    /// <inheritdoc />
     public IReadOnlyList<string> ValidateOptions(object options)
     {
         if (options is not TypeScriptGenerationOptions opts) return ["Invalid options type"];
         var errors = new List<string>();
         if (opts.Transports.Count == 0) errors.Add("At least one transport must be specified");
         errors.AddRange(ValidateExactJsonNumbers(opts));
+        errors.AddRange(ValidateDateTimeAdapter(opts));
         errors.AddRange(TypeScriptQueryPolicy.ShapeErrors(opts));
         return errors.AsReadOnly();
+    }
+
+    /// <summary>Checks that the configured adapter and schema library support date-time codecs.</summary>
+    /// <param name="options">The TypeScript generation options.</param>
+    /// <returns>Diagnostics for unknown adapters or an incompatible schema library.</returns>
+    private static IEnumerable<string> ValidateDateTimeAdapter(TypeScriptGenerationOptions options)
+    {
+        if (options.DateTimeAdapter != TypeScriptOptionIds.DateTimeAdapter.None && !options.UsesDateTimeAdapter)
+            yield return $"Unknown dateTimeAdapter: '{options.DateTimeAdapter}'. Must be one of: none, dayjs, date.";
+
+        if (options.UsesDateTimeAdapter && options.ValidationLibrary != TypeScriptOptionIds.Validation.Zod4)
+            yield return "Option 'dateTimeAdapter' requires 'validation' to be 'zod4' (Zod 4.1 or later)";
     }
 
     /// <summary>Checks that every selected consumer can use lossless JSON.</summary>
@@ -297,6 +334,15 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
             Kind:           OptionKind.EnumSingle,
             Choices:        ValidationChoices,
             DescriptionKey: "ts.validationLibrary.desc",
+            Group:          "Validation"),
+
+        new(
+            Name:           "dateTimeAdapter",
+            Description:    "Generate date-time adapter schemas for Day.js or JavaScript Date alongside string-based HTTP contracts. Requires Zod 4.1 or later. Select zod4 or omit validation.",
+            DefaultValue:   TypeScriptOptionIds.DateTimeAdapter.None,
+            IsRequired:     false,
+            Kind:           OptionKind.EnumSingle,
+            Choices:        DateTimeAdapterChoices,
             Group:          "Validation"),
 
         new(
@@ -386,6 +432,10 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         };
     }
 
+    /// <summary>Resolves the configured validation library to its canonical identifier.</summary>
+    /// <param name="value">The raw library name.</param>
+    /// <param name="errors">The collection that receives unknown library diagnostics.</param>
+    /// <returns>The canonical library identifier or null if omitted or invalid.</returns>
     private static string? NormalizeValidation(string? value, List<string> errors)
     {
         if (string.IsNullOrWhiteSpace(value))

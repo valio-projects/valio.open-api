@@ -1,5 +1,6 @@
 namespace ValIO.Generators.TypeScript.Options;
 
+/// <summary>Defines the canonical identifiers used by TypeScript generator options.</summary>
 public static class TypeScriptOptionIds
 {
     public static class Transport
@@ -24,6 +25,19 @@ public static class TypeScriptOptionIds
         public const string Zod4 = "zod4";
         public const string Valibot = "valibot";
         public const string TypeBox = "typebox";
+    }
+
+    /// <summary>Identifies the output type of opt-in OpenAPI date-time adapter schemas.</summary>
+    public static class DateTimeAdapter
+    {
+        /// <summary>Generates only the regular string-based date-time contracts.</summary>
+        public const string None = "none";
+
+        /// <summary>Generates adapter schemas that decode date-time strings to Day.js values.</summary>
+        public const string Dayjs = "dayjs";
+
+        /// <summary>Generates adapter schemas that decode date-time strings to JavaScript Date values.</summary>
+        public const string Date = "date";
     }
 
     public static class QueryWrapper
