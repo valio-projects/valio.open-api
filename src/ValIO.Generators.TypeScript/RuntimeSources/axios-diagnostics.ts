@@ -15,6 +15,8 @@ type Context = {
     readonly requestId?: string;
     readonly responseId?: string;
     readonly traceId?: string;
+    /** Delay from a validated Retry-After header, in whole seconds. */
+    readonly retryAfterSeconds?: number;
 };
 
 type Failure =
@@ -63,17 +65,20 @@ const getAdapter: (adapter: AxiosRequestConfig["adapter"], config: AxiosRequestC
 const uuid = /^(?!00000000-0000-0000-0000-000000000000$)[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const trace = /^(?!0{32}$)[a-f0-9]{32}$/i;
 
+/** Reads the value of an own string property without invoking a getter. */
+function readString(value: object, key: string | undefined): string | undefined {
+    const data: unknown = key && Object.getOwnPropertyDescriptor(value, key)?.value;
+    return typeof data === "string" ? data : undefined;
+}
+
 /** Read only known data properties, never getters, messages, arbitrary headers or nested model data. */
 function correlation(value: unknown, source: "request" | "response" | "envelope"): Ids {
     if (!value || typeof value !== "object") return {};
     try {
         const headers = source !== "envelope";
         const keys = headers ? Object.keys(value) : [];
-        const read = (field: string, header: string) => {
-            const key = headers ? keys.find(name => name.toLowerCase() === header) : field;
-            const data: unknown = key && Object.getOwnPropertyDescriptor(value, key)?.value;
-            return typeof data === "string" ? data : undefined;
-        };
+        const read = (field: string, header: string) =>
+            readString(value, headers ? keys.find(name => name.toLowerCase() === header) : field);
         const requestId = read("requestId", "x-request-id");
         const responseId = source === "request" ? undefined : read("responseId", "x-response-id");
         const traceId = read("traceId", "x-trace-id")
@@ -83,6 +88,34 @@ function correlation(value: unknown, source: "request" | "response" | "envelope"
             ...(responseId && uuid.test(responseId) ? { responseId } : {}),
             ...(traceId && trace.test(traceId) ? { traceId } : {})
         };
+    } catch {
+        return {};
+    }
+}
+
+/** Accepts an HTTP date in the canonical IMF-fixdate form, including its weekday. */
+function httpDate(value: string | undefined): number | undefined {
+    if (value?.length !== 29) return;
+    const timestamp = Date.parse(value);
+    return Number.isFinite(timestamp) && new Date(timestamp).toUTCString() === value ? timestamp : undefined;
+}
+
+/** Projects the two retry headers to a number without exposing their original values. */
+function retryTiming(headers: unknown): Pick<Context, "retryAfterSeconds"> {
+    if (!headers || typeof headers !== "object") return {};
+    try {
+        const keys = Object.keys(headers);
+        const read = (name: string) => readString(headers, keys.find(key => key.toLowerCase() === name));
+        const after = read("retry-after");
+        if (after === undefined) return {};
+        if (/^\d+$/.test(after)) {
+            const seconds = Number(after);
+            return Number.isSafeInteger(seconds) ? { retryAfterSeconds: seconds } : {};
+        }
+        const target = httpDate(after);
+        if (target === undefined) return {};
+        const source = httpDate(read("date")) ?? Date.now();
+        return { retryAfterSeconds: Math.max(0, Math.ceil((target - source) / 1000)) };
     } catch {
         return {};
     }
@@ -113,7 +146,8 @@ export function createValioAxiosCall(operationId: string, method: string, path: 
         phase = { stage: "response-receive", code: "response_receive_failed" };
         const { status, headers } = response;
         if (!Number.isInteger(status) || status < 100 || status > 599) throw new TypeError("Invalid HTTP status.");
-        context = { ...context, status, ...correlation(headers, "response") };
+        const { retryAfterSeconds: _retryAfter, ...previous } = context;
+        context = { ...previous, status, ...correlation(headers, "response"), ...retryTiming(headers) };
         report({ ...context, stage: "response-receive", code: "response_received" });
     }
 
@@ -184,6 +218,11 @@ export function createValioAxiosCall(operationId: string, method: string, path: 
                 ]
             });
             if (context.status !== response.status) receive(response);
+            else {
+                // A response interceptor may replace headers while preserving the HTTP status.
+                const { retryAfterSeconds: _retryAfter, ...received } = context;
+                context = { ...received, ...retryTiming(response.headers) };
+            }
             phase = { stage: "response-processing", code: "response_processing_failed" };
             return response;
         } catch (cause) {

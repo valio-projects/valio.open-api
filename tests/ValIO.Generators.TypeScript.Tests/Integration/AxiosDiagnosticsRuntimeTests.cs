@@ -96,6 +96,7 @@ public sealed class AxiosDiagnosticsRuntimeTests
               onValioDiagnostic(event: ValioCallDiagnostic) {
                 if (event.stage === 'response-json') {
                   const code: 'invalid_json' = event.code;
+                  const retryAfterSeconds: number | undefined = event.retryAfterSeconds;
                   // @ts-expect-error a diagnostic never exposes a raw response
                   void event.response;
                 }
@@ -197,6 +198,37 @@ public sealed class AxiosDiagnosticsRuntimeTests
               for (const [key, id] of Object.entries(ids)) assert.equal(malformed.diagnostic[key], id);
               assert.ok(malformed.cause instanceof (detailed ? ValioValidationError : ValioResponseParseError));
               if (!detailed) assert.ok(malformed.cause.cause instanceof SyntaxError);
+              for (const [status, wireHeaders, seconds] of [
+                [429, { 'rEtRy-AfTeR': '45' }, 45],
+                [503, { 'Retry-After': 'Sun, 06 Nov 1994 08:50:22 GMT', Date: 'Sun, 06 Nov 1994 08:49:37 GMT' }, 45],
+                [503, { 'Retry-After': 'Sun, 06 Nov 1994 08:49:00 GMT' }, 0],
+                [429, { 'Retry-After': secret, Date: secret }, undefined],
+                [429, { 'Retry-After': '9007199254740992' }, undefined],
+                [503, { 'Retry-After': '-1' }, undefined],
+                [503, { 'Retry-After': ['45', '60'] }, undefined],
+                [503, { 'Retry-After': 'Sun, 06 Nov 1994 08:49:99 GMT' }, undefined]
+              ]) {
+                const limited = await rejects(invoke(client(status, '{', wireHeaders)), 'invalid_json');
+                assert.equal(limited.diagnostic.status, status);
+                assert.equal(limited.diagnostic.retryAfterSeconds, seconds);
+                assert.equal(events.find(event => event.code === 'response_received').retryAfterSeconds, seconds);
+                assert.equal(events.find(event => event.code === 'http_error').retryAfterSeconds, seconds);
+                assert.equal('headers' in limited.diagnostic, false);
+              }
+              const invalidFailure = await rejects(invoke(client(500, '{}', { 'Retry-After': '60' })), 'response_validation_failed');
+              assert.equal(invalidFailure.diagnostic.retryAfterSeconds, 60);
+              const rejectedStatus = axios.create({ adapter: async config => {
+                throw new axios.AxiosError(secret, 'ERR_BAD_RESPONSE', config, undefined,
+                  reply(config, 503, '{', { 'Retry-After': '90' }));
+              } });
+              const unavailable = await rejects(invoke(rejectedStatus), 'http_error');
+              assert.equal(unavailable.diagnostic.status, 503);
+              assert.equal(unavailable.diagnostic.retryAfterSeconds, 90);
+              rejectedStatus.interceptors.response.use(undefined, error => ({ ...error.response,
+                headers: { 'Content-Type': 'application/json', 'Retry-After': '30' } }));
+              const recoveredStatus = await rejects(invoke(rejectedStatus), 'invalid_json');
+              assert.equal(recoveredStatus.diagnostic.status, 503);
+              assert.equal(recoveredStatus.diagnostic.retryAfterSeconds, 30);
               const invalidBody = await rejects(invoke(client(200, JSON.stringify({ ...ids, query: secret }))), 'response_validation_failed');
               for (const [key, id] of Object.entries(ids)) assert.equal(invalidBody.diagnostic[key], id);
               const badIds = await rejects(invoke(client(200, JSON.stringify({ requestId: secret }), {
@@ -232,13 +264,14 @@ public sealed class AxiosDiagnosticsRuntimeTests
               checkSafe(events);
               let stage = 0;
               const replay = axios.create({ adapter: async config => ++stage === 1
-                ? reply(config, 401, '{}', headers)
+                ? reply(config, 401, '{}', { ...headers, 'Retry-After': '90' })
                 : reply(config, 200, '{') });
               replay.interceptors.response.use(response => response.status === 401
                 ? replay.request(response.config) : response);
               const replayFailure = await rejects(invoke(replay), 'invalid_json');
               assert.equal(replayFailure.diagnostic.status, 200);
               assert.equal(replayFailure.diagnostic.responseId, undefined);
+              assert.equal(replayFailure.diagnostic.retryAfterSeconds, undefined);
               console.log('Axios diagnostics passed');
             })().catch(error => { console.error(error); process.exitCode = 1; });
             """, "axios", "zod4");
