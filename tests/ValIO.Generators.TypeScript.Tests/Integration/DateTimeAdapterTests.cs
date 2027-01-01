@@ -223,6 +223,9 @@ public sealed class DateTimeAdapterTests
                 assert.equal(valioDateTimeCodec.safeParse(invalid).success, false, String(invalid));
                 assert.equal(EventTimeCodec.safeParse({ ...wire, at: invalid }).success, false, String(invalid));
             }
+            for (const invalid of [[offset], { toString() { throw new Error('do not coerce timestamps'); } }, Symbol('time')]) {
+                assert.equal(parseValioDateTime(invalid), undefined);
+            }
             const leapSecond = '2016-12-31T23:59:60Z';
             assert.equal(EventSchema.parse({ ...wire, at: leapSecond }).at, leapSecond);
             assert.equal(EventTimeCodec.safeParse({ ...wire, nullableAt: undefined }).success, false);
@@ -244,6 +247,73 @@ public sealed class DateTimeAdapterTests
             })().catch(error => { console.error(error); process.exitCode = 1; });
             """, requiredPackages);
         output.Should().Contain("date-time companion contracts passed");
+    }
+
+    /// <summary>Exercises aliases, dictionaries, and exclusive variants in both directions.</summary>
+    /// <param name="adapter">The instant implementation to use in generated views.</param>
+    /// <returns>The compiler and runtime contract assertions.</returns>
+    [TestCase("date")]
+    [TestCase("dayjs")]
+    [Category("NodeIntegration")]
+    public async Task RoundTripsInstantAliasesAndExclusiveVariants(string adapter)
+    {
+        const string aggregate = """
+            {
+              "openapi":"3.1.0", "info":{"title":"Schedule","version":"1"}, "paths":{},
+              "components":{"schemas":{
+                "Instant":{"type":"string","format":"date-time"},
+                "Scheduled":{"type":"object","required":["at"],"properties":{
+                  "at":{"$ref":"#/components/schemas/Instant"}
+                }},
+                "Unscheduled":{"type":"object","required":["reason"],"properties":{
+                  "reason":{"type":"string","minLength":1}
+                }},
+                "Slot":{"oneOf":[{"$ref":"#/components/schemas/Scheduled"},{"$ref":"#/components/schemas/Unscheduled"}]},
+                "Timetable":{"type":"object","required":["slots","stamps"],"properties":{
+                  "slots":{"type":"array","items":{"$ref":"#/components/schemas/Slot"}},
+                  "stamps":{"type":"object","additionalProperties":{"$ref":"#/components/schemas/Instant"}}
+                }}
+              }}
+            }
+            """;
+        var context = await Generate(adapter, contract: aggregate);
+        var consumer = new GeneratedFile("schedule-consumer.ts", """
+            import { z } from "zod/v4";
+            import { TimetableTimeCodec, type TimetableWithTime, type ValioInstant, type Timetable } from "./index";
+
+            export function convert(body: Timetable): Timetable {
+                const schedule: TimetableWithTime = z.decode(TimetableTimeCodec, body);
+                for (const slot of schedule.slots) {
+                    if ("at" in slot) {
+                        const at: ValioInstant = slot.at;
+                        void at;
+                    } else {
+                        const reason: string = slot.reason;
+                        void reason;
+                    }
+                }
+                return z.encode(TimetableTimeCodec, schedule);
+            }
+            """);
+        await GeneratedTypeScriptCompiler.Compile([.. context.GeneratedFiles, consumer],
+            $"{adapter} instant aliases and exclusive variants", noUncheckedIndexedAccess: true);
+
+        var output = await GeneratedTypeScriptRuntime.Run(context, """
+            const { z } = require("zod/v4");
+            const { TimetableTimeCodec, SlotTimeCodec, isValioInstant } = require(path.join(root, "index.js"));
+            const stamp = "2024-02-29T04:05:06.0100001-04:00";
+            const wire = { slots: [{ at: stamp }, { reason: "closed" }], stamps: { updated: stamp } };
+            const schedule = TimetableTimeCodec.parse(wire);
+            assert.ok(isValioInstant(schedule.slots[0].at));
+            assert.ok(isValioInstant(schedule.stamps.updated));
+            assert.deepEqual(z.encode(TimetableTimeCodec, schedule), wire);
+            assert.equal(SlotTimeCodec.safeParse({ at: stamp, reason: "both" }).success, false);
+            assert.equal(SlotTimeCodec.safeParse({ at: "today" }).success, false);
+            assert.equal(z.safeEncode(SlotTimeCodec, { at: "not-an-instant" }).success, false);
+            assert.equal(z.safeEncode(SlotTimeCodec, { reason: "" }).success, false);
+            console.log("schedule passed");
+            """, adapter == "dayjs" ? ["dayjs"] : []);
+        output.Should().Contain("schedule passed");
     }
 
     /// <summary>Verifies that SDK path selection follows original names while references follow configured affixes.</summary>

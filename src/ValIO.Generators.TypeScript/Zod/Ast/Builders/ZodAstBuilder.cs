@@ -102,7 +102,8 @@ public class ZodAstBuilder : AstBuilderBase
                     // lazy references. A discriminator alone cannot prove they are Zod object schemas.
                     ZodSchemaNode alternatives = unionVariants.Count == 1
                         ? unionVariants[0]
-                        : new ZodUnionNode(unionVariants, isExclusive: model.Composition.Kind == IrCompositionKind.OneOf);
+                        : BuildAlternatives(unionVariants, model.Composition.Kind == IrCompositionKind.OneOf,
+                            new IrUnionType { Types = model.Composition.Types });
                     return model.Properties.Count == 0
                         ? alternatives
                         : new ZodIntersectionNode([alternatives, ModelObject(model, model.Properties)]);
@@ -483,7 +484,19 @@ public class ZodAstBuilder : AstBuilderBase
             return BuildZodAny();
         if (variants.Count == 1)
             return variants[0];
-        return new ZodUnionNode(variants, isExclusive: unionType.Kind == IrUnionKind.OneOf);
+        return BuildAlternatives(variants, unionType.Kind == IrUnionKind.OneOf, unionType);
+    }
+
+    /// <summary>Keeps the original input type on the exact-one check of a bidirectional union.</summary>
+    /// <param name="variants">The ordered schemas for individual alternatives.</param>
+    /// <param name="exclusive">Whether the input must match exactly one variant.</param>
+    /// <param name="wireType">The unprojected union before date-time decoding.</param>
+    /// <returns>The input guard and union, or a regular union for unidirectional validation.</returns>
+    private ZodSchemaNode BuildAlternatives(IReadOnlyList<ZodSchemaNode> variants, bool exclusive, IrUnionType wireType)
+    {
+        if (exclusive && TimeProjection is not null)
+            return new ZodExpressionSchemaNode(ExclusiveUnionAst.Zod(variants, _typeBuilder(wireType)));
+        return new ZodUnionNode(variants, isExclusive: exclusive);
     }
     
     /// <summary>

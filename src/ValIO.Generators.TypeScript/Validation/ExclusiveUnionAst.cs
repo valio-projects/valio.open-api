@@ -13,8 +13,9 @@ internal static class ExclusiveUnionAst
 {
     /// <summary>Checks exactly one Zod arm before parsing through the union.</summary>
     /// <param name="schemas">The ordered alternatives; duplicate arms must remain observable.</param>
+    /// <param name="wireType">Input union for a bidirectional codec, or null for a generic parser.</param>
     /// <returns>A schema accepting exactly one matching alternative.</returns>
-    public static ExpressionNode Zod(IReadOnlyList<ExpressionNode> schemas)
+    public static ExpressionNode Zod(IReadOnlyList<ExpressionNode> schemas, TypeNode? wireType = null)
     {
         if (schemas.Count == 0)
             return Call(Member(Id("z"), "never"));
@@ -23,7 +24,7 @@ internal static class ExclusiveUnionAst
         var predicate = MatchCountPredicate(schemas, Member(Call(Member(Id("schema"), "safeParse"), Id("value")), "success"));
         // Custom predicates abort on failure in both Zod majors, including early Zod 4 pipe implementations.
         var checkedInput = new CallExpressionNode(Member(Id("z"), "custom"), [predicate],
-            genericTypeArgument: new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true));
+            genericTypeArgument: wireType ?? new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true));
         var union = Call(Member(Id("z"), "union"), new ArrayLiteralExpressionNode(schemas));
         return Call(Member(checkedInput, "pipe"), union);
     }

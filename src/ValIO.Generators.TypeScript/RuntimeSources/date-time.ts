@@ -5,6 +5,7 @@ const wireValues = new WeakMap<object, { value: string; timestamp: number }>();
 
 /** Parses calendar fields and the explicit offset into epoch milliseconds. */
 function parseTimestamp(value: string): number | undefined {
+    if (typeof value !== "string") return undefined;
     const match = dateTimePattern.exec(value);
     if (!match) return undefined;
 

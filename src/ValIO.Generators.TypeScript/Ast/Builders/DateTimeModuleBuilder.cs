@@ -40,7 +40,9 @@ internal sealed class DateTimeModuleBuilder
         var document = context.DocumentContext;
         _projection = new DateTimeProjection(document);
         _types = new TypeScriptAstBuilder(document, naming, options) { TimeProjection = _projection };
-        _schemas = new ZodAstBuilder(document, naming, _types.BuildType, uuidFormat: options.UuidFormat,
+        // An exclusive union counts matches on the wire value before its selected arm decodes timestamps.
+        var wireTypes = new TypeScriptAstBuilder(document, naming, options);
+        _schemas = new ZodAstBuilder(document, naming, wireTypes.BuildType, uuidFormat: options.UuidFormat,
             exactJsonNumbers: options.ExactJsonNumbers, detailedValidation: options.DetailedValidation)
             { TimeProjection = _projection };
         foreach (var (path, exports) in TypeScriptModuleFiles.Exports(context))
