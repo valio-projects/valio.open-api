@@ -82,14 +82,14 @@ public sealed class SignalRGenerationTests
             .Contain("import type { WireRealtimeResult } from \"../custom/models/realtimeResult/realtimeResult\"")
             .And.Contain("connection.invoke<WireRealtimeResult>( \"SubscribeTicket\", _ticketId )")
             .And.Contain("_message: WireSupportChanged, _attempt: number | null")
-            .And.Contain("connection.off( \"SupportChanged\", handler )")
-            .And.Contain("return subscribe( \"SupportChanged\", handler )")
+            .And.Contain("connection.off( \"SupportChanged\", listener )")
+            .And.Contain("return subscribe( \"SupportChanged\", listener )")
             .And.Contain("WalletChanged: (handler: () => void)");
         files["index.ts"].Should().Contain("./signalr/supportSignalR").And.Contain("./signalr/notificationsSignalR");
         var notifications = Regex.Replace(files["signalr/notificationsSignalR.ts"], @"\s+", " ");
         notifications.Should()
             .Contain("export const notificationsHubPath = \"/hubs/notifications\"")
-            .And.Contain("connection.on( \"PaymentsChanged\", handler )")
+            .And.Contain("connection.on( \"PaymentsChanged\", listener )")
             .And.NotContain("SubscribeTicket");
     }
 
@@ -123,9 +123,9 @@ public sealed class SignalRGenerationTests
         dotNet.Success.Should().BeTrue(dotNet.ErrorMessage);
         var browserFile = browser.Files.Single(file => file.RelativePath == "signalr/supportSignalR.ts");
         var binding = Regex.Replace(browserFile.Content, @"\s+", " ");
-        binding.Should().Contain($"connection.on( \"{typedEvent}\", handler )");
-        binding.Should().Contain($"connection.off( \"{typedEvent}\", handler )");
-        binding.Should().Contain($"return subscribe( \"{typedEvent}\", handler )");
+        binding.Should().Contain($"connection.on( \"{typedEvent}\", listener )");
+        binding.Should().Contain($"connection.off( \"{typedEvent}\", listener )");
+        binding.Should().Contain($"return subscribe( \"{typedEvent}\", listener )");
         binding.Should().Contain($"{emptyEvent}: (handler: () => void)");
         var client = dotNet.Files.Single(file => file.RelativePath == "SignalR/SupportSignalRClient.cs");
         client.Content.Should().Contain("IDisposable OnSupportChanged(");

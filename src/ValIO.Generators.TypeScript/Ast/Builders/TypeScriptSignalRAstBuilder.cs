@@ -27,7 +27,8 @@ internal sealed class TypeScriptSignalRAstBuilder(INamingConverter naming)
         var types = hub.Methods.Concat(hub.Events).SelectMany(call =>
             call.Result is null ? call.Parameters.Select(parameter => parameter.Type) :
                 call.Parameters.Select(parameter => parameter.Type).Append(call.Result)).ToArray();
-        if (types.Any(type => TypeScriptExactJson.HasExact(type, context.DocumentContext, [])))
+        var exactJsonNumbers = context.PluginOptions is TypeScriptGenerationOptions { ExactJsonNumbers: true };
+        if (types.Any(type => TypeScriptExactJson.HasUnsafeSignalRNumber(type, context.DocumentContext, exactJsonNumbers)))
             throw new InvalidOperationException($"SignalR hub '{hub.Name}' uses unquoted exact JSON numbers. Declare these values as strings for the JavaScript client.");
 
         var dependencies = new IrTypeDependencyGraphBuilder();
@@ -45,7 +46,7 @@ internal sealed class TypeScriptSignalRAstBuilder(INamingConverter naming)
         var connectionType = new GenericTypeNode(new("Pick"),
             [new ImportTypeNode("@microsoft/signalr", new("HubConnection")), connectionMethods]);
         var factory = new FunctionDeclarationNode(new("create" + hub.Name + "SignalRClient"),
-            parameters: [new(new("connection"), connectionType), new(new("subscribe"), SubscriptionType(), isRequired: false)],
+            parameters: [new(new("connection"), connectionType), new(new(hub.Events.Count == 0 ? "_subscribe" : "subscribe"), SubscriptionType(), isRequired: false)],
             body: new BlockNode([new ReturnStatementNode(client)]),
             documentation: new CommentNode("Wraps an existing connection with typed methods and subscriptions. A custom subscriber can validate untrusted wire arguments and returns its unsubscribe function.", CommentKind.JSDoc),
             isExported: true);
@@ -100,13 +101,19 @@ internal sealed class TypeScriptSignalRAstBuilder(INamingConverter naming)
     {
         var handlerType = new FunctionTypeNode(Parameters(types, notification), new SimpleTypeNode(new("void")));
         var handler = new IdentifierExpressionNode(new IdentifierNode("handler"));
-        var on = new CallExpressionNode(ConnectionMember("on"), [Literal(notification.Name), handler]);
-        var off = new CallExpressionNode(ConnectionMember("off"), [Literal(notification.Name), handler]);
+        // The official client deduplicates handlers by identity. Bind once per registration so
+        // repeated subscriptions stay independent and validation still sees every wire argument.
+        var listener = new IdentifierExpressionNode(new IdentifierNode("listener"));
+        var bind = new CallExpressionNode(new MemberAccessExpressionNode(handler, new("bind")),
+            [new IdentifierExpressionNode(new IdentifierNode("connection"))]);
+        var registration = new VariableDeclarationStatementNode(listener.Identifier, initializer: bind);
+        var on = new CallExpressionNode(ConnectionMember("on"), [Literal(notification.Name), listener]);
+        var off = new CallExpressionNode(ConnectionMember("off"), [Literal(notification.Name), listener]);
         var unsubscribe = new ArrowFunctionExpressionNode([], off);
         var subscribe = new IdentifierExpressionNode(new IdentifierNode("subscribe"));
-        var subscribeWithPolicy = new CallExpressionNode(subscribe, [Literal(notification.Name), handler]);
+        var subscribeWithPolicy = new CallExpressionNode(subscribe, [Literal(notification.Name), listener]);
         var custom = new IfStatementNode(subscribe, new BlockNode([new ReturnStatementNode(subscribeWithPolicy)]));
-        var body = new BlockNode([custom, new ExpressionStatementNode(on), new ReturnStatementNode(unsubscribe)]);
+        var body = new BlockNode([registration, custom, new ExpressionStatementNode(on), new ReturnStatementNode(unsubscribe)]);
         return new PropertyAssignmentNode(new(notification.Name),
             new ArrowFunctionExpressionNode([new(new("handler"), handlerType)], body));
     }

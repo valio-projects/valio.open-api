@@ -58,8 +58,13 @@ are still positional and receive an explicit JSON null.
 The TypeScript generator uses the same model and enum file settings as the HTTP generator. To preserve
 values such as sequence numbers beyond JavaScript's safe integer range, declare them as JSON strings.
 The JavaScript SignalR JSON protocol decodes numbers before a generated handler sees them. ValIO
-rejects declared exact decimal and 64-bit integer numbers in a TypeScript hub signature, including
-values inside referenced models.
+rejects declared exact decimals and unrestricted 64-bit integers in hub signatures, including values
+inside referenced models. With the default JavaScript number mapping, an integer counter can use
+`format: int64` or `uint64` when its schema proves both bounds fit the safe range. For example,
+`{"type":["integer","null"],"format":"int64","minimum":0,"maximum":9007199254740991}`
+can represent an optional revision value. A required nullable field must still be sent as `null`
+when there is no revision. The `exactJsonNumbers` profile keeps rejecting these numeric hub fields
+because the SignalR JSON protocol cannot construct a `LosslessNumber` for them.
 
 ## Generate
 
@@ -122,6 +127,13 @@ const unsubscribe = support.events.SupportChanged(message => refresh(message));
 await support.methods.SubscribeTicket(ticketId);
 unsubscribe();
 ```
+
+Each event registration has its own listener. Registering the same callback twice produces two
+notifications, and calling either unsubscribe function repeatedly leaves the other listener active.
+An optional second argument to the factory accepts `(eventName, listener) => unsubscribe`.
+A custom subscriber can validate the raw argument count and run generated model schemas before
+dispatch. Register the handlers before starting the connection and restore any server-side groups
+after reconnecting.
 
 The service owns connection setup, URL selection (including BFF routes), authorization, reconnect,
 and application behavior. The extension describes unary calls and server notifications using the

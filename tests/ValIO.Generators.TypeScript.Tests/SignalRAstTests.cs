@@ -44,6 +44,8 @@ public sealed class SignalRAstTests
         };
         var builder = new TypeScriptSignalRAstBuilder(new NamingConverter());
         var file = (SourceFileNode)builder.Build(context, hub).Clone();
+        var methodsOnly = builder.Build(context, new IrSignalRHub("Commands", "/hubs/commands", hub.Methods, []));
+        methodsOnly.Declarations.OfType<FunctionDeclarationNode>().Single().Parameters[1].Name.Name.Should().Be("_subscribe");
 
         var factory = file.Declarations.OfType<FunctionDeclarationNode>().Single();
         var connection = factory.Parameters[0].Type.Should().BeOfType<GenericTypeNode>().Which;
@@ -64,14 +66,19 @@ public sealed class SignalRAstTests
         var events = adapter.Properties[1].Value.Should().BeOfType<ObjectLiteralExpressionNode>().Which;
         var subscribe = events.Properties.Single().Value.Should().BeOfType<ArrowFunctionExpressionNode>().Which;
         subscribe.Parameters.Single().Type.Should().BeOfType<FunctionTypeNode>();
-        var custom = subscribe.BodyBlock!.Statements[0].Should().BeOfType<IfStatementNode>().Which;
+        var steps = subscribe.BodyBlock!.Statements;
+        var registration = steps[0].Should().BeOfType<VariableDeclarationStatementNode>().Which;
+        var bind = registration.Initializer.Should().BeOfType<CallExpressionNode>().Which;
+        bind.Target.Should().BeOfType<MemberAccessExpressionNode>().Which.Member.Name.Should().Be("bind");
+        bind.Arguments.Single().Should().BeOfType<IdentifierExpressionNode>().Which.Identifier.Name.Should().Be("connection");
+        var custom = steps[1].Should().BeOfType<IfStatementNode>().Which;
         custom.Condition.Should().BeOfType<IdentifierExpressionNode>().Which.Identifier.Name.Should().Be("subscribe");
-        var on = (CallExpressionNode)((ExpressionStatementNode)subscribe.BodyBlock.Statements[1]).Expression;
-        var unsubscribe = (ArrowFunctionExpressionNode)((ReturnStatementNode)subscribe.BodyBlock.Statements[2]).Value!;
+        var on = (CallExpressionNode)((ExpressionStatementNode)steps[2]).Expression;
+        var unsubscribe = (ArrowFunctionExpressionNode)((ReturnStatementNode)steps[3]).Value!;
         var off = (CallExpressionNode)unsubscribe.BodyExpression!;
         ((MemberAccessExpressionNode)on.Target).Member.Name.Should().Be("on");
         ((MemberAccessExpressionNode)off.Target).Member.Name.Should().Be("off");
-        ((IdentifierExpressionNode)on.Arguments[1]).Identifier.Name.Should().Be(subscribe.Parameters.Single().Name.Name);
-        ((IdentifierExpressionNode)off.Arguments[1]).Identifier.Name.Should().Be(subscribe.Parameters.Single().Name.Name);
+        ((IdentifierExpressionNode)on.Arguments[1]).Identifier.Name.Should().Be(registration.Name.Name);
+        ((IdentifierExpressionNode)off.Arguments[1]).Identifier.Name.Should().Be(registration.Name.Name);
     }
 }

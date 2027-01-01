@@ -6,6 +6,10 @@ async function main() {
     const url = new URL(supportHubPath, process.argv[2]).href;
     const connection = new HubConnectionBuilder().withUrl(url, { transport: HttpTransportType.LongPolling }).build();
     const client = createSupportSignalRClient(connection);
+    const repeated: (number | null)[] = [];
+    const observe = (_message: object, attempt: number | null) => { repeated.push(attempt); };
+    const removeFirst = client.events.SupportChanged(observe);
+    const removeSecond = client.events.SupportChanged(observe);
     const retained: [string, number | null][] = [];
     const removed: (number | null)[] = [];
     const unsubscribe = client.events.SupportChanged((_message, attempt) => removed.push(attempt));
@@ -18,14 +22,19 @@ async function main() {
         deepEqual(retained, [["9007199254740993", null]]);
         deepEqual(removed, [null]);
 
+        deepEqual(repeated, [null, null]);
+        removeFirst();
+        removeFirst();
         unsubscribe();
         deepEqual(await client.methods.SubscribeTicket(ticket), { succeeded: true });
         await client.methods.Heartbeat();
         await heartbeat;
         equal(retained.length, 2);
         equal(removed.length, 1);
+        deepEqual(repeated, [null, null, null]);
         console.log("SignalR TypeScript exchange passed.");
     } finally {
+        removeSecond();
         unsubscribeRetained();
         await connection.stop();
     }

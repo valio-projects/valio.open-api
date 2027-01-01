@@ -150,6 +150,109 @@ internal static class TypeScriptExactJson
         _ => false,
     };
 
+    /// <summary>The largest integer that the native JavaScript JSON protocol can always represent exactly.</summary>
+    private const decimal MaximumSafeInteger = 9007199254740991m;
+
+    /// <summary>Records which sides of an integer range have an explicit safe bound.</summary>
+    [Flags]
+    private enum SafeIntegerBounds
+    {
+        /// <summary>No bound has been proven safe.</summary>
+        None = 0,
+        /// <summary>The range excludes integers below the JavaScript safe minimum.</summary>
+        Lower = 1,
+        /// <summary>The range excludes integers above the JavaScript safe maximum.</summary>
+        Upper = 2,
+        /// <summary>Both bounds restrict the integer to the safe interval.</summary>
+        Both = Lower | Upper,
+    }
+
+    /// <summary>Detects values that the official JavaScript SignalR JSON protocol cannot represent as generated.</summary>
+    /// <param name="type">The hub argument, result, or event payload type.</param>
+    /// <param name="document">The model declarations shared by the current SDK.</param>
+    /// <param name="exactJsonNumbers">Whether the generated models require the exact JSON number representation.</param>
+    /// <returns>Whether generation must reject the payload.</returns>
+    internal static bool HasUnsafeSignalRNumber(IrType type, IrDocumentContext document, bool exactJsonNumbers) =>
+        exactJsonNumbers ? HasExact(type, document, []) : HasUnsafeSignalRNumber(type, document, SafeIntegerBounds.None, []);
+
+    /// <summary>Checks each value with the integer bounds that apply at its location in the payload.</summary>
+    /// <param name="type">The type at the current location.</param>
+    /// <param name="document">The model declarations shared by the current SDK.</param>
+    /// <param name="bounds">The safe bounds inherited by this value.</param>
+    /// <param name="visited">The model names and bound combinations already inspected.</param>
+    /// <returns>Whether the value contains a numeric type unsafe for SignalR.</returns>
+    private static bool HasUnsafeSignalRNumber(IrType type, IrDocumentContext document, SafeIntegerBounds bounds,
+        HashSet<(string ModelName, SafeIntegerBounds Bounds)> visited)
+    {
+        bounds |= GetSafeIntegerBounds(type.Constraints);
+        return type switch
+        {
+            IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Long } => bounds != SafeIntegerBounds.Both,
+            IrPrimitiveType primitive => IsExact(primitive),
+            IrOptionalType optional => HasUnsafeSignalRNumber(optional.InnerType, document, bounds, visited),
+            IrNullableType nullable => HasUnsafeSignalRNumber(nullable.InnerType, document, bounds, visited),
+            IrArrayType array => HasUnsafeSignalRNumber(array.ElementType, document, SafeIntegerBounds.None, visited),
+            IrDictionaryType dictionary => HasUnsafeSignalRNumber(dictionary.ValueType, document, SafeIntegerBounds.None, visited),
+            IrUnionType union => HasUnsafeSignalRVariantNumber(union.Types, false, document, bounds, visited),
+            IrIntersectionType intersection => HasUnsafeSignalRVariantNumber(intersection.Types, true, document, bounds, visited),
+            IrModelReference reference when visited.Add((reference.ModelName, bounds))
+                && document.ModelsByName.TryGetValue(reference.ModelName, out var model) =>
+                HasUnsafeSignalRModelNumber(model, document, bounds, visited),
+            IrModelReference reference when document.EnumsByName.TryGetValue(reference.ModelName, out var enumType) =>
+                enumType.BaseType == IrEnumBaseType.Integer && enumType.OriginalSchema?.Format is "int64" or "uint64",
+            _ => false,
+        };
+    }
+
+    /// <summary>Checks a model's value, fields, and composition for numbers unsafe in SignalR.</summary>
+    /// <param name="model">The referenced model declaration.</param>
+    /// <param name="document">The model declarations shared by the current SDK.</param>
+    /// <param name="bounds">The safe bounds inherited from the reference.</param>
+    /// <param name="visited">The model names and bound combinations already inspected.</param>
+    /// <returns>Whether any part of the model contains an unsafe number.</returns>
+    private static bool HasUnsafeSignalRModelNumber(IrModel model, IrDocumentContext document, SafeIntegerBounds bounds,
+        HashSet<(string ModelName, SafeIntegerBounds Bounds)> visited)
+    {
+        bounds |= GetSafeIntegerBounds(model.Constraints);
+        return (model.ScalarType is { } scalar && HasUnsafeSignalRNumber(scalar, document, bounds, visited))
+            || model.Properties.Any(property => HasUnsafeSignalRNumber(property.Type, document,
+                GetSafeIntegerBounds(property.Constraints), visited))
+            || (model.Composition is { } composition && HasUnsafeSignalRVariantNumber(composition.Types,
+                composition.Kind == IrCompositionKind.AllOf, document, bounds, visited));
+    }
+
+    /// <summary>Checks value alternatives and shares declared bounds among conjunctive arms.</summary>
+    /// <param name="types">The types that make up the composition.</param>
+    /// <param name="conjunctive">Whether every arm constrains the same value.</param>
+    /// <param name="document">The model declarations shared by the current SDK.</param>
+    /// <param name="bounds">The safe bounds inherited from the enclosing type.</param>
+    /// <param name="visited">The model names and bound combinations already inspected.</param>
+    /// <returns>Whether any arm contains an unsafe number.</returns>
+    private static bool HasUnsafeSignalRVariantNumber(IReadOnlyList<IrType> types, bool conjunctive,
+        IrDocumentContext document, SafeIntegerBounds bounds, HashSet<(string ModelName, SafeIntegerBounds Bounds)> visited)
+    {
+        if (conjunctive)
+        {
+            foreach (var type in types)
+                bounds |= GetSafeIntegerBounds(type.Constraints);
+        }
+
+        return types.Any(type => HasUnsafeSignalRNumber(type, document, bounds, visited));
+    }
+
+    /// <summary>Finds explicit bounds that rule out unsafe integers.</summary>
+    /// <param name="constraints">The constraints on the same JSON value.</param>
+    /// <returns>The safe sides of the interval declared by these constraints.</returns>
+    private static SafeIntegerBounds GetSafeIntegerBounds(IrPropertyConstraints? constraints)
+    {
+        var bounds = SafeIntegerBounds.None;
+        if (constraints?.Min >= -MaximumSafeInteger || constraints?.ExclusiveMin >= -MaximumSafeInteger - 1m)
+            bounds |= SafeIntegerBounds.Lower;
+        if (constraints?.Max <= MaximumSafeInteger || constraints?.ExclusiveMax <= MaximumSafeInteger + 1m)
+            bounds |= SafeIntegerBounds.Upper;
+        return bounds;
+    }
+
     /// <summary>Resolves the value type after removing nullability and presence wrappers.</summary>
     /// <param name="type">The wrapped value type.</param>
     /// <returns>The underlying type.</returns>
