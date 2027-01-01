@@ -36,6 +36,32 @@ header values and the validator's underlying exception. This check covers the
 generated parameter object. Headers added through native transport options
 remain under the caller's control.
 
+## Date-time models
+
+Set `dateTimeAdapter` to `"dayjs"` or `"date"` to generate opt-in decoded models alongside the original wire types.
+Install Zod 4.1 or later and, for the Day.js adapter, `dayjs`. The adapter defaults to `"none"` and selects
+`"zod4"` when validation is unspecified. The HTTP client continues to use strings.
+
+```ts
+import { z } from "zod/v4";
+import type { Event } from "./sdk/models/event/event";
+import { EventTimeCodec, type EventWithTime } from "./sdk/models/event/event.time";
+
+function readEvent(wire: Event): EventWithTime {
+  return EventTimeCodec.parse(wire);
+}
+
+function writeEvent(view: EventWithTime): Event {
+  return z.encode(EventTimeCodec, view);
+}
+```
+
+Only `date-time` values are converted. The companion follows nested models, collections and cycles.
+Date-only values and times of day stay strings. Unchanged instant objects retain their original
+offset and fractional precision. New or edited instants are written as UTC ISO strings with
+millisecond precision. Keep wire strings when comparing sub-millisecond instants.
+Use `parseValioDateTime` from `runtime/date-time-adapter` to read a single instant without importing Zod.
+
 ## Detailed validation
 
 Set `detailedValidation` in the TypeScript generator options to enable structured
