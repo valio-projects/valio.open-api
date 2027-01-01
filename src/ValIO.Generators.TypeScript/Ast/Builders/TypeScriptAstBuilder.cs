@@ -373,6 +373,16 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                 string.IsNullOrWhiteSpace(model.Description) ? $"{model.Name} model." : model.Description));
     }
 
+    /// <summary>Gets the opt-in projection for a dedicated time model builder. Wire builders leave this unset.</summary>
+    /// <value>The active companion model graph, or null for standard SDK generation.</value>
+    internal DateTimeProjection? TimeProjection { get; init; }
+
+    /// <summary>Builds a companion declaration using the same inheritance and optionality rules as its wire model.</summary>
+    /// <param name="model">The unmodified wire model, including its original file name.</param>
+    /// <returns>The declaration with projected references and instant fields.</returns>
+    internal DeclarationNode BuildTimeDeclaration(IrModel model) =>
+        BuildModelDeclaration(new IrModel(model) { Name = DateTimeProjection.View(model.Name), OriginalName = model.OriginalName });
+
     /// <summary>Builds aliases for scalar and union models and preserves their documentation and sibling fields.</summary>
     /// <param name="model">The source model.</param>
     /// <returns>The interface or composed model type alias.</returns>
@@ -716,10 +726,14 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             typePredicateParameterName: "value");
     }
     
-    // Приватные вспомогательные методы для IR
-    
+    /// <summary>Maps a primitive to its wire type or to the opt-in decoded instant type.</summary>
+    /// <param name="primitiveType">The primitive and its OpenAPI format.</param>
+    /// <returns>The TypeScript type used in this builder's declarations.</returns>
     private TypeNode BuildPrimitiveType(IrPrimitiveType primitiveType)
     {
+        if (TimeProjection != null && primitiveType.PrimitiveKind == IrPrimitiveKind.DateTime)
+            return new SimpleTypeNode(new(DateTimeProjection.Instant));
+
         if (_options?.ExactJsonNumbers == true && TypeScriptExactJson.IsExact(primitiveType))
             return TypeScriptExactJson.LosslessNumber();
 
@@ -731,10 +745,13 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             isOptional: false);
     }
     
-    private TypeNode BuildModelReference(IrModelReference modelReference)
+    /// <summary>Resolves model and enum references through the current projection.</summary>
+    /// <param name="modelReference">The document-level reference before projection.</param>
+    /// <returns>The projected name, or the original declaration for wire and timeless types.</returns>
+    private SimpleTypeNode BuildModelReference(IrModelReference modelReference)
     {
         return new SimpleTypeNode(
-            name: new IdentifierNode(modelReference.ModelName),
+            name: new IdentifierNode(TimeProjection?.TypeName(modelReference.ModelName) ?? modelReference.ModelName),
             isPrimitive: false,
             isNullable: false,
             isOptional: false);

@@ -75,6 +75,10 @@ public class ZodAstBuilder : AstBuilderBase
         return new ZodExpressionSchemaNode(ZodExpressionBuilder.ObjectRules(core, rules, $"{model.Name}RootConstraints.value"));
     }
 
+    /// <summary>Gets the time projection for companion codecs. Normal validation preserves wire values.</summary>
+    /// <value>The active companion model graph, or null for standard SDK generation.</value>
+    internal DateTimeProjection? TimeProjection { get; init; }
+
     /// <summary>Builds the shape before applying any object-level property counts.</summary>
     /// <param name="model">The scalar, composed or object model.</param>
     /// <returns>The shape schema retaining all member rules.</returns>
@@ -349,7 +353,7 @@ public class ZodAstBuilder : AstBuilderBase
     /// <param name="constraintsRef">An optional exported constraint constant reference.</param>
     /// <param name="description">An optional schema description.</param>
     /// <returns>The complete primitive schema.</returns>
-    private ZodSchemaNode BuildZodPrimitive(
+    private ZodExpressionSchemaNode BuildZodPrimitive(
         IrPrimitiveType primitiveType,
         IrPropertyConstraints? constraints = null,
         string? constraintsRef = null,
@@ -365,8 +369,14 @@ public class ZodAstBuilder : AstBuilderBase
         if (kind is IrPrimitiveKind.File)
             return BuildZodInstanceOf("File");
 
-        return ZodExpressionBuilder.BuildPrimitiveExpression(kind, _useBigInt, constraints, constraintsRef, _uuidFormat, description,
+        var wire = ZodExpressionBuilder.BuildPrimitiveExpression(kind, _useBigInt, constraints, constraintsRef, _uuidFormat, description,
             exactJsonType: _exactJsonNumbers ? primitiveType : null, format: primitiveType.Format);
+        if (TimeProjection == null || kind != IrPrimitiveKind.DateTime)
+            return wire;
+
+        // Apply string constraints to the original text on decode and to the final formatted text on encode.
+        return new ZodExpressionSchemaNode(new CallExpressionNode(new MemberAccessExpressionNode(wire.Expression, new("pipe")),
+            [new IdentifierExpressionNode(new(DateTimeProjection.InstantCodec))]));
     }
 
     /// <summary>Builds an instance validator matching the generated runtime binary type.</summary>
@@ -389,10 +399,18 @@ public class ZodAstBuilder : AstBuilderBase
     /// <returns>A schema reference whose evaluation is lazy only when it closes a dependency cycle.</returns>
     private ZodSchemaNode BuildZodModelReference(IrModelReference modelReference, string? currentModelName = null)
     {
-        var schemaName = $"{modelReference.ModelName}Schema";
+        var schemaName = TimeProjection?.SchemaName(modelReference.ModelName) ?? $"{modelReference.ModelName}Schema";
         var isLazy = !string.IsNullOrEmpty(currentModelName)
             && IsRecursiveReference(currentModelName, modelReference.ModelName);
-        return new ZodPrimitiveSchemaNode(ZodSchemaKind.Any, schemaReference: schemaName, isLazy: isLazy);
+        var schema = new ZodPrimitiveSchemaNode(ZodSchemaKind.Any, schemaReference: schemaName, isLazy: isLazy);
+        if (TimeProjection == null || TimeProjection.Contains(modelReference.ModelName))
+            return schema;
+
+        // A non-projected validator exports ZodSchema<T, unknown> and checks every input at runtime.
+        // Narrow just this reference to its unchanged T -> T contract for bidirectional composition.
+        var wireType = new SimpleTypeNode(new(modelReference.ModelName));
+        var validatorType = new GenericTypeNode(new("ZodType"), [wireType, wireType]);
+        return new ZodExpressionSchemaNode(new CastExpressionNode(validatorType, schema, useAsOperator: true));
     }
 
     /// <summary>Determines whether the referenced declaration can reach the containing model.</summary>

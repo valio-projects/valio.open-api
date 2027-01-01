@@ -74,7 +74,7 @@ public sealed class ZodSchemasStep : ICodeGenerationStep
     /// <returns>The complete TypeScript source for the module.</returns>
     /// <exception cref="InvalidOperationException">The selected runtime module is missing.</exception>
     /// <exception cref="OperationCanceledException">The operation was cancelled.</exception>
-    private static async Task<string> ReadRuntimeAsync(string name, CancellationToken ct)
+    internal static async Task<string> ReadRuntimeAsync(string name, CancellationToken ct)
     {
         using var resource = typeof(ZodSchemasStep).Assembly.GetManifestResourceStream($"ValIO.TypeScript.{name}")
             ?? throw new InvalidOperationException($"The TypeScript runtime module '{name}' is missing.");

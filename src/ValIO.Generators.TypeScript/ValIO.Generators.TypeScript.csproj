@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="ValIO.Generators.TypeScript.Tests" />
+    <EmbeddedResource Include="RuntimeSources/date-time*.ts" LogicalName="ValIO.TypeScript.%(Filename)%(Extension)" />
     <EmbeddedResource Include="RuntimeSources/response-parse-error.ts" LogicalName="ValIO.TypeScript.response-parse-error.ts" />
     <EmbeddedResource Include="RuntimeSources/axios-diagnostics.ts" LogicalName="ValIO.TypeScript.axios-diagnostics.ts" />
     <EmbeddedResource Include="RuntimeSources/validation.ts" LogicalName="ValIO.TypeScript.validation.ts" />

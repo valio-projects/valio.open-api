@@ -2,6 +2,7 @@ using System.Text;
 using FluentAssertions;
 using Microsoft.OpenApi;
 using NUnit.Framework;
+using ValIO.Core.Models;
 using ValIO.Core.Plugins;
 using ValIO.Generators.TypeScript.Options;
 using ValIO.Generators.TypeScript.Tests.TestHelpers;
@@ -22,6 +23,19 @@ public sealed class DateTimeAdapterTests
             "responses":{"200":{"description":"Event","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Event"}}}}}
           }}},
           "components":{"schemas":{
+            "Calendar":{"type":"object","required":["events","area","kind"],"properties":{
+              "events":{"type":"array","items":{"$ref":"#/components/schemas/Event"}},
+              "area":{"$ref":"#/components/schemas/Area"},
+              "secondary":{"$ref":"#/components/schemas/Area"},
+              "kind":{"$ref":"#/components/schemas/Kind"}
+            }},
+            "Area":{"type":"object","required":["id"],"properties":{"id":{"type":"integer","minimum":1}}},
+            "Kind":{"type":"string","enum":["meeting","work"]},
+            "Window":{"type":"object","required":["begin"],"properties":{
+              "begin":{"type":"string","format":"date-time","pattern":"Z$"}
+            }},
+            "NamedWindow":{"allOf":[{"$ref":"#/components/schemas/Window"},
+              {"type":"object","required":["label"],"properties":{"label":{"type":"string"}}}]},
             "Event":{"type":"object","required":["at","samples","schedule","nullableAt","snapshot","backup","label","dateOnly","timeOnly"],
               "properties":{
                 "at":{"type":"string","format":"date-time"},
@@ -68,6 +82,8 @@ public sealed class DateTimeAdapterTests
 
         enabledByPath.Should().ContainKeys("models/event/event.time.ts", "models/eventDetail/eventDetail.time.ts",
             "runtime/date-time-adapter.ts", "runtime/date-time-codec.ts");
+        enabledByPath.Should().ContainKeys("models/calendar/calendar.time.ts", "models/namedWindow/namedWindow.time.ts");
+        enabledByPath.Should().NotContainKeys("models/area/area.time.ts", "models/kind/kind.time.ts");
         if (adapter == "date")
         {
             enabled.GeneratedFiles.Should().NotContain(file => file.Content.Contains("dayjs", StringComparison.Ordinal));
@@ -87,11 +103,16 @@ public sealed class DateTimeAdapterTests
         var consumer = new GeneratedFile("time-consumer.ts", $$"""
             import { z } from 'zod/v4';
             import { echoEvent, EventTimeCodec, type Event, type EventWithTime } from './index';
+            import { type CalendarWithTime, type Area, type Kind, type NamedWindowWithTime } from './index';
             import type { ValioInstant } from './runtime/date-time-adapter';
 
             type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
             type Assert<T extends true> = T;
             type Instant = Assert<Equal<ValioInstant, {{instantType}}>>;
+            type ProjectedWrapper = Assert<Equal<CalendarWithTime['events'][number]['at'], ValioInstant>>;
+            type ReusedArea = Assert<Equal<CalendarWithTime['area'], Area>>;
+            type ReusedKind = Assert<Equal<CalendarWithTime['kind'], Kind>>;
+            type Inheritance = Assert<Equal<NamedWindowWithTime['begin'], ValioInstant>>;
             type WireTimestamp = Assert<Equal<Event['at'], string>>;
             type InstantField = Assert<Equal<EventWithTime['at'], ValioInstant>>;
             type ArrayElement = Assert<Equal<EventWithTime['samples'][number], ValioInstant | null>>;
@@ -127,6 +148,8 @@ public sealed class DateTimeAdapterTests
             const { EventDetailTimeCodec } = load('eventDetail', '.time');
             const { EventTimeCodec } = load('event', '.time');
             const { EventSchema } = load('event', '.schema');
+            const { CalendarTimeCodec } = load('calendar', '.time');
+            const { NamedWindowTimeCodec } = load('namedWindow', '.time');
             const { echoEvent } = require(path.join(root, 'api', 'echoEvent', 'echoEvent.fetch.js'));
             const { isValioInstant, parseValioDateTime, formatValioDateTime } = require(path.join(root, 'runtime/date-time-adapter.js'));
             const { valioDateTimeCodec } = require(path.join(root, 'runtime/date-time-codec.js'));
@@ -157,6 +180,18 @@ public sealed class DateTimeAdapterTests
             assert.equal(z.encode(valioDateTimeCodec, valioDateTimeCodec.parse(sameMillisecond)), sameMillisecond);
 
             assert.deepEqual(EventSchema.parse(wire), wire);
+            const calendar = { events: [wire], area: {id: 42}, kind: 'work' };
+            const projected = CalendarTimeCodec.parse(calendar);
+            assertInstant(projected.events[0].at, offsetIso);
+            assert.deepEqual(z.encode(CalendarTimeCodec, projected), calendar);
+            assert.equal(CalendarTimeCodec.safeParse({...calendar, area: {id: 0} }).success, false);
+            assert.equal(CalendarTimeCodec.safeParse({...calendar, kind: 'unknown'}).success, false);
+            const window = {begin: utc, label: 'New York'};
+            const view = NamedWindowTimeCodec.parse(window);
+            assertInstant(view.begin, utcIso);
+            assert.deepEqual(z.encode(NamedWindowTimeCodec, view), window);
+            assert.equal(NamedWindowTimeCodec.safeParse({...window, begin: offset}).success, false);
+            assert.equal(z.safeEncode(NamedWindowTimeCodec, {...view, begin: projected.events[0].at}).success, false);
             const decoded = EventTimeCodec.parse(wire);
             assertInstant(decoded.at, offsetIso);
             assertInstant(decoded.samples[0], offsetIso);
@@ -211,13 +246,41 @@ public sealed class DateTimeAdapterTests
         output.Should().Contain("date-time companion contracts passed");
     }
 
+    /// <summary>Verifies that SDK path selection follows original names while references follow configured affixes.</summary>
+    /// <returns>A task completed once the module layout and relative imports have been checked.</returns>
+    [Test]
+    public async Task ResolvesFlatCustomLayoutAndAffixedModelNames()
+    {
+        var context = await Generate("date", new FileOrganization { SeparateModels = false, ModelsPath = "client/dto" },
+            new NamingConventions { ModelPrefix = "Api", ModelSuffix = "Data" });
+        var files = context.GeneratedFiles.ToDictionary(file => file.RelativePath, file => file.Content);
+        files["client/dto/calendar.time.ts"].Should().Contain("ApiCalendarDataWithTime")
+            .And.Contain("ApiEventDataTimeCodec").And.Contain("from \"./event.time\"")
+            .And.Contain("from \"./area.schema\"");
+        files["client/dto/event.time.ts"].Should().Contain("from \"../../runtime/date-time-adapter\"");
+    }
+
+    /// <summary>Rejects a duplicate companion symbol instead of silently publishing the wrong barrel export.</summary>
+    /// <returns>A task completed after generation rejects the colliding schema name.</returns>
+    [Test]
+    public async Task RejectsExistingCompanionSymbol()
+    {
+        var collision = Contract.Replace("\"Calendar\":", "\"EventWithTime\":", StringComparison.Ordinal);
+        Func<Task> generate = () => Generate("date", contract: collision);
+        await generate.Should().ThrowAsync<InvalidOperationException>().WithMessage("*EventWithTime*");
+    }
+
     /// <summary>Runs generation for the event contract with ordinary Fetch and Zod 4 enabled.</summary>
     /// <param name="adapter">The optional date-time companion representation.</param>
+    /// <param name="files">The optional file layout override.</param>
+    /// <param name="naming">The optional type name policy.</param>
+    /// <param name="contract">The OpenAPI test document to generate.</param>
     /// <returns>The emitted model, validator, runtime, and transport modules.</returns>
-    private static async Task<GenerationContext> Generate(string? adapter = null)
+    private static async Task<GenerationContext> Generate(string? adapter = null, FileOrganization? files = null,
+        NamingConventions? naming = null, string contract = Contract)
     {
         using var harness = new PipelineTestHarness();
-        await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(Contract));
+        await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(contract));
         var parsed = await OpenApiDocument.LoadAsync(stream, "json");
         parsed.Diagnostic?.Errors.Should().BeEmpty();
         var options = new TypeScriptGenerationOptions
@@ -227,6 +290,6 @@ public sealed class DateTimeAdapterTests
         };
         if (adapter is not null)
             options.DateTimeAdapter = adapter;
-        return await harness.RunAsync(parsed.Document!, options);
+        return await harness.RunAsync(parsed.Document!, options, files, naming);
     }
 }
