@@ -322,23 +322,20 @@ public class ZodAstBuilder : AstBuilderBase
         IrPropertyConstraints? constraints = null)
     {
         constraints ??= property?.Constraints ?? irType.Constraints;
-        if (irType is IrPrimitiveType constrainedPrimitive && constrainedPrimitive.Constraints is { } local
-            && constraints is not null && !ValidationConstraints.Equivalent(local, constraints))
-            return new ZodIntersectionNode([
-                BuildZodPrimitive(constrainedPrimitive, local),
-                BuildZodPrimitive(constrainedPrimitive, constraints,
-                    property?.Constraints != null && !string.IsNullOrEmpty(constraintsObjectName)
-                        ? $"{constraintsObjectName}.{property.Name}" : null, property?.Description)
-            ]);
         var reference = property is not null && (property.Constraints ?? property.Type.Constraints) is not null &&
             !string.IsNullOrEmpty(constraintsObjectName) ? $"{constraintsObjectName}.{property.Name}" : null;
+        if (irType is IrPrimitiveType primitive)
+        {
+            ZodSchemaNode wire = BuildZodPrimitive(primitive, constraints, reference, property?.Description);
+            if (primitive.Constraints is { } local && constraints is not null &&
+                !ValidationConstraints.Equivalent(local, constraints))
+                wire = new ZodIntersectionNode([BuildZodPrimitive(primitive, local), wire]);
+
+            // Intersect wire text before decoding. Two Dayjs instances for the same instant are not identical.
+            return ProjectPrimitive(primitive, wire);
+        }
         ZodSchemaNode schema = irType switch
         {
-            IrPrimitiveType p => BuildZodPrimitive(
-                p,
-                constraints,
-                reference,
-                property?.Description),
             IrModelReference r => BuildZodModelReference(r, currentModelName),
             IrArrayType arr => BuildZodArray(arr, currentModelName),
             IrDictionaryType dict => BuildZodDictionary(dict, currentModelName),
@@ -428,17 +425,24 @@ public class ZodAstBuilder : AstBuilderBase
         if (kind is IrPrimitiveKind.File)
             return BuildZodInstanceOf("File");
 
-        var wire = ZodExpressionBuilder.BuildPrimitiveExpression(kind, _useBigInt, constraints, constraintsRef, _uuidFormat, description,
+        return ZodExpressionBuilder.BuildPrimitiveExpression(kind, _useBigInt, constraints, constraintsRef, _uuidFormat, description,
             exactJsonType: _exactJsonNumbers ? primitiveType : null, format: primitiveType.Format);
+    }
+
+    /// <summary>Converts a validated wire primitive once, after all type and property assertions.</summary>
+    /// <param name="primitiveType">The primitive with its original format metadata.</param>
+    /// <param name="wire">The complete schema for the serialized primitive.</param>
+    /// <returns>The wire schema, or its bidirectional companion for a projected model.</returns>
+    private ZodSchemaNode ProjectPrimitive(IrPrimitiveType primitiveType, ZodSchemaNode wire)
+    {
         if (TimeProjection is null)
             return wire;
         if (_exactJsonNumbers && TypeScriptExactJson.UsesNumberCodec(primitiveType))
-            return WireCodec(wire.Expression);
-        if (kind != IrPrimitiveKind.DateTime)
+            return WireCodec(wire);
+        if (primitiveType.PrimitiveKind != IrPrimitiveKind.DateTime)
             return wire;
 
-        // Apply string constraints to the original text on decode and to the final formatted text on encode.
-        return new ZodExpressionSchemaNode(new CallExpressionNode(new MemberAccessExpressionNode(wire.Expression, new("pipe")),
+        return new ZodExpressionSchemaNode(new CallExpressionNode(new MemberAccessExpressionNode(wire, new("pipe")),
             [new IdentifierExpressionNode(new(DateTimeProjection.InstantCodec))]));
     }
 

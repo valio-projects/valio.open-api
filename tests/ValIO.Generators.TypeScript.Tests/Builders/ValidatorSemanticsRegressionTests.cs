@@ -10,6 +10,7 @@ using ValIO.Core.IR.Types;
 using ValIO.Core.Services;
 using ValIO.Generators.TypeScript.Ast.Renderers;
 using ValIO.Generators.TypeScript.Tests.TestHelpers;
+using ValIO.Generators.TypeScript.Validation;
 using ValIO.Generators.TypeScript.Valibot.Ast.Builders;
 using ValIO.Generators.TypeScript.TypeBox.Ast.Builders;
 using ValIO.Generators.TypeScript.Zod.Ast.Builders;
@@ -21,6 +22,36 @@ namespace ValIO.Generators.TypeScript.Tests.Builders;
 [TestFixture]
 public sealed class ValidatorSemanticsRegressionTests
 {
+    /// <summary>Both assertions must operate on the wire string before a single instant is created.</summary>
+    [Test]
+    public void ZodIntersectionValidatesBothStringConstraintsBeforeDecodingTime()
+    {
+        var instant = new IrPrimitiveType
+        {
+            PrimitiveKind = IrPrimitiveKind.DateTime,
+            Constraints = new IrPropertyConstraints { MinLength = 20 }
+        };
+        var property = new IrProperty
+        {
+            Name = "at", OriginalName = "at", Type = instant, IsRequired = true,
+            Constraints = new IrPropertyConstraints { MaxLength = 35 }
+        };
+        var model = Model(property);
+        var context = IrDocumentContexts.Create(models: [model]);
+        var builder = new ZodAstBuilder(context, new NamingConverter(), _ => new RawTypeNode("string"))
+        {
+            TimeProjection = new DateTimeProjection(context)
+        };
+
+        var schema = builder.BuildZodSchemaFromIrModel(model);
+        var output = new ZodAstRenderer().RenderSchema(schema);
+
+        output.Should().Contain("z.intersection(").And.Contain("minLength(20)")
+            .And.Contain("maxLength(ExampleConstraints.at.maxLength)")
+            .And.Contain(").pipe(valioDateTimeCodec)");
+        output.Split("valioDateTimeCodec", StringSplitOptions.None).Should().HaveCount(2);
+    }
+
     /// <summary>Verifies that key presence and null acceptance remain independent for each validator.</summary>
     /// <param name="validator">The validator under test.</param>
     /// <param name="required">Whether the property must be present.</param>
