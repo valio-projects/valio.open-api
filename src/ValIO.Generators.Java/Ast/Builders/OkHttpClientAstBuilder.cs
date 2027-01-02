@@ -161,14 +161,6 @@ public sealed class OkHttpClientAstBuilder
                 if (source.IsRequired && parameter.Type is not SimpleTypeNode { IsPrimitive: true } &&
                     (location == "path" || !AllowsNull(source.Type)))
                     statements.Add(RejectNull(parameter.Name.Name, $"{methodName}: Required {location} parameter '{source.OriginalName}' is null."));
-                if (location == "path" && Unwrap(source.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String } &&
-                    op.Path.Split('/').Contains("{" + source.OriginalName + "}", StringComparer.Ordinal))
-                {
-                    var value = Id(parameter.Name.Name);
-                    statements.Add(new IfStatementNode(new BinaryExpressionNode(Call(Text("."), "equals", value),
-                        BinaryOperator.LogicalOr, Call(Text(".."), "equals", value)),
-                        Failure("IllegalArgumentException", $"{methodName}: Invalid path segment.")));
-                }
             }
         }
         if (op.RequestBody != null)
@@ -191,7 +183,7 @@ public sealed class OkHttpClientAstBuilder
                 new GenericTypeNode(new IdentifierNode("Consumer"), [new SimpleTypeNode(new IdentifierNode("Call"))])));
 
         if (transportDiagnostics) statements.Add(Diagnostic("serializing"));
-        var urlInit = BuildUrlExpression(op, statements);
+        var urlInit = BuildUrlExpression(op, statements, transportDiagnostics);
         statements.Add(new VariableDeclarationStatementNode(
             name: new IdentifierNode("url"),
             type: new SimpleTypeNode(new IdentifierNode("HttpUrl")),
@@ -253,13 +245,7 @@ public sealed class OkHttpClientAstBuilder
         if (transportDiagnostics) tryStatements.Insert(0, Diagnostic("received", "response"));
         if (returnTypeToken != null || nativeReader != null)
         {
-            foreach (var reply in op.Responses.Where(r => r.Type is null || r.StatusCode is "204" or "205"))
-            {
-                if (!int.TryParse(reply.StatusCode, out var code) || code is < 200 or >= 300) continue;
-                tryStatements.Add(new IfStatementNode(new BinaryExpressionNode(Call(Id("response"), "code"),
-                    BinaryOperator.Equal, new LiteralExpressionNode(code, LiteralKind.Number)),
-                    new BlockNode([new ReturnStatementNode(new LiteralExpressionNode(null, LiteralKind.Null))])));
-            }
+            AddBodylessCases(op, tryStatements);
             var responseBody = new CallExpressionNode(new MemberAccessExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode("response")), new IdentifierNode("body")));
             tryStatements.Add(new IfStatementNode(new BinaryExpressionNode(responseBody,
@@ -424,6 +410,25 @@ public sealed class OkHttpClientAstBuilder
             isRequired: p.IsRequired);
     }
 
+    /// <summary>Skips decoding when a successful status has no payload, respecting exact overrides of a 2XX range.</summary>
+    /// <param name="op">The operation containing exact and range response entries.</param>
+    /// <param name="statements">The response statements immediately after the HTTP failure guard.</param>
+    private static void AddBodylessCases(IrOperation op, List<StatementNode> statements)
+    {
+        var range = op.Responses.FirstOrDefault(r => r.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
+        var except = range is { Type: null };
+        var codes = op.Responses.Where(r => (r.Type is not null && r.StatusCode is not ("204" or "205")) == except)
+            .Select(r => int.TryParse(r.StatusCode, out var code) ? code : 0).Where(code => code is >= 200 and < 300).ToList();
+        if (range?.Type != null) codes.AddRange([204, 205]);
+        if (codes.Count == 0) return;
+        var skip = codes.Distinct().Select(code => (ExpressionNode)new BinaryExpressionNode(Call(Id("response"), "code"),
+            except ? BinaryOperator.NotEqual : BinaryOperator.Equal, new LiteralExpressionNode(code, LiteralKind.Number)))
+            .Aggregate((left, right) => new BinaryExpressionNode(left,
+                except ? BinaryOperator.LogicalAnd : BinaryOperator.LogicalOr, right));
+        statements.Add(new IfStatementNode(skip,
+            new BlockNode([new ReturnStatementNode(new LiteralExpressionNode(null, LiteralKind.Null))])));
+    }
+
     /// <summary>Resolves the success payload without erasing generic collection element types.</summary>
     /// <param name="op">The source operation.</param>
     /// <param name="importTargets">The source file imports.</param>
@@ -530,8 +535,9 @@ public sealed class OkHttpClientAstBuilder
     /// <summary>Builds the request URL while preserving original query names.</summary>
     /// <param name="op">The source operation.</param>
     /// <param name="statements">The operation body receiving separate query parameter guards.</param>
+    /// <param name="transportDiagnostics">Whether to mark rejected path segments as validation failures.</param>
     /// <returns>The final HttpUrl expression.</returns>
-    private ExpressionNode BuildUrlExpression(IrOperation op, List<StatementNode> statements)
+    private ExpressionNode BuildUrlExpression(IrOperation op, List<StatementNode> statements, bool transportDiagnostics)
     {
         ExpressionNode chain = new CallExpressionNode(
             target: new MemberAccessExpressionNode(
@@ -539,11 +545,35 @@ public sealed class OkHttpClientAstBuilder
                 member: new IdentifierNode("newBuilder")),
             arguments: ImmutableList<ExpressionNode>.Empty);
 
+        foreach (var path in op.PathParameters.Where(p => Unwrap(p.Type) is IrArrayType))
+        {
+            var value = Id(ParameterName(path.Name));
+            var joiner = Id("_encodedPath_" + value.Identifier.Name);
+            var item = Id("_wireItem");
+            statements.Add(new VariableDeclarationStatementNode(joiner.Identifier, initializer:
+                new CallExpressionNode(Id("java.util.StringJoiner"), [Text(PathSeparator(path))], isNewExpression: true)));
+            statements.Add(new ForEachStatementNode(item.Identifier, value, new BlockNode([
+                new ExpressionStatementNode(Call(joiner, "add", EncodePathItem(item)))
+            ])));
+        }
+        var index = 0;
         foreach (var segment in op.Path.TrimStart('/').Split('/'))
         {
-            chain = new CallExpressionNode(
-                new MemberAccessExpressionNode(chain, new IdentifierNode("addPathSegment")),
-                [BuildPathExpression(new IrOperation(op) { Path = segment })]);
+            var parameters = op.PathParameters.Where(p => segment.Contains("{" + p.OriginalName + "}", StringComparison.Ordinal)).ToArray();
+            var encoded = parameters.Any(p => Unwrap(p.Type) is IrArrayType || p.Style is IrParameterStyle.Label or IrParameterStyle.Matrix);
+            var value = BuildPathExpression(new IrOperation(op) { Path = segment }, encoded);
+            if (encoded || parameters.Any(p => Unwrap(p.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String }))
+            {
+                var part = Id($"_pathSegment{index++}");
+                statements.Add(new VariableDeclarationStatementNode(part.Identifier, initializer: value));
+                var dot = new BinaryExpressionNode(Call(Text("."), "equals", part), BinaryOperator.LogicalOr,
+                    Call(Text(".."), "equals", part));
+                statements.Add(new IfStatementNode(new BinaryExpressionNode(Call(part, "isEmpty"), BinaryOperator.LogicalOr, dot),
+                    Failure("IllegalArgumentException", $"{_namingConverter.ToCamelCase(op.MethodName)}: Invalid path segment.",
+                        transportDiagnostics ? Diagnostic("invalidRequest") : null)));
+                value = part;
+            }
+            chain = Call(chain, encoded ? "addEncodedPathSegment" : "addPathSegment", value);
         }
 
         if (op.QueryParameters.Count > 0)
@@ -569,13 +599,48 @@ public sealed class OkHttpClientAstBuilder
         return chain;
     }
 
+    /// <summary>Escapes an individual path value before inserting OpenAPI collection delimiters.</summary>
+    /// <param name="value">One scalar or array element from the caller.</param>
+    /// <returns>The percent-encoded value with RFC 3986 space and unreserved character handling.</returns>
+    private static CallExpressionNode EncodePathItem(ExpressionNode value)
+    {
+        var encoded = Call(Id("java.net.URLEncoder"), "encode", Call(Id("String"), "valueOf", value),
+            Id("java.nio.charset.StandardCharsets.UTF_8"));
+        encoded = Call(encoded, "replace", Text("+"), Text("%20"));
+        encoded = Call(encoded, "replace", Text("%7E"), Text("~"));
+        return Call(encoded, "replace", Text("*"), Text("%2A"));
+    }
+
+    /// <summary>Gets the wire prefix for a scalar or the first element in a path collection.</summary>
+    /// <param name="parameter">The declared path parameter.</param>
+    /// <returns>The label or matrix prefix, or an empty string for simple style.</returns>
+    private static string PathPrefix(IrParameter parameter) => parameter.Style switch
+    {
+        IrParameterStyle.Label => ".",
+        IrParameterStyle.Matrix => ";" + Uri.EscapeDataString(parameter.OriginalName) + "=",
+        _ => ""
+    };
+
+    /// <summary>Chooses the delimiter inserted between separately escaped array items.</summary>
+    /// <param name="parameter">The path array and its explode flag.</param>
+    /// <returns>The repeated prefix for exploded labels or matrix fields, otherwise a comma.</returns>
+    private static string PathSeparator(IrParameter parameter) =>
+        parameter.Explode == true && PathPrefix(parameter) is { Length: > 0 } prefix ? prefix : ",";
+
     /// <summary>Builds an operation path from literal fragments and declared path parameters.</summary>
     /// <param name="op">The source operation.</param>
+    /// <param name="encoded">Whether this segment contains delimiters requiring separately escaped values.</param>
     /// <returns>The Java path expression.</returns>
-    private ExpressionNode BuildPathExpression(IrOperation op)
+    private ExpressionNode BuildPathExpression(IrOperation op, bool encoded)
     {
         var parts = OpenApiPathExpressionBuilder.Build(op, parameter =>
-            Call(Id("String"), "valueOf", Id(ParameterName(parameter.Name)))).Parts.ToList();
+        {
+            var name = ParameterName(parameter.Name);
+            ExpressionNode value = Unwrap(parameter.Type) is IrArrayType ? Call(Id("_encodedPath_" + name), "toString") :
+                encoded ? EncodePathItem(Id(name)) : Call(Id("String"), "valueOf", Id(name));
+            return PathPrefix(parameter) is { Length: > 0 } prefix
+                ? new BinaryExpressionNode(Text(prefix), BinaryOperator.Add, value) : value;
+        }).Parts.ToList();
 
         // Chain "+" left-to-right; ensure first part is a string literal.
         if (parts.Count == 0) return new LiteralExpressionNode(string.Empty, LiteralKind.String);
@@ -688,7 +753,7 @@ public sealed class OkHttpClientAstBuilder
         if (Unwrap(parameter.Type) is not IrArrayType)
             return [write(Call(Id("String"), "valueOf", value))];
 
-        var item = Id("_valioItem");
+        var item = Id("_wireItem");
         var text = Call(Id("String"), "valueOf", item);
         if (query && (parameter.Style is null or IrParameterStyle.Form) && parameter.Explode != false)
             return [new ForEachStatementNode(item.Identifier, value, new BlockNode([write(text)]))];
@@ -697,7 +762,7 @@ public sealed class OkHttpClientAstBuilder
         {
             IrParameterStyle.PipeDelimited => "|", IrParameterStyle.SpaceDelimited => " ", _ => ",",
         };
-        var joiner = Id("_valioValues_" + value.Identifier.Name);
+        var joiner = Id("_wireValues_" + value.Identifier.Name);
         return [
             new VariableDeclarationStatementNode(joiner.Identifier, initializer:
                 new CallExpressionNode(Id("java.util.StringJoiner"), [Text(separator)], isNewExpression: true)),

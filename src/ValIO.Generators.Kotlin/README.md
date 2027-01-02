@@ -21,11 +21,14 @@ their native exceptions. The wrapper's `diagnostic` property carries the same ev
 as the observer. The original `cause` can contain private values and should stay out
 of logs.
 
-Path substitutions stay inside their encoded segment. Optional query and header
+Path substitutions stay inside the declared segment. For a simple path array, the client
+escapes each value before joining them with commas. A value containing `a/b,c` becomes
+`a%2Fb%2Cc`. Empty segments and dot segments produced by substitutions fail before dispatch.
+Optional query and header
 parameters are omitted when null. Form-style query arrays repeat their name by
 default. Non-exploded arrays use their declared delimiter. HEAD and bodyless
 successes skip decoding. A declared bodyless alternative to a typed success
-returns `null`.
+returns `null`. Exact response statuses take precedence over a bodyless `2XX` range.
 
 The optional `NativeIntegration` test uses `VALIO_KOTLIN_JAVA` for the JDK executable,
 `VALIO_KOTLIN_COMPILER_CLASSPATH` for the Kotlin compiler dependencies,

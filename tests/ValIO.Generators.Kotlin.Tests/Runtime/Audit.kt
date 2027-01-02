@@ -47,7 +47,14 @@ private val http = OkHttpClient.Builder().addInterceptor { chain ->
         .header("Authorization", "Bearer private token")
         .header("x-request-id", requestId)
         .build()
-    val mode = request.url.pathSegments.last()
+    val mode = if (request.url.encodedPath.startsWith("/segments/")) {
+        val empty = request.url.pathSegments[1] == "accepted"
+        val part = "a%2Fb%3F%23%25,x%20y%2C%2B~"
+        val id = if (empty) "accepted" else "a%2Fb%3F%23%25"
+        check(request.url.encodedPath == "/segments/$id/$part/$part-z%2F%23%25")
+        check(request.url.query == null && request.url.fragment == null)
+        if (empty) "accepted" else "segments"
+    } else request.url.pathSegments.last()
     val status = when (mode) {
         "a/b" -> {
             check(original.url.encodedPath.equals("/wire/a%2Fb", ignoreCase = true))
@@ -81,6 +88,7 @@ private val http = OkHttpClient.Builder().addInterceptor { chain ->
             cancelled.set(chain.call().isCanceled())
             throw IOException("private cancellation")
         }
+        "accepted" -> 202
         "busy" -> 429
         "unavailable" -> 503
         "submit" -> {
@@ -94,7 +102,7 @@ private val http = OkHttpClient.Builder().addInterceptor { chain ->
     val payload = when (mode) {
         "syntax" -> "{\"id\":7,"
         "garbage" -> "private invalid token"
-        "empty", "submit", "optional", "nullable", "nothing", "reset", "head" -> ""
+        "empty", "submit", "optional", "nullable", "nothing", "reset", "head", "accepted" -> ""
         "shape" -> "{\"id\":7}"
         "busy", "unavailable" -> "private server info"
         else -> "{\"id\":7,\"name\":\"private name\",\"score\":2.5}"
@@ -110,7 +118,7 @@ private val http = OkHttpClient.Builder().addInterceptor { chain ->
         .header("X-Response-ID", if (mode == "busy") responseId else "private identifier")
         .header("X-Trace-ID", "00000000000000000000000000000000")
         .header("traceparent", "00-" + traceId + "-0123456789abcdef-01")
-        .body(if (mode == "broken") brokenBody() else payload.toResponseBody(mediaType)).build()
+        .body(if (mode == "broken" || mode == "accepted") brokenBody() else payload.toResponseBody(mediaType)).build()
 }.build()
 
 private val baseUrl = "https://private.invalid/".toHttpUrl()
@@ -203,6 +211,19 @@ fun main() = runBlocking {
         check(EntriesApi(http, baseUrl, Json).getEntry("unobserved", null).id == 7)
         check(events.isEmpty())
         println("PASS baseline and omitted observer")
+        val keys = listOf("a/b?#%", "x y,+~")
+        check(client.segments("a/b?#%", keys, "z/#%")?.id == 7)
+        check(client.segments("accepted", keys, "z/#%") == null && events.last().status == 202)
+        check(events.size == 4 && events.all { it.path == "/segments/{id}/{keys}/{keys}-{suffix}" })
+        check(client.compound("noth", "ing") == null && events.last().status == 204)
+        events.clear()
+        check(runCatching { client.compound(".", ".") }.exceptionOrNull() is ValioCallException.InvalidRequest)
+        check(events.single().kind == ValioCallCode.REQUEST_VALIDATION_FAILED)
+        events.clear()
+        check(runCatching { client.segments("abc", listOf(".."), "tail") }.exceptionOrNull() is ValioCallException.InvalidRequest)
+        check(events.single().kind == ValioCallCode.REQUEST_VALIDATION_FAILED)
+        events.clear()
+        println("PASS escaped simple arrays, repeated substitutions, compound paths and wildcard statuses")
         check(client.wire("a/b", listOf("private & first", "private+second"), listOf("one", "two"), requestId)?.id == 7)
         check(events.size == 2 && events.first().requestId == requestId && events.last().status == 200)
         check(events.all { it.path == "/wire/{entry-id}" && it.operationId == "wire" })

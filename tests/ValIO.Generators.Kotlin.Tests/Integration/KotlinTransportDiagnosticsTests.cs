@@ -75,7 +75,8 @@ public sealed class KotlinTransportDiagnosticsTests
             .BuildFile(client, "example.api", "example.models", new HashSet<string>(), transportDiagnostics: true);
         var rendered = new KotlinAstRenderer().Render(file);
 
-        rendered.Should().Contain("addPathSegment(\"${id}\")")
+        rendered.Should().Contain("_pathSegment0 = \"${id}\"")
+            .And.Contain("addPathSegment(_pathSegment0)")
             .And.Contain("for (valioItem in tags)")
             .And.Contain("addQueryParameter(\"tag.value\", valioItem.toString())")
             .And.Contain("joinToString(\"|\")")

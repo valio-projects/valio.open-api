@@ -71,14 +71,14 @@ public sealed class JavaTransportDiagnosticsTests
             .BuildSourceFile(client, "example", transportDiagnostics: true);
         var rendered = new JavaAstRenderer().Render(file);
 
-        rendered.Should().Contain("addPathSegment((\"\" + String.valueOf(id)))")
-            .And.Contain("for (var _valioItem : tags)")
-            .And.Contain("addQueryParameter(\"tag.value\", String.valueOf(_valioItem))")
+        rendered.Should().Contain("_pathSegment0 = (\"\" + String.valueOf(id))")
+            .And.Contain("addPathSegment(_pathSegment0)")
+            .And.Contain("for (var _wireItem : tags)")
+            .And.Contain("addQueryParameter(\"tag.value\", String.valueOf(_wireItem))")
             .And.Contain("new java.util.StringJoiner(\"|\")")
             .And.Contain("if ((token != null))")
             .And.Contain("header(\"X-API-Token\", String.valueOf(token))")
-            .And.Contain("if ((response.code() == 204))")
-            .And.Contain("if ((response.code() == 205))")
+            .And.Contain("(response.code() == 204) || (response.code() == 205)")
             .And.Contain("return null;")
             .And.Contain("mapper.readValue(response.body().byteStream(), String.class)");
     }

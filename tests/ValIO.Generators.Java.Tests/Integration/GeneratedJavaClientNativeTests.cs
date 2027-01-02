@@ -90,6 +90,33 @@ public sealed class GeneratedJavaClientNativeTests
     {
         var root = JsonNode.Parse(contract)!;
         var paths = root["paths"]!.AsObject();
+        paths["/segments/{id}/{keys}/{keys}-{suffix}"] = JsonNode.Parse("""
+            { "get": {
+                "operationId": "segments", "tags": ["Entries"],
+                "parameters": [
+                    { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "keys", "in": "path", "required": true, "style": "simple", "explode": true,
+                      "schema": { "type": "array", "items": { "type": "string" } } },
+                    { "name": "suffix", "in": "path", "required": true, "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "2XX": { "description": "Empty" },
+                    "200": { "description": "Entry", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Entry" } } } }
+                }
+            } }
+            """);
+        paths["/compound/{left}{right}"] = JsonNode.Parse("""
+            { "get": {
+                "operationId": "compound", "tags": ["Entries"],
+                "parameters": [
+                    { "name": "left", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "right", "in": "path", "required": true, "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "2XX": { "description": "Entry", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Entry" } } } }
+                }
+            } }
+            """);
         paths["/optional"] = JsonNode.Parse("""
             { "post": {
                 "operationId": "optional", "tags": ["Entries"],

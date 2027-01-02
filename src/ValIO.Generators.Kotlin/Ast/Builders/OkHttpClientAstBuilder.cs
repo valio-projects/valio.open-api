@@ -184,8 +184,12 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
         var successes = op.Responses.Where(r => r.StatusCode.StartsWith('2')).ToArray();
         var successResponse = op.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase) ? null :
             successes.FirstOrDefault(r => r.StatusCode is not ("204" or "205") && r.Type is not null);
-        var bodyless = successes.Where(r => r.StatusCode is "204" or "205" || r.Type is null)
-            .Select(r => int.TryParse(r.StatusCode, out var status) ? status : 0).Where(status => status > 0).ToArray();
+        var range = successes.FirstOrDefault(r => r.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
+        var bodylessRange = range is { Type: null };
+        var codes = successes.Where(r => (r.Type is not null && r.StatusCode is not ("204" or "205")) == bodylessRange)
+            .Select(r => int.TryParse(r.StatusCode, out var status) ? status : 0).Where(status => status is >= 200 and < 300).ToList();
+        if (range?.Type != null) codes.AddRange([204, 205]);
+        var bodyless = codes.Distinct().ToArray();
         TypeNode returnType;
         string? responseModelName = null;
         string? responseModelNameForList = null;
@@ -216,9 +220,9 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
             while (parameters.Any(parameter => parameter.Name.Name == observation)) observation += "_";
         }
         var response = BuildResponse(methodName, responseModelName, responseModelNameForList,
-            isVoidReturn, isBinaryReturn, jsonResponse ? returnType : null, observation, bodyless);
+            isVoidReturn, isBinaryReturn, jsonResponse ? returnType : null, observation, bodyless, bodylessRange);
         if (!isVoidReturn && bodyless.Length > 0) returnType = Nullable(returnType);
-        var body = BuildMethodBody(op, response, observation);
+        var body = BuildMethodBody(op, response, observation, isVoidReturn ? [] : bodyless, isVoidReturn || bodylessRange);
 
         return new KotlinFunctionDeclarationNode(
             new IdentifierNode(methodName),
@@ -251,8 +255,11 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
     /// <param name="op">The source operation.</param>
     /// <param name="response">The validated response reader inside the resource scope.</param>
     /// <param name="observation">The optional local observation binding.</param>
+    /// <param name="exceptions">Exact statuses with a body policy different from the default.</param>
+    /// <param name="bodylessRange">Whether the native callback should skip reading the body by default.</param>
     /// <returns>The coroutine context expression with its nested response lambda.</returns>
-    private KotlinTrailingLambdaCallNode BuildMethodBody(IrOperation op, BlockNode response, string? observation)
+    private KotlinTrailingLambdaCallNode BuildMethodBody(IrOperation op, BlockNode response, string? observation,
+        int[] exceptions, bool bodylessRange)
     {
         var urlBuilder = Ref("urlBuilder");
         var statements = new List<StatementNode>();
@@ -261,14 +268,6 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
             var argument = Ref(ParameterName(parameter));
             if (typeMapper.MapType(parameter.Type) is NullableTypeNode)
                 statements.Add(Statement(Call(Ref("requireNotNull"), argument)));
-            if (Unwrap(parameter.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String } &&
-                op.Path.Split('/').Contains("{" + parameter.OriginalName + "}", StringComparer.Ordinal))
-            {
-                var invalid = new BinaryExpressionNode(new BinaryExpressionNode(argument, BinaryOperator.Equal, Text(".")),
-                    BinaryOperator.LogicalOr, new BinaryExpressionNode(argument, BinaryOperator.Equal, Text("..")));
-                statements.Add(new IfStatementNode(invalid, new BlockNode([new ThrowStatementNode(
-                    Call(Ref("IllegalArgumentException"), Text("Invalid path segment.")))])));
-            }
         }
         if (op.RequestBody is { IsRequired: true, IsJson: false } requiredBody &&
             typeMapper.MapType(requiredBody.Type) is NullableTypeNode &&
@@ -277,11 +276,41 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
         if (observation is not null)
             statements.Add(DiagnosticPhase(observation, "REQUEST_SERIALIZATION"));
         statements.Add(Let("urlBuilder", Call(Member(Ref("baseUrl"), "newBuilder"))));
+        foreach (var path in op.PathParameters.Where(p => Unwrap(p.Type) is IrArrayType))
+        {
+            var name = ParameterName(path);
+            var separator = path.Explode == true && PathPrefix(path) is { Length: > 0 } prefix ? prefix : ",";
+            var join = new KotlinTrailingLambdaCallNode(Call(Member(Ref(name), "joinToString"), Text(separator)),
+                new BlockNode([Statement(EncodePathItem(Ref("valioItem")))]), new IdentifierNode("valioItem"));
+            statements.Add(Let("_encodedPath_" + name, join));
+        }
+        var index = 0;
         foreach (var segment in op.Path.TrimStart('/').Split('/'))
         {
-            var value = OpenApiPathExpressionBuilder.Build(new IrOperation(op) { Path = segment },
-                parameter => Ref(ParameterName(parameter)));
-            statements.Add(Statement(Call(Member(urlBuilder, "addPathSegment"), value)));
+            var parameters = op.PathParameters.Where(p => segment.Contains("{" + p.OriginalName + "}", StringComparison.Ordinal)).ToArray();
+            var encoded = parameters.Any(p => Unwrap(p.Type) is IrArrayType || p.Style is IrParameterStyle.Label or IrParameterStyle.Matrix);
+            ExpressionNode value = OpenApiPathExpressionBuilder.Build(new IrOperation(op) { Path = segment }, parameter =>
+            {
+                var name = ParameterName(parameter);
+                ExpressionNode item = Unwrap(parameter.Type) is IrArrayType ? Ref("_encodedPath_" + name) :
+                    encoded ? EncodePathItem(Ref(name)) : Ref(name);
+                return PathPrefix(parameter) is { Length: > 0 } prefix ?
+                    new BinaryExpressionNode(Text(prefix), BinaryOperator.Add, item) : item;
+            });
+            if (encoded || parameters.Any(p => Unwrap(p.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String }))
+            {
+                var part = Ref($"_pathSegment{index++}");
+                statements.Add(Let(part.Identifier.Name, value));
+                var dot = new BinaryExpressionNode(new BinaryExpressionNode(part, BinaryOperator.Equal, Text(".")),
+                    BinaryOperator.LogicalOr, new BinaryExpressionNode(part, BinaryOperator.Equal, Text("..")));
+                var rejected = new List<StatementNode>();
+                if (observation != null) rejected.Add(DiagnosticPhase(observation, "REQUEST_VALIDATION"));
+                rejected.Add(new ThrowStatementNode(Call(Ref("IllegalArgumentException"), Text("Invalid path segment."))));
+                statements.Add(new IfStatementNode(new BinaryExpressionNode(Call(Member(part, "isEmpty")), BinaryOperator.LogicalOr, dot),
+                    new BlockNode(rejected)));
+                value = part;
+            }
+            statements.Add(Statement(Call(Member(urlBuilder, encoded ? "addEncodedPathSegment" : "addPathSegment"), value)));
         }
 
         foreach (var parameter in op.QueryParameters)
@@ -355,9 +384,15 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
 
         if (observation is not null)
             statements.Add(DiagnosticPhase(observation, "TRANSPORT"));
-        var execute = observation is null
-            ? Call(Ref(KotlinCancellableCallAstBuilder.MethodName), Ref("request"))
-            : Call(Ref(KotlinCancellableCallAstBuilder.MethodName), Ref("request"), Ref(observation));
+        var arguments = new List<ExpressionNode> { Ref("request") };
+        if (observation is not null) arguments.Add(Ref(observation));
+        if (bodylessRange || exceptions.Any(code => code is not (204 or 205)))
+        {
+            arguments.Add(exceptions.Length == 0 ? Call(Ref("emptySet")) :
+                Call(Ref("setOf"), [.. exceptions.Select(code => new LiteralExpressionNode(code, LiteralKind.Number))]));
+            arguments.Add(new LiteralExpressionNode(bodylessRange, LiteralKind.Boolean));
+        }
+        var execute = new CallExpressionNode(Ref(KotlinCancellableCallAstBuilder.MethodName), arguments);
         var use = new KotlinTrailingLambdaCallNode(Call(Member(execute, "use")), response, new("response"));
         statements.Add(Statement(use));
         var run = new KotlinTrailingLambdaCallNode(Call(Ref("withContext"), Member(Ref("Dispatchers"), "IO")),
@@ -369,6 +404,27 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
         return new KotlinTrailingLambdaCallNode(observe, new BlockNode([Statement(run)]), new IdentifierNode(observation));
     }
 
+    /// <summary>Escapes an individual path value before inserting OpenAPI collection delimiters.</summary>
+    /// <param name="value">One scalar or array element from the caller.</param>
+    /// <returns>The percent-encoded value with RFC 3986 space and unreserved character handling.</returns>
+    private static CallExpressionNode EncodePathItem(ExpressionNode value)
+    {
+        var encoded = Call(Member(Ref("java.net.URLEncoder"), "encode"), Call(Member(value, "toString")), Text("UTF-8"));
+        encoded = Call(Member(encoded, "replace"), Text("+"), Text("%20"));
+        encoded = Call(Member(encoded, "replace"), Text("%7E"), Text("~"));
+        return Call(Member(encoded, "replace"), Text("*"), Text("%2A"));
+    }
+
+    /// <summary>Gets the wire prefix for a scalar or the first element in a path collection.</summary>
+    /// <param name="parameter">The declared path parameter.</param>
+    /// <returns>The label or matrix prefix, or an empty string for simple style.</returns>
+    private static string PathPrefix(IrParameter parameter) => parameter.Style switch
+    {
+        IrParameterStyle.Label => ".",
+        IrParameterStyle.Matrix => ";" + Uri.EscapeDataString(parameter.OriginalName) + "=",
+        _ => ""
+    };
+
     /// <summary>Checks the response and turns the received payload into the declared value.</summary>
     /// <param name="operation">The method identifier used instead of the server-provided reason phrase.</param>
     /// <param name="model">The direct response model, if present.</param>
@@ -377,10 +433,11 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
     /// <param name="isBinaryReturn">Whether the caller receives raw bytes.</param>
     /// <param name="jsonType">The declared JSON type for scalar, nullable and generic responses.</param>
     /// <param name="observation">The optional local observation binding.</param>
-    /// <param name="bodyless">Explicit success statuses with no representation.</param>
+    /// <param name="bodyless">Exact status codes that differ from the default success body policy.</param>
+    /// <param name="bodylessRange">Whether all successful statuses except the listed ones are bodyless.</param>
     /// <returns>The statements and result inside the resource scope.</returns>
     private static BlockNode BuildResponse(string operation, string? model, string? listModel, bool isVoidReturn,
-        bool isBinaryReturn, TypeNode? jsonType, string? observation, IReadOnlyList<int> bodyless)
+        bool isBinaryReturn, TypeNode? jsonType, string? observation, int[] bodyless, bool bodylessRange)
     {
         var response = Ref("response");
         var failure = new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "isSuccessful"));
@@ -441,11 +498,12 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
                 ]));
             }
         }
-        if (!isVoidReturn && bodyless.Count > 0)
+        if (!isVoidReturn && bodyless.Length > 0)
         {
             var noBody = bodyless.Select(status => (ExpressionNode)new BinaryExpressionNode(Member(response, "code"),
-                BinaryOperator.Equal, new LiteralExpressionNode(status, LiteralKind.Number)))
-                .Aggregate((left, right) => new BinaryExpressionNode(left, BinaryOperator.LogicalOr, right));
+                bodylessRange ? BinaryOperator.NotEqual : BinaryOperator.Equal, new LiteralExpressionNode(status, LiteralKind.Number)))
+                .Aggregate((left, right) => new BinaryExpressionNode(left,
+                    bodylessRange ? BinaryOperator.LogicalAnd : BinaryOperator.LogicalOr, right));
             return new BlockNode([.. statements.Take(payloadStart), new IfStatementNode(noBody,
                 new BlockNode([Statement(Null())]), new BlockNode(statements.Skip(payloadStart).ToArray()))]);
         }

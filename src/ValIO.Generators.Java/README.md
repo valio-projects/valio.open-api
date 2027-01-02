@@ -32,9 +32,12 @@ exception locally with `getCause()`. The cause may contain private input and sho
 
 Success bodies are decoded with their actual generic collection types; non-2xx responses throw
 `IOException`. Optional query/header values are omitted when null and source wire names are preserved.
-Each path argument stays in its own encoded segment. Form-style query arrays repeat their name by
-default. Non-exploded arrays use their declared delimiter. HEAD and bodyless successes skip decoding.
-A declared bodyless alternative to a typed success returns `null`.
+Each path argument stays inside the declared segment. For a simple path array, the client escapes
+each value before joining them with commas. A value containing `a/b,c` becomes `a%2Fb%2Cc`.
+Empty segments and dot segments produced by substitutions fail before dispatch.
+Form-style query arrays repeat their name by default. Non-exploded arrays use their declared delimiter.
+HEAD and bodyless successes skip decoding. A declared bodyless alternative to a typed success returns
+`null`. Exact response statuses take precedence over a bodyless `2XX` range.
 The application owns temporal Jackson modules and enum wire codecs; compiling model declarations does
 not prove those runtime conversions. Arbitrary composition fields still use `Object` and do not enforce
 exact `oneOf` matching.

@@ -83,6 +83,14 @@ public final class JavaDiagnosticsConsumer {
         var http = new OkHttpClient.Builder().addInterceptor(chain -> {
             var request = chain.request();
             String mode = request.url().pathSegments().getLast();
+            if (request.url().encodedPath().startsWith("/segments/")) {
+                boolean empty = request.url().pathSegments().get(1).equals("accepted");
+                var part = "a%2Fb%3F%23%25,x%20y%2C%2B~";
+                var id = empty ? "accepted" : "a%2Fb%3F%23%25";
+                check(request.url().encodedPath().equals("/segments/" + id + "/" + part + "/" + part + "-z%2F%23%25"));
+                check(request.url().query() == null && request.url().fragment() == null);
+                mode = empty ? "accepted" : "segments";
+            }
             if (mode.equals("a/b")) {
                 check(request.url().encodedPath().equalsIgnoreCase("/wire/a%2Fb"));
                 check(request.url().queryParameterValues("tag.value").equals(List.of("private & first", "private+second")));
@@ -104,7 +112,7 @@ public final class JavaDiagnosticsConsumer {
                 throw new IOException("private cancellation");
             }
             String payload = switch (mode) {
-                case "nothing", "reset", "optional", "nullable" -> "";
+                case "nothing", "reset", "optional", "nullable", "accepted" -> "";
                 case "syntax" -> "private invalid JSON";
                 case "shape" -> "[]";
                 case "missing" -> "null";
@@ -115,6 +123,7 @@ public final class JavaDiagnosticsConsumer {
             int status = switch (mode) {
                 case "nothing", "optional", "nullable" -> 204;
                 case "reset" -> 205;
+                case "accepted" -> 202;
                 case "busy" -> 429;
                 default -> 200;
             };
@@ -125,7 +134,7 @@ public final class JavaDiagnosticsConsumer {
                 .header("traceparent", "00-" + TRACE + "-0123456789abcdef-01")
                 .header("Date", "Sun, 06 Nov 1994 08:49:37 GMT")
                 .header("Retry-After", busy ? "Sun, 06 Nov 1994 08:50:07 GMT" : "private delay")
-                .body(mode.equals("interrupted") ? interruptedBody() :
+                .body(mode.equals("interrupted") || mode.equals("accepted") ? interruptedBody() :
                     ResponseBody.create(payload, MediaType.get("application/json"))).build();
         }).build();
         var url = HttpUrl.get("https://private.invalid/");
@@ -150,6 +159,16 @@ public final class JavaDiagnosticsConsumer {
         client.optional(null);
         client.nullable(null);
         check(events.size() == 10 && events.getLast().status() == 204);
+        events.clear();
+        var keys = List.of("a/b?#%", "x y,+~");
+        check(client.segments("a/b?#%", keys, "z/#%").id() == 7);
+        check(client.segments("accepted", keys, "z/#%") == null && events.getLast().status() == 202);
+        check(events.size() == 4 && events.getLast().path().equals("/segments/{id}/{keys}/{keys}-{suffix}"));
+        check(client.compound("noth", "ing") == null && events.getLast().status() == 204);
+        check(failure(() -> client.compound(".", "."), "request-validation", "request_validation_failed", 1)
+            instanceof ValioCallException.InvalidRequest);
+        check(failure(() -> client.segments("abc", List.of(".."), "tail"), "request-validation", "request_validation_failed", 1)
+            instanceof ValioCallException.InvalidRequest);
         var encodeFailure = new IllegalStateException("private encoder configuration");
         var invalidWriter = new ObjectMapper() {
             @Override public byte[] writeValueAsBytes(Object value) { throw encodeFailure; }

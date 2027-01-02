@@ -6,27 +6,42 @@ using ValIO.Generators.Java.Ast.Visitors;
 
 namespace ValIO.Generators.Java.Ast.Nodes;
 
-/// <summary>
-/// Java class declaration. Поддерживает <c>final</c>, <c>abstract</c>, поля, конструктор и методы.
-/// </summary>
+/// <summary>Represents a Java class with explicit fields, constructor and members in declaration order.</summary>
 public sealed class JavaClassDeclarationNode : TypeDeclarationNode
 {
+    /// <summary>Determines whether derived classes are prohibited.</summary>
+    /// <value>True when the renderer should emit <c>final</c>.</value>
     public bool IsFinal { get; }
+    /// <summary>Determines whether this class can be instantiated directly.</summary>
+    /// <value>True when the renderer should emit <c>abstract</c>.</value>
     public bool IsAbstract { get; }
+    /// <summary>Lists the interfaces implemented by this class.</summary>
+    /// <value>The Java interface names in declaration order.</value>
     public IReadOnlyList<string> Implements { get; }
+    /// <summary>Identifies the class explicitly extended by this declaration.</summary>
+    /// <value>The Java superclass name or null for implicit inheritance.</value>
     public string? Extends { get; }
 
-    /// <summary>
-    /// Поля класса (final поля). Конструктор должен присваивать их.
-    /// </summary>
+    /// <summary>Lists instance fields emitted before the constructor.</summary>
+    /// <value>The ordered field declarations.</value>
     public IReadOnlyList<PropertyDeclarationNode> Fields { get; }
 
-    /// <summary>
-    /// Конструктор класса (опциональный). Тело и параметры берутся из <see cref="MethodDeclarationNode"/>.
-    /// Имя конструктора должно совпадать с именем класса (рендерер игнорирует <see cref="MethodDeclarationNode.Name"/>).
-    /// </summary>
+    /// <summary>Provides the constructor parameters and body. The renderer uses the enclosing class name.</summary>
+    /// <value>The constructor declaration or null to leave construction implicit.</value>
     public MethodDeclarationNode? Constructor { get; }
 
+    /// <summary>Creates a public Java class with immutable snapshots of the supplied collections.</summary>
+    /// <param name="name">The class identifier used for the declaration and constructor.</param>
+    /// <param name="isFinal">Whether to prevent subclassing.</param>
+    /// <param name="isAbstract">Whether to prevent direct instantiation.</param>
+    /// <param name="extends">The optional superclass name.</param>
+    /// <param name="implements">The implemented interface names.</param>
+    /// <param name="fields">The instance field declarations.</param>
+    /// <param name="constructor">The optional constructor parameters and body.</param>
+    /// <param name="members">The remaining class members.</param>
+    /// <param name="documentation">The class documentation.</param>
+    /// <param name="attributes">The class annotations.</param>
+    /// <param name="metadata">The generator metadata attached to this node.</param>
     public JavaClassDeclarationNode(
         IdentifierNode name,
         bool isFinal = true,
@@ -49,6 +64,7 @@ public sealed class JavaClassDeclarationNode : TypeDeclarationNode
         Constructor = constructor;
     }
 
+    /// <inheritdoc/>
     public override IReadOnlyList<AstNode> Children
     {
         get
@@ -63,6 +79,8 @@ public sealed class JavaClassDeclarationNode : TypeDeclarationNode
         }
     }
 
+    /// <inheritdoc/>
+    /// <exception cref="NotSupportedException">The visitor does not implement the Java-specific visitor interface.</exception>
     public override TResult Accept<TResult>(IAstVisitor<TResult> visitor)
     {
         if (visitor is IJavaAstVisitor<TResult> javaVisitor)
@@ -70,6 +88,7 @@ public sealed class JavaClassDeclarationNode : TypeDeclarationNode
         throw new NotSupportedException($"Visitor must implement IJavaAstVisitor<TResult> to visit {nameof(JavaClassDeclarationNode)}.");
     }
 
+    /// <inheritdoc/>
     public override AstNode Clone() => new JavaClassDeclarationNode(
         (IdentifierNode)Name.Clone(),
         IsFinal,

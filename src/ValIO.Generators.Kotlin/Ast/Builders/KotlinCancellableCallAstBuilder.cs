@@ -69,6 +69,9 @@ internal static class KotlinCancellableCallAstBuilder
         var suspend = new CallExpressionNode(Id("suspendCancellableCoroutine"), [start], genericTypeArgument: Type("Response"));
         var parameters = new List<KotlinParameterNode> { Parameter("request", Type("Request")) };
         if (transportDiagnostics) parameters.Add(Parameter("observation", Type("ValioCallObservation", nullable: true)));
+        parameters.Add(new KotlinParameterNode(new IdentifierNode("bodyExceptions"),
+            new NullableTypeNode(Generic("Set", Type("Int"))), "null"));
+        parameters.Add(new KotlinParameterNode(new IdentifierNode("bodylessRange"), Type("Boolean"), "false"));
         return new KotlinFunctionDeclarationNode(new IdentifierNode(MethodName), parameters, Type("Response"),
             isSuspend: true, visibility: "private", structuredBody: new BlockNode([new ReturnStatementNode(suspend)]),
             documentation: new CommentNode("Suspends through response-body reading, cancels the native Call with its coroutine, and closes undelivered responses.", CommentKind.MultiLine));
@@ -89,6 +92,11 @@ internal static class KotlinCancellableCallAstBuilder
         foreach (var code in new[] { 204, 205 })
             skip = new BinaryExpressionNode(skip, BinaryOperator.LogicalOr,
                 new BinaryExpressionNode(status, BinaryOperator.Equal, Number(code)));
+        var exceptions = Id("bodyExceptions");
+        var contract = new BinaryExpressionNode(new BinaryExpressionNode(exceptions, BinaryOperator.NotEqual, Null()),
+            BinaryOperator.LogicalAnd, new BinaryExpressionNode(Call(exceptions, "contains", status),
+                BinaryOperator.NotEqual, Id("bodylessRange")));
+        skip = new BinaryExpressionNode(skip, BinaryOperator.LogicalOr, contract);
         return new ConditionalExpressionNode(skip, Null(), new MemberAccessExpressionNode(response, new IdentifierNode("body")));
     }
 
