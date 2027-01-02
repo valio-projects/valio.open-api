@@ -122,7 +122,7 @@ let private uid (value: string) =
     | _ -> None
 
 let private tracePattern = Regex(@"\A[0-9a-fA-F]{32}\z")
-let private traceParentPattern = Regex(@"\A[0-9a-fA-F]{2}-([0-9a-fA-F]{32})-[0-9a-fA-F]{16}-[0-9a-fA-F]{2}\z")
+let private traceParentPattern = Regex(@"\A(?![Ff]{2})[0-9a-fA-F]{2}-([0-9a-fA-F]{32})-(?!0{16})[0-9a-fA-F]{16}-[0-9a-fA-F]{2}\z")
 
 let private traceId (value: string) =
     if value.Length = 32 && tracePattern.IsMatch(value) && value <> String('0', 32) then Some value else None

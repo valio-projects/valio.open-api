@@ -81,7 +81,7 @@ public sealed partial class RestSharpClientAstBuilder(INamingConverter namingCon
         var localNames = new HashSet<string>(StringComparer.Ordinal)
         {
             "client", "cancellationToken", "req", "response", "__valioOptions", "__valioCall",
-            "isNull", "box", "string", "ignore", "int", "not", "raise", "task", "__valioItem", "__valioDecoded",
+            "isNull", "box", "string", "ignore", "int", "not", "raise", "task", "__valioItem", "__valioDecoded", "__valioPath", "__valioLabel",
         };
         if (op.RequestBody is not null)
             localNames.Add("body");
@@ -205,7 +205,7 @@ public sealed partial class RestSharpClientAstBuilder(INamingConverter namingCon
         var cancellation = Ref("cancellationToken");
         var verifyCancellation = new ExpressionStatementNode(Call(Member(cancellation, "ThrowIfCancellationRequested")));
         var request = Ref("req");
-        var route = Call(Ref("RestRequest"), BuildPath(op, bindings), Member(Ref("Method"), ToMethodCase(op.HttpMethod)));
+        var path = BuildPath(op, bindings);
         var statements = new List<StatementNode>
         {
             verifyCancellation,
@@ -222,6 +222,17 @@ public sealed partial class RestSharpClientAstBuilder(INamingConverter namingCon
 
         if (diagnosticsModule is not null)
             statements.Add(Observe("Serializing"));
+        if (op.PathParameters.Count > 0)
+        {
+            // Validate the completed segment. Two adjacent placeholders can form a dot segment together.
+            statements.Add(new VariableDeclarationStatementNode(new("__valioPath"), initializer: path));
+            path = Ref("__valioPath");
+            var invalid = Call(Ref("System.Text.RegularExpressions.Regex.IsMatch"), path,
+                Text(@"(?:^|/)(?:[.]|%2[eE]){1,2}(?:/|$)"));
+            statements.Add(RejectIf(invalid, Call(Ref("System.ArgumentException"),
+                Text($"{methodName} cannot send a path with a dot segment."))));
+        }
+        var route = Call(Ref("RestRequest"), path, Member(Ref("Method"), ToMethodCase(op.HttpMethod)));
         statements.Add(new VariableDeclarationStatementNode(new("req"), initializer: route));
         foreach (var parameter in op.QueryParameters)
             statements.Add(BindParameter(parameter, bindings[parameter], query: true));

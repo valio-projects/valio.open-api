@@ -24,6 +24,25 @@ public class FSharpAstRendererDirectTests
 
     private static SimpleTypeNode Simple(string n) => new(new IdentifierNode(n));
 
+    /// <summary>Keeps constructors and infix expressions inside one argument of a curried call.</summary>
+    [Test]
+    public void ApplicationGroupsNestedDotNetCallsAndOperators()
+    {
+        var fail = new IdentifierExpressionNode(new IdentifierNode("raise"));
+        var constructor = new IdentifierExpressionNode(new IdentifierNode("System.ArgumentException"));
+        var error = new CallExpressionNode(constructor, [new LiteralExpressionNode("ambiguous", LiteralKind.String)]);
+        var current = new IdentifierExpressionNode(new IdentifierNode("n"));
+        var total = new BinaryExpressionNode(current, BinaryOperator.Add, new LiteralExpressionNode(2, LiteralKind.Number));
+        var convert = new IdentifierExpressionNode(new IdentifierNode("string"));
+
+        _renderer.VisitFSharpApplication(new FSharpApplicationNode(fail, error))
+            .Should().Be("raise (System.ArgumentException(\"ambiguous\"))");
+        _renderer.VisitFSharpApplication(new FSharpApplicationNode(convert, total))
+            .Should().Be("string (n + 2)");
+        _renderer.VisitFSharpApplication(new FSharpApplicationNode(convert, current))
+            .Should().Be("string n");
+    }
+
     [Test]
     public void SimpleType_RendersBareName()
     {

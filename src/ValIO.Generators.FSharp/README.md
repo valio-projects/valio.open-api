@@ -167,3 +167,12 @@ responses and multipart/form serialization still require separate generator work
 
 Layout: `*GeneratorPlugin.cs`, `Steps/`, `Ast/`, `Options/`.
 See the [Developer Guide](../../docs/DEVELOPER_GUIDE.md).
+
+### RestSharp path and trace boundaries
+
+The generated client checks the assembled route before dispatch. It rejects standalone
+`.` and `..` path segments. `System.Uri` decodes `%2E`, so a dot inside an exploded
+label array item would silently split the item. These inputs produce an `ArgumentException`
+before transport, classified as `request_serialization_failed` when observation is enabled.
+Dots in ordinary strings such as `book.1` and non-exploded arrays are still valid.
+Trace correlation ignores a `traceparent` with version `ff` or an all-zero trace or parent ID.

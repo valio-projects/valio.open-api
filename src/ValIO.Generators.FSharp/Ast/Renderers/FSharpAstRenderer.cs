@@ -325,7 +325,8 @@ public sealed class FSharpAstRenderer : FSharpAstVisitorBase<string>, IFSharpAst
     public override string VisitFSharpApplication(FSharpApplicationNode node)
     {
         var argument = Visit(node.Argument);
-        return node.Argument is FSharpApplicationNode
+        // An ungrouped method or constructor call binds to the outer function in curried syntax.
+        return node.Argument is FSharpApplicationNode or CallExpressionNode { IsLambda: false } or BinaryExpressionNode
             ? $"{Visit(node.Function)} ({argument})"
             : $"{Visit(node.Function)} {argument}";
     }

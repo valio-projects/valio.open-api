@@ -110,7 +110,19 @@ public sealed partial class RestSharpClientAstBuilder
     private ExpressionNode JoinValues(ExpressionNode values, IrArrayType array, string delimiter, bool escape)
     {
         var item = Ref("__valioItem");
-        var mapper = new CallExpressionNode(item, isLambda: true, lambdaBody: Scalar(item, array.ElementType, escape));
+        ExpressionNode element = Scalar(item, array.ElementType, escape);
+        if (delimiter == ".")
+        {
+            // System.Uri canonicalizes %2E to a literal dot. A value containing this delimiter would
+            // be indistinguishable from two elements after RestSharp constructs its request URI.
+            var label = Ref("__valioLabel");
+            var checkedLabel = new ConditionalExpressionNode(Call(Member(label, "Contains"), Text(".")),
+                Apply("raise", Call(Ref("System.ArgumentException"),
+                    Text("RestSharp cannot preserve a dot inside an exploded label array element."))), label);
+            element = new BinaryExpressionNode(element, BinaryOperator.Pipe,
+                new CallExpressionNode(label, isLambda: true, lambdaBody: checkedLabel));
+        }
+        var mapper = new CallExpressionNode(item, isLambda: true, lambdaBody: element);
         var formatted = new BinaryExpressionNode(values, BinaryOperator.Pipe, Apply("List.map", mapper));
         return Call(Ref("System.String.Join"), Text(delimiter), formatted);
     }

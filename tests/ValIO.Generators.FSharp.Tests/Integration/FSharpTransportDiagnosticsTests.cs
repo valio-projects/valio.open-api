@@ -305,7 +305,13 @@ public sealed class FSharpTransportDiagnosticsTests
                         response.Content <- new StringContent(content, Encoding.UTF8, "application/json")
                         response.Headers.TryAddWithoutValidation("X-Response-ID", responseId) |> ignore
                         response.Headers.TryAddWithoutValidation("X-Trace-ID", "private-trace") |> ignore
-                        response.Headers.TryAddWithoutValidation("TraceParent", "00-" + traceId + "-0987654321432143-01") |> ignore
+                        let parent =
+                            match route with
+                            | "/entries/invalid-version" -> "ff-" + traceId + "-0987654321432143-01"
+                            | "/entries/empty-parent" -> "00-" + traceId + "-0000000000000000-01"
+                            | "/entries/empty-trace" -> "00-" + String('0', 32) + "-0987654321432143-01"
+                            | _ -> "00-" + traceId + "-0987654321432143-01"
+                        response.Headers.TryAddWithoutValidation("TraceParent", parent) |> ignore
                         response.Headers.TryAddWithoutValidation("Retry-After", "7") |> ignore
                         return response } }
             use http = new HttpClient(handler)
@@ -323,6 +329,11 @@ public sealed class FSharpTransportDiagnosticsTests
             check (received.Status = Some 200 && received.ResponseId = Some responseId && received.TraceId = Some traceId) "Response correlation was lost."
             check (received.OperationId = "getEntry" && received.Method = "GET" && received.Path = "/entries/{req}") "Expected operation template metadata."
             check (not ((string received).Contains("private-"))) "Diagnostic includes request or response data."
+
+            for route in ["invalid-version"; "empty-parent"; "empty-trace"] do
+                events.Clear()
+                get route None |> awaitResult |> ignore
+                check (events.Count = 2 && events[1].TraceId.IsNone) "An invalid traceparent supplied a false correlation."
 
             use gatewayHttp = new HttpClient(handler, false)
             gatewayHttp.BaseAddress <- Uri("https://native.invalid/gateway/")
@@ -356,6 +367,17 @@ public sealed class FSharpTransportDiagnosticsTests
                     check (events[events.Count - 1] = diagnostic) "The observer and exception reported different diagnostics."
                     check (not (error.ToString().Contains("private-")) && not ((string diagnostic).Contains("private-"))) "Diagnostic includes native error text."
                     error
+
+            let beforeAmbiguous = sent
+            for key, labels in [("raw", ["a.b"; "c"]); (".", ["a"]); ("..", ["a"])] do
+                let refused = failure "request-serialization" "request_serialization_failed" None (fun () ->
+                    inspectWireWithDiagnostics options gateway key ["item"] codes labels
+                        None None None None None None CancellationToken.None |> awaitResult)
+                check (refused.InnerException :? ArgumentException) "Expected a typed route error before calling RestSharp."
+                check (events.Count = 1 && sent = beforeAmbiguous) "An ambiguous route reached the transport."
+            inspectWire gateway "a.b" ["x.y"] codes ["%2E"; "z"]
+                None None None None None None CancellationToken.None |> awaitResult
+            check (wireUri.Contains("/a.b/x.y/a.b/") && wireUri.Contains("/.%252E.z/")) "A valid dotted parameter changed shape."
 
             let mixed key : Entry option = readMixedWithDiagnostics options client key CancellationToken.None |> awaitResult
             for path, code in ["accepted", 202; "no-content", 204; "reset", 205] do

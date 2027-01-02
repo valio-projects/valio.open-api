@@ -42,6 +42,9 @@ public sealed class FSharpHttpParameterTests
             .Should().Be(4);
         var source = new FSharpAstRenderer().Render(file);
         source.Should().Contain("(body: Entry option)")
+            .And.Contain("let __valioPath = ")
+            .And.Contain("Regex.IsMatch(__valioPath, ")
+            .And.Contain("RestRequest(__valioPath, ")
             .And.Contain("match body with")
             .And.Contain("req.AddJsonBody(v)")
             .And.Contain("for __valioItem in v do")
