@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\ValIO.Core\ValIO.Core.csproj" />
+    <EmbeddedResource Include="RuntimeSources/ValioDiagnostics.fs" LogicalName="ValIO.FSharp.ValioDiagnostics.fs" />
   </ItemGroup>
 
   <ItemGroup>

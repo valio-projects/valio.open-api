@@ -18,19 +18,30 @@ namespace ValIO.Generators.FSharp.Ast.Builders;
 /// </summary>
 /// <param name="namingConverter">The operation identifier converter.</param>
 /// <param name="typeMapper">The F# type mapper.</param>
-public sealed class RestSharpClientAstBuilder(INamingConverter namingConverter, FSharpIrTypeMapper typeMapper)
+public sealed partial class RestSharpClientAstBuilder(INamingConverter namingConverter, FSharpIrTypeMapper typeMapper)
 {
+    /// <summary>Identifies enum references whose generated union cases expose their original wire literals.</summary>
+    /// <value>The enum type names in this document.</value>
+    internal IReadOnlySet<string> EnumNames { get; init; } = new HashSet<string>(StringComparer.Ordinal);
 
     /// <summary>Builds asynchronous functions using the caller-owned RestClient pipeline.</summary>
     /// <param name="client">The operations grouped into the generated API module.</param>
     /// <param name="moduleName">The fully qualified output module.</param>
     /// <returns>A client module with explicit model imports and cancellation-aware operations.</returns>
-    public FSharpFileNode BuildFile(IrClient client, string moduleName)
+    public FSharpFileNode BuildFile(IrClient client, string moduleName) => BuildFile(client, moduleName, null);
+
+    /// <summary>Builds operations and optionally instruments their request and response boundaries.</summary>
+    /// <param name="client">The operations grouped into the generated API module.</param>
+    /// <param name="moduleName">The fully qualified output module.</param>
+    /// <param name="diagnosticsModule">The generated runtime module, or null when diagnostics are disabled.</param>
+    /// <returns>A client module with a companion function per operation when diagnostics are enabled.</returns>
+    public FSharpFileNode BuildFile(IrClient client, string moduleName, string? diagnosticsModule)
     {
         var functions = new List<DeclarationNode>(client.Operations.Count);
+        var boundNames = client.Operations.Select(operation => OperationName(operation)).ToHashSet(StringComparer.Ordinal);
         foreach (var op in client.Operations)
         {
-            functions.Add(BuildFunction(op));
+            functions.AddRange(BuildFunctions(op, boundNames, diagnosticsModule));
         }
 
         var apiNamespaceEnd = moduleName.LastIndexOf(".Api.", StringComparison.Ordinal);
@@ -47,40 +58,51 @@ public sealed class RestSharpClientAstBuilder(INamingConverter namingConverter, 
             opens: opens);
     }
 
-    /// <summary>Builds a task-returning operation with a cancellation token for the actual HTTP request.</summary>
+    /// <summary>Builds the standard operation and an optional overload-style companion accepting call options.</summary>
     /// <param name="op">The operation to generate.</param>
-    /// <returns>The F# function declaration.</returns>
-    private FSharpFunctionNode BuildFunction(IrOperation op)
+    /// <param name="boundNames">The public operation and companion names reserved in the same module.</param>
+    /// <param name="diagnosticsModule">The generated runtime module, or null when diagnostics are disabled.</param>
+    /// <returns>The executable F# declarations in dependency order.</returns>
+    private IEnumerable<FSharpFunctionNode> BuildFunctions(IrOperation op, HashSet<string> boundNames, string? diagnosticsModule)
     {
-        var methodName = FSharpReservedNames.Avoid(namingConverter.ToCamelCase(op.MethodName));
+        var methodName = OperationName(op);
         var parameters = new List<FSharpFunctionNode.Parameter>
         {
             // First parameter is always the RestSharp client instance.
             new("client", new SimpleTypeNode(new IdentifierNode("RestClient"))),
         };
+        var localNames = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "client", "cancellationToken", "req", "response", "__valioOptions", "__valioCall",
+            "isNull", "box", "string", "ignore", "int", "not", "raise", "task", "__valioItem",
+        };
+        if (op.RequestBody is not null)
+            localNames.Add("body");
+        var bindings = new Dictionary<IrParameter, string>(ReferenceEqualityComparer.Instance);
 
         foreach (var p in op.PathParameters)
         {
-            parameters.Add(new FSharpFunctionNode.Parameter(
-                FSharpReservedNames.Avoid(namingConverter.ToCamelCase(p.Name)),
-                typeMapper.MapType(p.Type)));
+            var name = BindName(p, localNames);
+            bindings.Add(p, name);
+            parameters.Add(new FSharpFunctionNode.Parameter(name, typeMapper.MapType(p.Type)));
         }
 
         if (op.RequestBody != null)
         {
-            parameters.Add(new FSharpFunctionNode.Parameter(
-                "body",
-                typeMapper.MapType(op.RequestBody.Type)));
+            var bodyType = typeMapper.MapType(op.RequestBody.Type);
+            if (!op.RequestBody.IsRequired && bodyType is not NullableTypeNode)
+                bodyType = new NullableTypeNode(bodyType);
+            parameters.Add(new FSharpFunctionNode.Parameter("body", bodyType));
         }
 
         foreach (var p in op.QueryParameters.Concat(op.HeaderParameters))
         {
+            var name = BindName(p, localNames);
+            bindings.Add(p, name);
             var mapped = typeMapper.MapType(p.Type);
             if (!p.IsRequired && mapped is not NullableTypeNode)
                 mapped = new NullableTypeNode(mapped);
-            parameters.Add(new FSharpFunctionNode.Parameter(
-                FSharpReservedNames.Avoid(namingConverter.ToCamelCase(p.Name)),
-                mapped));
+            parameters.Add(new FSharpFunctionNode.Parameter(name, mapped));
         }
 
         parameters.Add(new FSharpFunctionNode.Parameter("cancellationToken", new SimpleTypeNode(new IdentifierNode("CancellationToken"))));
@@ -92,9 +114,25 @@ public sealed class RestSharpClientAstBuilder(INamingConverter namingConverter, 
         TypeNode returnType = new GenericTypeNode(new IdentifierNode("Task"), [payload]);
 
         var resultType = successResponse?.Type is null ? null : payload;
-        var body = BuildFunctionBody(op, methodName, resultType);
+        var body = BuildFunctionBody(op, methodName, resultType, diagnosticsModule, bindings);
+        if (diagnosticsModule is not null)
+        {
+            var companion = namingConverter.ToCamelCase(op.MethodName) + "WithDiagnostics";
+            while (!boundNames.Add(companion))
+                companion += "_";
 
-        return new FSharpFunctionNode(
+            var optionsType = new SimpleTypeNode(new IdentifierNode($"{diagnosticsModule}.ValioCallOptions"));
+            yield return new FSharpFunctionNode(new IdentifierNode(companion),
+                [new("__valioOptions", optionsType), .. parameters], returnType, body,
+                documentation: new CommentNode($"Executes {methodName} with a per-call diagnostic observer.", CommentKind.SingleLine));
+
+            ExpressionNode call = new FSharpApplicationNode(Ref(companion), Ref($"{diagnosticsModule}.ValioCallOptions.Default"));
+            foreach (var parameter in parameters)
+                call = new FSharpApplicationNode(call, Ref(parameter.Name));
+            body = new BlockNode([new ExpressionStatementNode(call)]);
+        }
+
+        yield return new FSharpFunctionNode(
             new IdentifierNode(methodName),
             parameters,
             returnType,
@@ -106,13 +144,16 @@ public sealed class RestSharpClientAstBuilder(INamingConverter namingConverter, 
     /// <param name="op">The operation whose parameters retain their original wire names.</param>
     /// <param name="methodName">The emitted operation name used in diagnostics.</param>
     /// <param name="responseType">The selected success type, or null for bodyless operations.</param>
+    /// <param name="diagnosticsModule">The runtime module that observes this computation, when enabled.</param>
+    /// <param name="bindings">The unique local name bound to each source wire parameter.</param>
     /// <returns>The AST for the RestSharp computation.</returns>
-    private BlockNode BuildFunctionBody(IrOperation op, string methodName, TypeNode? responseType)
+    private BlockNode BuildFunctionBody(IrOperation op, string methodName, TypeNode? responseType, string? diagnosticsModule,
+        IReadOnlyDictionary<IrParameter, string> bindings)
     {
         var cancellation = Ref("cancellationToken");
         var verifyCancellation = new ExpressionStatementNode(Call(Member(cancellation, "ThrowIfCancellationRequested")));
         var request = Ref("req");
-        var route = Call(Ref("RestRequest"), Text(op.Path), Member(Ref("Method"), ToMethodCase(op.HttpMethod)));
+        var route = Call(Ref("RestRequest"), BuildPath(op, bindings), Member(Ref("Method"), ToMethodCase(op.HttpMethod)));
         var statements = new List<StatementNode>
         {
             verifyCancellation,
@@ -121,47 +162,63 @@ public sealed class RestSharpClientAstBuilder(INamingConverter namingConverter, 
         foreach (var parameter in op.PathParameters.Concat(op.QueryParameters).Concat(op.HeaderParameters))
         {
             if (parameter.IsRequired && NeedsNullGuard(parameter.Type))
-                statements.Add(RequireArgument(ParameterName(parameter), parameter.OriginalName,
+                statements.Add(RequireArgument(bindings[parameter], parameter.OriginalName,
                     $"{methodName} requires a non-null request parameter."));
         }
         if (op.RequestBody is { IsRequired: true } body && NeedsNullGuard(body.Type))
             statements.Add(RequireArgument("body", "body", $"{methodName} requires a non-null request body."));
 
+        if (diagnosticsModule is not null)
+            statements.Add(Observe("Serializing"));
         statements.Add(new VariableDeclarationStatementNode(new("req"), initializer: route));
-        foreach (var parameter in op.PathParameters)
-            statements.Add(WriteParameter("AddUrlSegment", parameter, Ref(ParameterName(parameter))));
-
         foreach (var parameter in op.QueryParameters)
-            statements.Add(BindParameter("AddQueryParameter", parameter));
+            statements.Add(BindParameter(parameter, bindings[parameter], query: true));
 
         foreach (var parameter in op.HeaderParameters)
-            statements.Add(BindParameter("AddHeader", parameter));
+            statements.Add(BindParameter(parameter, bindings[parameter], query: false));
 
         if (op.RequestBody is not null)
-            statements.Add(Ignore(Call(Member(request, "AddJsonBody"), Ref("body"))));
+        {
+            var required = op.RequestBody.IsRequired;
+            var writeBody = Ignore(Call(Member(request, "AddJsonBody"), Ref(required ? "body" : "v")));
+            statements.Add(required ? writeBody : new FSharpMatchOptionNode(Ref("body"), new("v"), writeBody));
+        }
 
+        if (diagnosticsModule is not null)
+            statements.Add(Observe("Attach", request));
         var send = new CallExpressionNode(Member(Ref("client"), "ExecuteAsync"), [request, cancellation], genericTypeArgument: responseType);
         statements.Add(new FSharpAwaitBindingNode(new("response"), send));
+        var response = Ref("response");
+        if (diagnosticsModule is not null)
+            statements.Add(Observe("Completed", response));
         statements.Add(verifyCancellation);
 
-        var response = Ref("response");
         var status = Member(response, "StatusCode");
         var httpError = Ref("System.Net.Http.HttpRequestException");
         var statusCode = Apply("int", status);
-        statements.Add(RejectIf(new BinaryExpressionNode(Member(response, "ResponseStatus"), BinaryOperator.Equal,
-            Member(Ref("ResponseStatus"), "TimedOut")), Call(httpError, Text($"{methodName} timed out."))));
-        statements.Add(RejectIf(new BinaryExpressionNode(statusCode, BinaryOperator.Equal, new LiteralExpressionNode(0, LiteralKind.Number)),
-            Call(httpError, Text($"{methodName} failed before receiving an HTTP status."))));
-        // RestSharp also marks a failed deserialization as unsuccessful. Preserve HTTP status without copying content or parser errors.
+        var noStatus = new BinaryExpressionNode(statusCode, BinaryOperator.Equal, new LiteralExpressionNode(0, LiteralKind.Number));
         var noInnerError = new LiteralExpressionNode(null, LiteralKind.Null);
         var knownStatus = Call(Ref("Nullable"), status);
+        var nativeError = Member(response, "ErrorException");
+        ExpressionNode cause = diagnosticsModule is null ? noInnerError : nativeError;
+        var timeoutMessage = Text($"{methodName} timed out.");
+        var noStatusMessage = Text($"{methodName} failed before receiving an HTTP status.");
+        // FSI 10 can emit invalid IL for a conditional constructor inside a task's raise expression.
+        var timeoutError = diagnosticsModule is null
+            ? Call(httpError, timeoutMessage)
+            : Call(httpError, timeoutMessage, cause, Member(Ref("__valioCall"), "StatusCode"));
+        var noStatusError = diagnosticsModule is null ? Call(httpError, noStatusMessage) : Call(httpError, noStatusMessage, cause);
+        statements.Add(RejectIf(new BinaryExpressionNode(Member(response, "ResponseStatus"), BinaryOperator.Equal,
+            Member(Ref("ResponseStatus"), "TimedOut")), timeoutError));
+        statements.Add(RejectIf(noStatus, noStatusError));
+        // HTTP status and decoding failures are distinct. The opt-in wrapper retains the cause for programmatic inspection.
         var message = new InterpolatedStringExpressionNode([Text($"{methodName} failed with HTTP "), statusCode, Text(".")]);
         statements.Add(RejectIf(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "IsSuccessStatusCode")),
-            Call(httpError, message, noInnerError, knownStatus)));
-        var processingError = Call(httpError, Text($"{methodName} could not process the HTTP response."), noInnerError, knownStatus);
+            Call(httpError, message, cause, knownStatus)));
+        var processingError = Call(httpError, Text($"{methodName} could not process the HTTP response."), cause, knownStatus);
         if (responseType is not null)
-            statements.Add(RejectIf(new BinaryExpressionNode(Member(response, "ErrorException"), BinaryOperator.NotEqual, noInnerError),
-                Call(httpError, Text($"{methodName} could not deserialize the response body."), noInnerError, knownStatus)));
+            statements.Add(RejectIf(new BinaryExpressionNode(nativeError, BinaryOperator.NotEqual, noInnerError),
+                Call(httpError, Text($"{methodName} could not deserialize the response body."), cause, knownStatus)));
         statements.Add(RejectIf(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "IsSuccessful")), processingError));
 
         if (responseType is null)
@@ -171,6 +228,8 @@ public sealed class RestSharpClientAstBuilder(INamingConverter namingConverter, 
         else
         {
             var data = Member(response, "Data");
+            if (diagnosticsModule is not null)
+                statements.Add(Observe("ValidatingResponse"));
             // RestSharp can return the default value of a scalar when it skips an empty response.
             statements.Add(RejectIf(Call(Ref("System.String.IsNullOrWhiteSpace"), Member(response, "Content")),
                 Call(Ref("System.IO.InvalidDataException"), Text($"{methodName} expected a non-empty response body."))));
@@ -181,8 +240,28 @@ public sealed class RestSharpClientAstBuilder(INamingConverter namingConverter, 
         }
 
         var task = new FSharpTaskExpressionNode(new BlockNode(statements));
-        return new BlockNode([new ExpressionStatementNode(task)]);
+        if (diagnosticsModule is null)
+            return new BlockNode([new ExpressionStatementNode(task)]);
+
+        var start = Call(Ref($"{diagnosticsModule}.RestSharpCall"), Text(op.OriginalMethodName),
+            Text(op.HttpMethod.ToUpperInvariant()), Text(op.Path), Ref("__valioOptions"), cancellation);
+        return new BlockNode([
+            new VariableDeclarationStatementNode(new("__valioCall"), initializer: start),
+            Observe("Run", task),
+        ]);
     }
+
+    /// <summary>Produces a local F# identifier for an operation declaration.</summary>
+    /// <param name="operation">The source operation.</param>
+    /// <returns>The normalized F# name, escaping a keyword when required.</returns>
+    private string OperationName(IrOperation operation) => FSharpReservedNames.Avoid(namingConverter.ToCamelCase(operation.MethodName));
+
+    /// <summary>Emits an observation or the diagnostic wrapper around the actual RestSharp task.</summary>
+    /// <param name="member">The member of the per-call diagnostic state.</param>
+    /// <param name="arguments">The values visible at this boundary.</param>
+    /// <returns>The executable call as a statement.</returns>
+    private static ExpressionStatementNode Observe(string member, params ExpressionNode[] arguments) =>
+        new(Call(Member(Ref("__valioCall"), member), arguments));
 
     /// <summary>Checks only reference values that cannot represent a valid JSON null or an F# option.</summary>
     /// <param name="type">The declared request type before F# mapping.</param>
@@ -206,29 +285,31 @@ public sealed class RestSharpClientAstBuilder(INamingConverter namingConverter, 
     private static IfStatementNode RejectIf(ExpressionNode condition, ExpressionNode exception) =>
         new(condition, new BlockNode([new ThrowStatementNode(exception)]));
 
-    /// <summary>Writes a required parameter or matches an optional parameter before writing.</summary>
-    /// <param name="method">The request method that receives the wire value.</param>
-    /// <param name="parameter">The declared header or query parameter.</param>
-    /// <returns>The write or option match statement.</returns>
-    private StatementNode BindParameter(string method, IrParameter parameter)
+    /// <summary>Builds a required write or skips an omitted query parameter or header.</summary>
+    /// <param name="parameter">The declared parameter and serialization style.</param>
+    /// <param name="name">The unique local identifier used by the function declaration.</param>
+    /// <param name="query">Whether the destination is the URL query instead of a request header.</param>
+    /// <returns>A write statement or a match on the optional argument.</returns>
+    private StatementNode BindParameter(IrParameter parameter, string name, bool query)
     {
-        var argument = Ref(ParameterName(parameter));
-        return parameter.IsRequired ? WriteParameter(method, parameter, argument) :
-            new FSharpMatchOptionNode(argument, new("v"), WriteParameter(method, parameter, Ref("v")));
+        var optional = !parameter.IsRequired;
+        var argument = Ref(optional ? "v" : name);
+        var type = optional ? UnwrapOption(parameter.Type) : parameter.Type;
+        var write = WriteParameter(parameter, argument, type, query);
+        return optional ? new FSharpMatchOptionNode(Ref(name), new("v"), write) : write;
     }
 
-    /// <summary>Passes the original wire name and stringified value to the request.</summary>
-    /// <param name="method">The request mutator.</param>
+    /// <summary>Reserves a distinct F# identifier for a wire parameter that may collide with another local.</summary>
     /// <param name="parameter">The source parameter.</param>
-    /// <param name="argument">The supplied required or unwrapped value.</param>
-    /// <returns>A statement discarding the RestSharp fluent return.</returns>
-    private static ExpressionStatementNode WriteParameter(string method, IrParameter parameter, ExpressionNode argument) =>
-        Ignore(Call(Member(Ref("req"), method), Text(parameter.OriginalName), Apply("string", argument)));
-
-    /// <summary>Produces a local F# identifier for a request argument.</summary>
-    /// <param name="parameter">The source parameter.</param>
-    /// <returns>The same name emitted in the declaration.</returns>
-    private string ParameterName(IrParameter parameter) => FSharpReservedNames.Avoid(namingConverter.ToCamelCase(parameter.Name));
+    /// <param name="localNames">The identifiers already allocated within the operation.</param>
+    /// <returns>The same unique name for the declaration, guard, and request serialization.</returns>
+    private string BindName(IrParameter parameter, HashSet<string> localNames)
+    {
+        var name = namingConverter.ToCamelCase(parameter.Name);
+        while (!localNames.Add(name))
+            name += "_";
+        return FSharpReservedNames.Avoid(name);
+    }
 
     /// <summary>References an identifier or qualified symbol.</summary>
     /// <param name="name">The identifier in scope.</param>

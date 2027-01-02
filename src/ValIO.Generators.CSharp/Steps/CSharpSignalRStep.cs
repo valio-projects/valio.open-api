@@ -13,9 +13,6 @@ namespace ValIO.Generators.CSharp.Steps;
 /// <param name="renderer">The pipeline-owned C# compilation unit renderer.</param>
 internal sealed class CSharpSignalRStep(INamingConverter namingConverter, ICSharpAstRenderer renderer) : ICodeGenerationStep
 {
-    /// <summary>Builds the complete C# tree from the resolved hub contract.</summary>
-    private readonly CSharpSignalRAstBuilder _builder = new();
-
     /// <inheritdoc />
     public string Name => "csharp-signalr";
 
@@ -32,51 +29,63 @@ internal sealed class CSharpSignalRStep(INamingConverter namingConverter, ICShar
         var options = context.PluginOptions as CSharpGenerationOptions;
         var ns = options?.Namespace ?? context.Configuration.Namespace ?? "Generated";
         var document = CSharpObjectIntersections.GetDocument(context, namingConverter);
+        var builder = new CSharpSignalRAstBuilder(options);
+        var occupied = new HashSet<string>(document.KnownTypeNames, StringComparer.Ordinal);
+        if (context.Configuration.GenerateClients && document.Document.Clients.Count > 0)
+        {
+            var httpBuilder = new CSharpAstBuilder(namingConverter, document, options);
+            foreach (var client in document.Document.Clients)
+            {
+                var name = httpBuilder.ResolveClientName(client);
+                occupied.Add(name);
+                if (options?.GenerateInterfaces == true)
+                    occupied.Add("I" + name);
+            }
+        }
+
+        if (context.Configuration.GenerateClients && options?.SignalRDiagnostics == true && document.Document.SignalRHubs.Count > 0)
+        {
+            foreach (var typeName in new[] { "ValioSignalRDiagnostics", "ValioSignalRDiagnostic", "ValioSignalRException",
+                "ValioSignalRCanceledException", "ValioSignalRStage", "ValioSignalRCode", "ValioSignalROutcome" })
+                ReserveType(occupied, document.Document.SignalRHubs[0], typeName);
+
+            context.GeneratedFiles.Add(new GeneratedFile("SignalR/ValioSignalRDiagnostics.cs",
+                CSharpRuntimeSource.Render("ValioSignalRDiagnostics.cs", ns)));
+            if (options.SignalROpenTelemetry)
+                context.GeneratedFiles.Add(new GeneratedFile("SignalR/ValioSignalROpenTelemetry.cs",
+                    CSharpRuntimeSource.Render("ValioSignalROpenTelemetry.cs", ns)));
+        }
+
         foreach (var hub in document.Document.SignalRHubs)
         {
             ct.ThrowIfCancellationRequested();
             if (options?.GenerateSignalRHubs == true)
             {
                 var name = hub.Name + "HubBase";
-                EnsureDeclarationNames(document, hub, name, "I" + hub.Name + "ClientEvents");
-                context.GeneratedFiles.Add(new GeneratedFile($"SignalR/{name}.cs", renderer.Render(_builder.BuildHub(hub, ns, name))));
+                ReserveType(occupied, hub, name);
+                ReserveType(occupied, hub, CSharpSignalRAstBuilder.EventInterfaceName(hub));
+                context.GeneratedFiles.Add(new GeneratedFile($"SignalR/{name}.cs", renderer.Render(builder.BuildHub(hub, ns, name))));
             }
 
             if (context.Configuration.GenerateClients)
             {
                 var name = hub.Name + "SignalRClient";
-                EnsureDeclarationNames(document, hub, name);
-                context.GeneratedFiles.Add(new GeneratedFile($"SignalR/{name}.cs", renderer.Render(_builder.BuildClient(hub, ns, name))));
+                ReserveType(occupied, hub, name);
+                context.GeneratedFiles.Add(new GeneratedFile($"SignalR/{name}.cs", renderer.Render(builder.BuildClient(hub, ns, name))));
             }
         }
 
         return Task.CompletedTask;
     }
 
-    /// <summary>Checks emitted names against models and generated members.</summary>
-    /// <param name="document">The projected document and its model declarations.</param>
-    /// <param name="hub">The hub being emitted.</param>
-    /// <param name="names">The type names allocated to this hub artifact.</param>
-    /// <exception cref="InvalidOperationException">A generated type or member name is already occupied.</exception>
-    private static void EnsureDeclarationNames(IrDocumentContext document, IrSignalRHub hub, params string[] names)
+    /// <summary>Prevents an emitted type from duplicating another declaration in the shared namespace.</summary>
+    /// <param name="occupied">The model, enum, HTTP and SignalR types in the namespace.</param>
+    /// <param name="hub">The hub that owns the declaration.</param>
+    /// <param name="name">The generated declaration name.</param>
+    /// <exception cref="InvalidOperationException">The declaration name is already occupied.</exception>
+    private static void ReserveType(HashSet<string> occupied, IrSignalRHub hub, string name)
     {
-        foreach (var name in names)
-        {
-            if (document.KnownTypeNames.Contains(name))
-                throw new InvalidOperationException($"SignalR type '{name}' conflicts with a model or enum.");
-        }
-
-        var occupied = new HashSet<string>(names, StringComparer.Ordinal) { "HubPath", "ParameterType" };
-        if (names.Length == 1)
-        {
-            foreach (var notification in hub.Events)
-                occupied.Add("On" + notification.Name);
-        }
-
-        foreach (var call in hub.Methods)
-        {
-            if (!occupied.Add(call.Name))
-                throw new InvalidOperationException($"SignalR method '{hub.Name}.{call.Name}' conflicts with a generated member.");
-        }
+        if (!occupied.Add(name))
+            throw new InvalidOperationException($"SignalR hub '{hub.Name}' generates type '{name}', which conflicts with another C# declaration.");
     }
 }

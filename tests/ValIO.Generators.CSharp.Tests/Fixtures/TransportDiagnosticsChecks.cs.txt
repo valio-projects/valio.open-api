@@ -1,0 +1,242 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using Generated.Contracts;
+
+/// <summary>Exercises the generated client without contacting a server or using external packages.</summary>
+internal static class Program
+{
+    /// <summary>A sentinel that must never appear in a diagnostic, message or formatted wrapper.</summary>
+    private const string Secret = "private-user-input";
+
+    /// <summary>A validated request identifier on the HTTP client.</summary>
+    private const string Request = "ac56ef01-3456-7890-1234-fdeabc654321";
+
+    /// <summary>A validated response identifier supplied by the server.</summary>
+    private const string Response = "00000000-0000-0000-0000-000000000001";
+
+    /// <summary>A valid W3C trace component.</summary>
+    private const string Trace = "abcdef0123456789abcdef0123456789";
+
+    /// <summary>Verifies safe correlation and stage classification on all three response paths.</summary>
+    /// <returns>Completion when all expected HTTP observations and exceptions have been checked.</returns>
+    public static async Task Main()
+    {
+        using var handler = new Transport();
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.test/gateway/") };
+        http.DefaultRequestHeaders.Add("X-Request-Id", Request);
+        http.DefaultRequestHeaders.Add("traceparent", "00-" + Trace + "-1234567890abcdef-01");
+        http.DefaultRequestHeaders.Add("Authorization", "Bearer " + Secret);
+        var events = new List<ValioCallDiagnostic>();
+        var api = new Orders(http)
+        {
+            OnValioDiagnostic = value =>
+            {
+                events.Add(value);
+                throw new InvalidOperationException("observer failed");
+            }
+        };
+
+        handler.Reply = () => Json(HttpStatusCode.OK, "\"hello\"");
+        Check(await api.Read(Secret, Secret) == "hello", "Observer changed a typed success.");
+        Check(handler.Calls == 1 && events.Select(e => e.Code).SequenceEqual(["request_sent", "response_received"]),
+            "Unexpected dispatch sequence.");
+        Check(events[0] is { RequestId: Request, TraceId: Trace, ResponseId: null, Status: null },
+            "Request snapshot changed after response.");
+        Check(events[1] is { OperationId: "getOrder", Method: "GET", Path: "/orders/{id}", Status: 200,
+            RequestId: Request, ResponseId: Response, TraceId: Trace, RetryAfterSeconds: 7 }, "Unsafe or incomplete response metadata.");
+
+        await Fails(api.Read(null!, Secret), events, "request-validation", "request_validation_failed", null);
+        Check(handler.Calls == 1, "Invalid request was sent.");
+        using var canceled = new CancellationTokenSource();
+        canceled.Cancel();
+        var task = api.Read(Secret, Secret, canceled.Token);
+        try
+        {
+            await task;
+            throw new InvalidOperationException("Canceled request unexpectedly succeeded.");
+        }
+        catch (ValioCallCanceledException error)
+        {
+            Check(task.IsCanceled && error.CancellationToken == canceled.Token && error.InnerException is OperationCanceledException &&
+                error.Diagnostic.Code == "cancelled" && handler.Calls == 1, "Caller cancellation was replaced.");
+        }
+
+        var offline = new HttpRequestException(Secret);
+        handler.Reply = () => throw offline;
+        var failure = await Fails(api.Read(Secret, Secret), events, "transport", "transport_failed", null);
+        Check(ReferenceEquals(failure.InnerException, offline), "Original transport failure was lost.");
+        handler.Reply = () => throw new TimeoutException(Secret);
+        await Fails(api.Read(Secret, Secret), events, "transport", "timeout", null);
+        handler.Reply = () => throw new HttpRequestException(HttpRequestError.ResponseEnded, Secret);
+        await Fails(api.Read(Secret, Secret), events, "response-receive", "response_receive_failed", null);
+#if BASIC
+        await Fails(api.Upload((Func<int>)(() => 5)), events, "request-serialization", "request_serialization_failed", null);
+#endif
+
+        handler.Reply = () => Json(HttpStatusCode.Forbidden, Secret);
+        var before = events.Count;
+        var denied = await Fails(api.Read(Secret, Secret), events, "http", "http_error", 403);
+        Check(denied.InnerException is ApiException { StatusCode: HttpStatusCode.Forbidden } &&
+            events.Count == before + 3 && denied.Diagnostic.ResponseId == Response, "HTTP failure was duplicated or lost.");
+
+        handler.Reply = () => Json(HttpStatusCode.OK, "{ " + Secret);
+        await Fails(api.Read(Secret, Secret), events, "response-json", "invalid_json", 200);
+#if DETAILED
+        var malformed = await Fails(api.ReadWithResponse(Secret, Secret), events, "response-json", "invalid_json", 200);
+        Check(malformed.InnerException is ApiValidationException, "Detailed reader lost structured validation issues.");
+#else
+        var malformed = await api.ReadWithResponse(Secret, Secret);
+        Check(!malformed.HasBody && events[^1].Code == "invalid_json", "Unconfirmed metadata became a thrown exception.");
+#endif
+        handler.Reply = () => Json(HttpStatusCode.OK, "null");
+        await Fails(api.Read(Secret, Secret), events, "response-validation", "response_validation_failed", 200);
+        handler.Reply = () => Json(HttpStatusCode.OK, "42");
+        var wrongType = await Fails(api.Read(Secret, Secret), events, "response-validation", "response_validation_failed", 200);
+#if DETAILED
+        Check(wrongType.InnerException is ApiValidationException, "Detailed contract error was lost.");
+        await Fails(api.ReadWithResponse(Secret, Secret), events, "response-validation", "response_validation_failed", 200);
+#else
+        Check(wrongType.InnerException is ApiException { InnerException: JsonException }, "Native JSON error was lost.");
+        var mismatched = await api.ReadWithResponse(Secret, Secret);
+        Check(!mismatched.HasBody && events[^1].Code == "response_validation_failed", "Valid JSON misclassified as syntax error.");
+#endif
+
+        handler.Reply = () => Json(HttpStatusCode.Conflict, "0");
+        var conflict = await api.ReadWithResponse(Secret, Secret);
+        Check(conflict.StatusCode == 409 && conflict.TryGetBody<int>(out var value) && value == 0 &&
+            events[^1].Code == "http_error", "A declared error schema or zero payload was lost.");
+
+        handler.Reply = () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new BrokenBody() };
+        var broken = await Fails(api.ReadWithResponse(Secret, Secret), events, "response-receive", "response_receive_failed", 200);
+        Check(broken.InnerException is ApiResponseBodyException, "Metadata body transport was replaced.");
+        handler.Reply = () =>
+        {
+            var response = Json(HttpStatusCode.OK, "1");
+            response.Content.Headers.ContentType!.CharSet = "unsupported-test-charset";
+            return response;
+        };
+        await Fails(api.Read(Secret, Secret), events, "response-processing", "response_processing_failed", 200);
+
+        handler.Reply = () => Json(HttpStatusCode.NotFound, Secret);
+        using var download = await api.Download();
+        Check(download.StatusCode == HttpStatusCode.NotFound && events[^1].Code == "http_error" &&
+            await download.Content.ReadAsStringAsync() == Secret, "Streaming response ownership or status changed.");
+#if DETAILED
+        handler.Reply = () => Json(HttpStatusCode.OK, "1");
+        await Fails(api.Download(), events, "response-validation", "response_validation_failed", 200);
+#endif
+
+        handler.Reply = () =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("\"safe\"") };
+            response.Headers.TryAddWithoutValidation("X-Response-Id", new[] { Response, Secret });
+            response.Headers.TryAddWithoutValidation("X-Request-Id", Guid.Empty.ToString("D"));
+            response.Headers.TryAddWithoutValidation("X-Trace-Id", new string('0', 32));
+            response.Headers.TryAddWithoutValidation("Retry-After", Secret);
+            return response;
+        };
+        Check(await api.Read(Secret, Secret) == "safe" && events[^1] is
+            { RequestId: Request, ResponseId: null, TraceId: Trace, RetryAfterSeconds: null },
+            "Invalid response headers escaped filtering or replaced safe request IDs.");
+        handler.Reply = () => new HttpResponseMessage(HttpStatusCode.NoContent);
+        await api.@event("a/b", "one two", "outbound");
+        await api.GetOnValioDiagnostic_("a/b", "one two", "outbound");
+        Check(events[^1].OperationId == "startWatch", "The observer collision changed the operation identity.");
+        await api.GetOnValioDiagnostic("a/b", "one two", "outbound");
+        Check(events[^1].OperationId == "watch", "The observer collision hid the existing operation.");
+        Check(!JsonSerializer.Serialize(events).Contains(Secret, StringComparison.Ordinal), "Private input in diagnostics.");
+        Console.WriteLine("Transport diagnostics passed");
+    }
+
+    /// <summary>Creates a JSON response with validated IDs and an HTTP-date delay relative to the server clock.</summary>
+    /// <param name="status">The simulated HTTP status.</param>
+    /// <param name="body">The exact response body.</param>
+    /// <returns>The owned response handed to the HTTP client.</returns>
+    private static HttpResponseMessage Json(HttpStatusCode status, string body)
+    {
+        var response = new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        response.Headers.Add("X-Response-Id", Response);
+        response.Headers.TryAddWithoutValidation("Date", "Fri, 01 Jan 2027 00:00:00 GMT");
+        response.Headers.TryAddWithoutValidation("Retry-After", "Fri, 01 Jan 2027 00:00:07 GMT");
+        return response;
+    }
+
+    /// <summary>Checks one failed task for its original cause and the exact observer snapshot.</summary>
+    /// <param name="task">The operation under test.</param>
+    /// <param name="events">The diagnostic sink shared by the client.</param>
+    /// <param name="stage">The expected stage name.</param>
+    /// <param name="code">The expected diagnostic code.</param>
+    /// <param name="status">The expected HTTP status, when received.</param>
+    /// <returns>The structured error for any cause-specific assertions.</returns>
+    /// <exception cref="InvalidOperationException">The operation unexpectedly succeeded or the error was unsafe.</exception>
+    private static async Task<ValioCallException> Fails(Task task, List<ValioCallDiagnostic> events, string stage, string code, int? status)
+    {
+        try
+        {
+            await task;
+            throw new InvalidOperationException("Expected " + code);
+        }
+        catch (ValioCallException error)
+        {
+            var diagnostic = error.Diagnostic;
+            Check(ReferenceEquals(events[^1], diagnostic) && diagnostic.Stage == stage && diagnostic.Code == code &&
+                diagnostic.Status == status && error.InnerException != null && !error.ToString().Contains(Secret, StringComparison.Ordinal),
+                "Expected " + code + ", got " + diagnostic.Code);
+            return error;
+        }
+    }
+
+    /// <summary>Reports the invariant that failed without exposing a request or native exception.</summary>
+    /// <param name="condition">The invariant under test.</param>
+    /// <param name="message">The assertion failure description.</param>
+    /// <exception cref="InvalidOperationException">The invariant is false.</exception>
+    private static void Check(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException(message);
+    }
+
+    /// <summary>Executes deferred request serialization and returns the selected result exactly once.</summary>
+    private sealed class Transport : HttpMessageHandler
+    {
+        /// <summary>Creates a fresh HTTP response on each dispatch.</summary>
+        /// <value>The active response factory.</value>
+        internal Func<HttpResponseMessage> Reply { get; set; } = null!;
+
+        /// <summary>Counts actual requests independently of diagnostic events.</summary>
+        /// <value>The number of calls received by the handler.</value>
+        internal int Calls { get; private set; }
+
+        /// <inheritdoc/>
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            if (request.RequestUri!.AbsolutePath.Contains("/keywords/", StringComparison.Ordinal))
+                Check(request.RequestUri.PathAndQuery == "/gateway/keywords/a%2Fb?params=one%20two" &&
+                    request.Headers.GetValues("out").Single() == "outbound", "Escaped CLR names changed the wire parameters.");
+            if (request.Content is not null)
+                await request.Content.ReadAsByteArrayAsync(cancellationToken);
+            return Reply();
+        }
+    }
+
+    /// <summary>Fails while reading body bytes after a valid response has arrived.</summary>
+    private sealed class BrokenBody : HttpContent
+    {
+        /// <summary>Uses the declared JSON representation to trigger a bounded body read.</summary>
+        internal BrokenBody() => Headers.ContentType = new MediaTypeHeaderValue("application/json");
+
+        /// <inheritdoc/>
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            Task.FromException(new IOException(Secret));
+
+        /// <inheritdoc/>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+}

@@ -25,6 +25,7 @@
         <None Update="Fixtures\BinaryResponseChecks.cs.txt" CopyToOutputDirectory="PreserveNewest" />
         <None Update="Fixtures\ScalarHttpChecks.cs.txt" CopyToOutputDirectory="PreserveNewest" />
         <None Update="Fixtures\DetailedValidationChecks.cs.txt" CopyToOutputDirectory="PreserveNewest" />
+        <None Update="Fixtures\TransportDiagnosticsChecks.cs.txt" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
 </Project>

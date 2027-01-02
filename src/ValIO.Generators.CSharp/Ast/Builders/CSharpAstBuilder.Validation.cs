@@ -145,7 +145,11 @@ public partial class CSharpAstBuilder
     private CatchClauseNode BuildInvalidJsonCatch(List<IrProperty> properties, Func<string, string> local)
     {
         var statements = new List<StatementNode>();
-        var error = properties.Count == 0 ? null : new IdentifierNode(local("jsonError"));
+        var error = properties.Count == 0 && !_options.TransportDiagnostics ? null : new IdentifierNode(local("jsonError"));
+        var cause = _options.TransportDiagnostics ? new IdentifierExpressionNode(error!) : null;
+        if (_options.TransportDiagnostics)
+            statements.Add(new ExpressionStatementNode(DiagnosticCall(local, "RejectedJson",
+                new IdentifierExpressionNode(new IdentifierNode(local("responseContent"))))));
         if (error is not null)
         {
             var path = new MemberAccessExpressionNode(new IdentifierExpressionNode(error), new IdentifierNode("Path"));
@@ -155,10 +159,10 @@ public partial class CSharpAstBuilder
                     new BinaryExpressionNode(path, BinaryOperator.Equal,
                         new LiteralExpressionNode($"$.{property.OriginalName}", LiteralKind.String)),
                     new BlockNode([BuildInvalidSuccessBodyThrow(local,
-                        $"Invalid JSON for response property '{property.OriginalName}'")])));
+                        $"Invalid JSON for response property '{property.OriginalName}'", cause)])));
             }
         }
-        statements.Add(BuildInvalidSuccessBodyThrow(local, "Successful response body is invalid JSON"));
+        statements.Add(BuildInvalidSuccessBodyThrow(local, "Successful response body is invalid JSON", cause));
         return new CatchClauseNode(new BlockNode(statements), BuildSimpleType("JsonException"), error);
     }
 }

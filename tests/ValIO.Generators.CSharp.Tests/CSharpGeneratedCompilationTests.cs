@@ -24,7 +24,7 @@ namespace ValIO.Generators.CSharp.Tests;
 /// <summary>Compiles and executes generated C# in an isolated SDK project without repository references.</summary>
 [TestFixture]
 [NonParallelizable]
-public sealed class CSharpGeneratedCompilationTests
+public sealed partial class CSharpGeneratedCompilationTests
 {
     /// <summary>Compiles the opt-in helpers with the full HTTP fixture and exercises failures before and after dispatch.</summary>
     /// <returns>The isolated runtime verification, including metadata-mode decoding and redaction.</returns>
@@ -1434,6 +1434,29 @@ public sealed class CSharpGeneratedCompilationTests
             ],
             Clients = [new IrClient { Name = "TransportApi", Operations = [operation, new IrOperation
             {
+                MethodName = "InspectWire", HttpMethod = "GET", Path = "/inspect/{key}/{key}/{codes}/{labels}",
+                PathParameters =
+                [
+                    new() { Name = "key", Type = text, IsRequired = true },
+                    new() { Name = "codes", Type = new IrArrayType { ElementType = new IrModelReference { ModelName = "LargeCode" } },
+                        IsRequired = true, Style = IrParameterStyle.Matrix, Explode = true },
+                    new() { Name = "labels", Type = new IrArrayType { ElementType = text },
+                        IsRequired = true, Style = IrParameterStyle.Label, Explode = true }
+                ],
+                QueryParameters =
+                [
+                    new() { Name = "values", OriginalName = "a/b", Type = new IrArrayType { ElementType = text }, IsRequired = false },
+                    new() { Name = "enabled", Type = Primitive(IrPrimitiveKind.Boolean), IsRequired = false },
+                    new() { Name = "kind", Type = state, IsRequired = false }
+                ],
+                HeaderParameters =
+                [
+                    new() { Name = "kinds", OriginalName = "X-Kinds", IsRequired = false,
+                        Type = new IrArrayType { ElementType = new IrModelReference { ModelName = "Priority" } } }
+                ],
+                Responses = [new IrResponse { StatusCode = "200" }]
+            }, new IrOperation
+            {
                 MethodName = "Ping", HttpMethod = "GET", Path = "/ping",
                 PathParameters = [], QueryParameters = [], HeaderParameters = [],
                 Responses = [new IrResponse { StatusCode = "204" }]
@@ -1584,6 +1607,18 @@ public sealed class CSharpGeneratedCompilationTests
         await RejectInput("request.Content", () => client.Send("x", null, null, true, null, null, null, null, null, null, null, null, new UploadForm()));
         if (handler.Uri != null)
             throw new InvalidOperationException("An invalid input reached HTTP.");
+
+        const string key = "a/b+%#?%2F";
+        const string escaped = "a%2Fb%2B%25%23%3F%252F";
+        const string wirePath = "/inspect/" + escaped + "/" + escaped + "/;codes=9007199254740993;codes=9007199254740993/.x%2Cy.z";
+        await client.InspectWire(key, [LargeCode.Large, LargeCode.Large], ["x,y", "z"], ["+%#?", "x y"],
+            false, State.InProgress, [Priority.High, Priority.High]);
+        if (handler.Uri?.PathAndQuery != wirePath + "?a%2Fb=%2B%25%23%3F&a%2Fb=x%20y&enabled=false&kind=in_progress" ||
+            handler.ArrayHeader != "2,2")
+            throw new InvalidOperationException("Path style, query escaping or numeric enum formatting changed.");
+        await client.InspectWire(key, [LargeCode.Large, LargeCode.Large], ["x,y", "z"], null, null, null, null);
+        if (handler.Uri?.PathAndQuery != wirePath || handler.ArrayHeader != null)
+            throw new InvalidOperationException("An omitted HTTP parameter was serialized.");
 
         foreach (var (payload, expected) in new[]
         {

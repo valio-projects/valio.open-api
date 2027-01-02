@@ -40,6 +40,19 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
             InspectGeneratedProperties = context.Configuration.GenerateModels
         };
 
+        if (opts?.TransportDiagnostics == true)
+        {
+            var names = document.Document.Models.Select(model => model.Name)
+                .Concat(document.Document.Enums.Select(item => item.Name))
+                .Concat(document.Document.Clients.Select(builder.ResolveClientName));
+            if (names.Any(name => name is "ValioCall" or "ValioCallDiagnostic" or "ValioCallPhase"
+                or "ValioCallException" or "ValioCallCanceledException") ||
+                document.Document.Clients.Any(client => builder.ResolveClientName(client) == "OnValioDiagnostic"))
+                throw new InvalidOperationException("A C# schema or client name conflicts with the generated transport diagnostics.");
+
+            context.GeneratedFiles.Add(new GeneratedFile("Api/ValioCall.cs", CSharpRuntimeSource.Render("ValioCall.cs", ns)));
+        }
+
         if (opts?.DetailedValidation == true)
         {
             var names = document.Document.Models.Select(model => model.Name)
@@ -66,7 +79,7 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
             var names = document.Document.Models.Select(model => model.Name)
                 .Concat(context.IrDocument.Enums.Select(model => model.Name))
                 .Concat(context.IrDocument.Clients.Select(client => client.Name));
-            if (names.Any(name => name is "ApiResponseContract" or "ApiResponseReader"))
+            if (names.Any(name => name is "ApiResponseContract" or "ApiResponseReader" or "ApiResponseBodyException"))
                 throw new InvalidOperationException("A C# schema or client name conflicts with the generated response metadata support types.");
 
             if (opts.ResponseMetadataOperations is { } selection)

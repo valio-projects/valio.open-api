@@ -8,6 +8,7 @@ namespace ValIO.Generators.FSharp.Options;
 /// </summary>
 public sealed class FSharpOptionsDescriptor : IGeneratorOptionsDescriptor
 {
+    /// <inheritdoc />
     public object? ParseOptions(Dictionary<string, JsonElement> rawOptions, out IReadOnlyList<string> errors)
     {
         var errorList = new List<string>();
@@ -20,10 +21,19 @@ public sealed class FSharpOptionsDescriptor : IGeneratorOptionsDescriptor
                 opts.Namespace = value.Trim();
         }
 
+        if (rawOptions.TryGetValue(FSharpOptionIds.TransportDiagnostics, out var diagnostics))
+        {
+            if (diagnostics.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                opts.TransportDiagnostics = diagnostics.GetBoolean();
+            else
+                errorList.Add($"{FSharpOptionIds.TransportDiagnostics} must be a boolean");
+        }
+
         errors = errorList.AsReadOnly();
         return opts;
     }
 
+    /// <inheritdoc />
     public IReadOnlyList<string> ValidateOptions(object options)
     {
         if (options is not FSharpGenerationOptions opts)
@@ -36,8 +46,10 @@ public sealed class FSharpOptionsDescriptor : IGeneratorOptionsDescriptor
         return errors.AsReadOnly();
     }
 
+    /// <inheritdoc />
     public IReadOnlyList<OptionDescription> GetOptionDescriptions() =>
     [
         new("namespace", "Top-level F# namespace/module prefix for generated files", FSharpOptionIds.DefaultNamespace, false),
+        new(FSharpOptionIds.TransportDiagnostics, "Generate structured HTTP transport diagnostics", "false", false, OptionKind.Bool),
     ];
 }

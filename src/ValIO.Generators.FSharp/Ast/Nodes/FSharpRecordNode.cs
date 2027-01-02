@@ -18,10 +18,19 @@ public sealed class FSharpRecordNode : DeclarationNode
         /// <summary>Initializes the values carried by this model.</summary>
         /// <param name="Name">The field name in the generated record.</param>
         /// <param name="Type">The syntax node for the field's declared type.</param>
-        public Field(string Name, TypeNode Type)
+        public Field(string Name, TypeNode Type) : this(Name, Type, null)
         {
-            this.Name = Name;
-            this.Type = Type;
+        }
+
+        /// <summary>Initializes a field with its declared OpenAPI JSON name.</summary>
+        /// <param name="name">The field name in the generated record.</param>
+        /// <param name="type">The syntax node for the field's declared type.</param>
+        /// <param name="wireName">The exact JSON property name, or null when no override is needed.</param>
+        public Field(string name, TypeNode type, string? wireName)
+        {
+            Name = name;
+            Type = type;
+            WireName = wireName;
         }
 
         /// <summary>Gets the field name in the generated record.</summary>
@@ -32,18 +41,23 @@ public sealed class FSharpRecordNode : DeclarationNode
         /// <value>The syntax node for the field's declared type.</value>
         public TypeNode Type { get; init; }
 
+        /// <summary>Gets the JSON name to preserve independently of the generated field identifier.</summary>
+        /// <value>The original property name or null for a field with no wire representation.</value>
+        public string? WireName { get; init; }
+
         /// <summary>Determines whether another value has the same stored members.</summary>
         /// <param name="other">The instance to compare.</param>
         /// <returns>True when all stored members are equal.</returns>
         public bool Equals(Field? other) => other is not null
             && EqualityComparer<string>.Default.Equals(Name, other.Name)
-            && EqualityComparer<TypeNode>.Default.Equals(Type, other.Type);
+            && EqualityComparer<TypeNode>.Default.Equals(Type, other.Type)
+            && StringComparer.Ordinal.Equals(WireName, other.WireName);
 
         /// <inheritdoc />
         public override bool Equals(object? obj) => obj is Field other && Equals(other);
 
         /// <inheritdoc />
-        public override int GetHashCode() => HashCode.Combine(Name, Type);
+        public override int GetHashCode() => HashCode.Combine(Name, Type, WireName);
 
         /// <summary>Compares two values for equality.</summary>
         /// <param name="left">The first value.</param>
@@ -93,7 +107,7 @@ public sealed class FSharpRecordNode : DeclarationNode
     public override AstNode Clone() =>
         new FSharpRecordNode(
             (IdentifierNode)Name.Clone(),
-            Fields.Select(f => new Field(f.Name, (TypeNode)f.Type.Clone())).ToImmutableList(),
+            Fields.Select(f => new Field(f.Name, (TypeNode)f.Type.Clone(), f.WireName)).ToImmutableList(),
             Documentation != null ? (CommentNode)Documentation.Clone() : null,
             Metadata.ToImmutableDictionary());
 }

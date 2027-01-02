@@ -79,6 +79,11 @@ public partial class CSharpAstBuilder
             new LiteralExpressionNode(bodyLimit.ToString(CultureInfo.InvariantCulture), LiteralKind.Number),
             new IdentifierExpressionNode(new IdentifierNode("cancellationToken")),
         };
+        if (_options.TransportDiagnostics)
+        {
+            arguments.Add(DiagnosticMember(local, "ReceiveHeaders"));
+            arguments.Add(DiagnosticMember(local, "RejectedMetadata"));
+        }
 
         foreach (var (field, status, mediaType, bodyType) in NamedRepresentations(operation))
         {

@@ -148,17 +148,36 @@ internal static class ApiResponseReader
     /// <exception cref="HttpRequestException">The transport failed or its timeout expired.</exception>
     /// <exception cref="ApiResponseBodyException">The body transport failed after the response headers arrived.</exception>
     /// <exception cref="OperationCanceledException">The caller canceled the request.</exception>
+    internal static Task<ApiResponse<T>> SendAsync<T>(HttpClient http, HttpRequestMessage request, int maxBodyBytes,
+        CancellationToken cancellationToken, params ApiResponseContract[] contracts) =>
+        SendAsync<T>(http, request, maxBodyBytes, cancellationToken, null, null, contracts);
+
+    /// <summary>Exposes headers before a bounded read and reports rejected JSON without changing metadata results.</summary>
+    /// <typeparam name="T">The primary operation result type.</typeparam>
+    /// <param name="http">The caller-configured HTTP client.</param>
+    /// <param name="request">The request owned by the generated operation.</param>
+    /// <param name="maxBodyBytes">The maximum decodable body size.</param>
+    /// <param name="cancellationToken">The original request cancellation token.</param>
+    /// <param name="received">Optional hook invoked once when headers become available.</param>
+    /// <param name="rejected">Optional hook receiving the syntax check for a rejected representation.</param>
+    /// <param name="contracts">The operation's exact and range response declarations.</param>
+    /// <returns>The observed response metadata and any confirmed body.</returns>
+    /// <exception cref="HttpRequestException">The transport failed or its timeout expired.</exception>
+    /// <exception cref="ApiResponseBodyException">The body transport failed after the response headers arrived.</exception>
+    /// <exception cref="OperationCanceledException">The caller canceled the request.</exception>
     internal static async Task<ApiResponse<T>> SendAsync<T>(HttpClient http, HttpRequestMessage request, int maxBodyBytes,
-        CancellationToken cancellationToken, params ApiResponseContract[] contracts)
+        CancellationToken cancellationToken, Action<HttpResponseMessage>? received, Action<bool>? rejected,
+        params ApiResponseContract[] contracts)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(http.Timeout);
         try
         {
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+            received?.Invoke(response);
             try
             {
-                return await ReadAsync<T>(response, request.Method, maxBodyBytes, deadline.Token, contracts).ConfigureAwait(false);
+                return await ReadAsync<T>(response, request.Method, maxBodyBytes, deadline.Token, contracts, rejected).ConfigureAwait(false);
             }
             catch (Exception error) when (error is IOException or HttpRequestException or OperationCanceledException)
             {
@@ -179,12 +198,13 @@ internal static class ApiResponseReader
     /// <param name="maxBodyBytes">The maximum decodable body size.</param>
     /// <param name="cancellationToken">The combined request deadline.</param>
     /// <param name="contracts">The operation's exact and range response declarations.</param>
+    /// <param name="rejected">Optional hook receiving the syntax check for a rejected representation.</param>
     /// <returns>The metadata and the payload confirmed by the operation contract.</returns>
     /// <exception cref="IOException">The response stream failed while reading.</exception>
     /// <exception cref="HttpRequestException">The HTTP content reader failed.</exception>
     /// <exception cref="OperationCanceledException">The response body reading was canceled.</exception>
     private static async Task<ApiResponse<T>> ReadAsync<T>(HttpResponseMessage response, HttpMethod method, int maxBodyBytes,
-        CancellationToken cancellationToken, IReadOnlyList<ApiResponseContract> contracts)
+        CancellationToken cancellationToken, IReadOnlyList<ApiResponseContract> contracts, Action<bool>? rejected)
     {
         var status = (int)response.StatusCode;
         var selector = contracts.Any(contract => contract.Status == status) ? status : -(status / 100);
@@ -203,7 +223,7 @@ internal static class ApiResponseReader
 
             if (contract.BodyType is not null && string.Equals(contract.MediaType, mediaType, StringComparison.OrdinalIgnoreCase))
             {
-                var body = await ReadBodyAsync(response.Content, status, contract, maxBodyBytes, cancellationToken).ConfigureAwait(false);
+                var body = await ReadBodyAsync(response.Content, status, contract, maxBodyBytes, cancellationToken, rejected).ConfigureAwait(false);
                 return new ApiResponse<T>(response, body);
             }
         }
@@ -230,21 +250,23 @@ internal static class ApiResponseReader
     /// <param name="contract">The selected JSON representation and optional validator.</param>
     /// <param name="maxBodyBytes">The maximum accepted size in bytes.</param>
     /// <param name="cancellationToken">The combined request deadline.</param>
+    /// <param name="rejected">Optional hook receiving the syntax check without access to the payload or parser error.</param>
     /// <returns>The typed result, or null for missing, malformed, or oversized content.</returns>
     /// <exception cref="IOException">The response stream failed while reading.</exception>
     /// <exception cref="HttpRequestException">The HTTP content reader failed.</exception>
     /// <exception cref="OperationCanceledException">The caller canceled the body read.</exception>
     private static async Task<object?> ReadBodyAsync(HttpContent content, int status, ApiResponseContract contract, int maxBodyBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Action<bool>? rejected)
     {
         if (content.Headers.ContentLength > maxBodyBytes)
             return contract.Decoder?.Invoke(status, null);
 
         var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         var buffer = ArrayPool<byte>.Shared.Rent(maxBodyBytes + 1);
+        var count = 0;
         try
         {
-            var count = await stream.ReadAtLeastAsync(buffer.AsMemory(0, maxBodyBytes + 1), maxBodyBytes + 1,
+            count = await stream.ReadAtLeastAsync(buffer.AsMemory(0, maxBodyBytes + 1), maxBodyBytes + 1,
                 throwOnEndOfStream: false, cancellationToken: cancellationToken).ConfigureAwait(false);
             if (count > maxBodyBytes)
                 return contract.Decoder?.Invoke(status, null);
@@ -269,11 +291,28 @@ internal static class ApiResponseReader
         }
         catch (JsonException)
         {
+            rejected?.Invoke(contract.MediaType == "text/plain" || HasValidSyntax(buffer.AsMemory(0, count)));
             return null;
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+    }
+
+    /// <summary>Disambiguates a typed conversion error only when diagnostics observe a failed JSON read.</summary>
+    /// <param name="bytes">The bounded input while the pooled buffer is still owned by the reader.</param>
+    /// <returns>True when the wire JSON is valid but incompatible with its target type.</returns>
+    private static bool HasValidSyntax(ReadOnlyMemory<byte> bytes)
+    {
+        try
+        {
+            using var syntax = global::System.Text.Json.JsonDocument.Parse(bytes);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
         }
     }
 }

@@ -32,6 +32,18 @@ public sealed class CSharpGenerationOptions
     /// <value>False when only models or clients are required.</value>
     public bool GenerateSignalRHubs { get; set; }
 
+    /// <summary>Enables safe lifecycle, invocation and subscription observations on generated SignalR clients.</summary>
+    /// <value>True when explicitly enabled or implied by <see cref="SignalROpenTelemetry"/>. Defaults to false.</value>
+    public bool SignalRDiagnostics
+    {
+        get => field || SignalROpenTelemetry;
+        set;
+    }
+
+    /// <summary>Enables SignalR diagnostics with ActivitySource and Meter instruments owned by the generated SDK.</summary>
+    /// <value>False by default. Applications configure their own listeners and exporters.</value>
+    public bool SignalROpenTelemetry { get; set; }
+
     /// <summary>Gets or sets whether generated properties use setters or init accessors.</summary>
     /// <value>The emitted property accessor kind.</value>
     public PropertyAccessorType PropertyAccessor { get; set; } = PropertyAccessorType.Set;
@@ -79,6 +91,10 @@ public sealed class CSharpGenerationOptions
     /// <summary>Enables structured validation of HTTP arguments and typed JSON responses.</summary>
     /// <value>False by default to preserve the existing client guards and exceptions.</value>
     public bool DetailedValidation { get; set; }
+
+    /// <summary>Enables per-call HTTP diagnostics without exposing payloads or resolved URLs to the observer.</summary>
+    /// <value>False by default to keep the original client surface and exception behavior.</value>
+    public bool TransportDiagnostics { get; set; }
 
     /// <summary>Gets or sets the generated query-parameter calling convention.</summary>
     /// <value>The calling convention; unsupported styles are rejected before generation.</value>

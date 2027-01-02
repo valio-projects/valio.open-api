@@ -23,6 +23,9 @@ public abstract class FSharpAstVisitorBase<TResult> : BaseAstVisitor<TResult>, I
     public abstract TResult VisitFSharpFunction(FSharpFunctionNode node);
 
     /// <inheritdoc />
+    public virtual TResult VisitFSharpTypeAbbreviation(FSharpTypeAbbreviationNode node) => VisitDefault(node);
+
+    /// <inheritdoc />
     public virtual TResult VisitFSharpTaskExpression(FSharpTaskExpressionNode node) => VisitDefault(node);
 
     /// <inheritdoc />

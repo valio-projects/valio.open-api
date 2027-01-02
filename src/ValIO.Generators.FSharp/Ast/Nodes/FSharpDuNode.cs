@@ -32,18 +32,23 @@ public sealed class FSharpDuNode : DeclarationNode
         /// <value>The syntax node for the optional payload type.</value>
         public TypeNode? Payload { get; init; }
 
+        /// <summary>Gets the original HTTP scalar of a schema enum case.</summary>
+        /// <value>The original text or integer literal, or null for a union without enum semantics.</value>
+        public string? WireValue { get; init; }
+
         /// <summary>Determines whether another value has the same stored members.</summary>
         /// <param name="other">The instance to compare.</param>
         /// <returns>True when all stored members are equal.</returns>
         public bool Equals(Case? other) => other is not null
             && EqualityComparer<string>.Default.Equals(Name, other.Name)
-            && EqualityComparer<TypeNode?>.Default.Equals(Payload, other.Payload);
+            && EqualityComparer<TypeNode?>.Default.Equals(Payload, other.Payload)
+            && StringComparer.Ordinal.Equals(WireValue, other.WireValue);
 
         /// <inheritdoc />
         public override bool Equals(object? obj) => obj is Case other && Equals(other);
 
         /// <inheritdoc />
-        public override int GetHashCode() => HashCode.Combine(Name, Payload);
+        public override int GetHashCode() => HashCode.Combine(Name, Payload, WireValue);
 
         /// <summary>Compares two values for equality.</summary>
         /// <param name="left">The first value.</param>
@@ -90,12 +95,13 @@ public sealed class FSharpDuNode : DeclarationNode
         throw new NotSupportedException("Visitor must implement IFSharpAstVisitor<TResult> to visit FSharpDuNode");
     }
 
+    /// <inheritdoc />
     public override AstNode Clone() =>
         new FSharpDuNode(
             (IdentifierNode)Name.Clone(),
             Cases.Select(c => new Case(
                 c.Name,
-                c.Payload != null ? (TypeNode)c.Payload.Clone() : null)).ToImmutableList(),
+                c.Payload != null ? (TypeNode)c.Payload.Clone() : null) { WireValue = c.WireValue }).ToImmutableList(),
             Documentation != null ? (CommentNode)Documentation.Clone() : null,
             Metadata.ToImmutableDictionary());
 }

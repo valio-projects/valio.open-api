@@ -108,12 +108,12 @@ internal static class HttpWireValueFormatter
 
     /// <summary>Formats an HTTP collection with separators outside the optional per-item escaping.</summary>
     /// <typeparam name="T">The generated scalar item type.</typeparam>
-    /// <param name="values">The collection to format.</param>
+    /// <param name="values">The supplied collection, or null for a nullable schema.</param>
     /// <param name="separator">The delimiter between adjacent items.</param>
     /// <param name="escape">Whether to percent-encode the individual items.</param>
     /// <returns>The formatted values, separated by the declared delimiter.</returns>
-    internal static string JoinValues<T>(IEnumerable<T> values, string separator, bool escape) =>
-        string.Join(separator, values.Select(value =>
+    internal static string JoinValues<T>(IEnumerable<T>? values, string separator, bool escape) =>
+        values is null ? string.Empty : string.Join(separator, values.Select(value =>
         {
             var text = Format(value);
             return escape ? Uri.EscapeDataString(text) : text;

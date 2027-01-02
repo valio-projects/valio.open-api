@@ -898,10 +898,6 @@ public class CSharpAstRenderer : CSharpAstVisitorBase<string>, ICSharpAstRendere
         CodeFormatter.AppendLine(sb, indentLevel, $"{modifiers}{type} {CSharpIdentifier.Escape(node.Name.Name)}{accessor}{initializer}{terminator}");
     }
 
-    /// <summary>Renders a method definition or signature with valid declaration modifiers.</summary>
-    /// <param name="sb">The generated source buffer.</param>
-    /// <param name="node">The method declaration.</param>
-    /// <param name="indentLevel">The enclosing indentation depth.</param>
     /// <summary>Writes a method declaration, its signature and its optional body.</summary>
     /// <param name="sb">The output buffer.</param>
     /// <param name="node">The method to render.</param>
@@ -939,7 +935,7 @@ public class CSharpAstRenderer : CSharpAstVisitorBase<string>, ICSharpAstRendere
             genericParams = $"<{string.Join(", ", node.GenericTypeParameters)}>";
         }
         
-        CodeFormatter.AppendLine(sb, indentLevel, $"{modifiers}{memberModifier}{overrideKeyword}{asyncKeyword}{returnType}{node.Name.Name}{genericParams}({parameters}){(node.IsInterfaceMethod || node.IsAbstract ? ";" : "")}");
+        CodeFormatter.AppendLine(sb, indentLevel, $"{modifiers}{memberModifier}{overrideKeyword}{asyncKeyword}{returnType}{CSharpIdentifier.Escape(node.Name.Name)}{genericParams}({parameters}){(node.IsInterfaceMethod || node.IsAbstract ? ";" : "")}");
         
         if (node.IsInterfaceMethod || node.IsAbstract)
             return;

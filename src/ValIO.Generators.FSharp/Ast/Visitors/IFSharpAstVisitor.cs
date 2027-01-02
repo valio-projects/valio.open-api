@@ -13,6 +13,11 @@ public interface IFSharpAstVisitor<TResult> : IAstVisitor<TResult>
     TResult VisitFSharpDU(FSharpDuNode node);
     TResult VisitFSharpFunction(FSharpFunctionNode node);
 
+    /// <summary>Visits a named type that shares its underlying value representation.</summary>
+    /// <param name="node">The type abbreviation to visit.</param>
+    /// <returns>The visitor-specific result.</returns>
+    TResult VisitFSharpTypeAbbreviation(FSharpTypeAbbreviationNode node) => DefaultVisit(node);
+
     /// <summary>Visits a FSharpTaskExpressionNode syntax node.</summary>
     /// <param name="node">The F# syntax to visit.</param>
     /// <returns>The visitor-specific result.</returns>

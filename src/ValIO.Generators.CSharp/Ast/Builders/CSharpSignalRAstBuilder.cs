@@ -6,12 +6,14 @@ using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Types;
 using ValIO.Generators.CSharp.Ast.Nodes;
+using ValIO.Generators.CSharp.Options;
 using ValIO.Generators.CSharp.Services;
 
 namespace ValIO.Generators.CSharp.Ast.Builders;
 
 /// <summary>Lowers the SignalR contract to C# declarations that use the official runtime.</summary>
-internal sealed class CSharpSignalRAstBuilder
+/// <param name="options">The same type mapping profile used for DTOs and HTTP signatures.</param>
+internal sealed class CSharpSignalRAstBuilder(CSharpGenerationOptions? options = null)
 {
     /// <summary>The runtime connection name, qualified to avoid model-name collisions.</summary>
     private const string ConnectionType = "global::Microsoft.AspNetCore.SignalR.Client.HubConnection";
@@ -20,16 +22,36 @@ internal sealed class CSharpSignalRAstBuilder
     private const string TaskName = "global::System.Threading.Tasks.Task";
 
     /// <summary>Applies the same wire type rules as the model generator.</summary>
-    private readonly CSharpIrTypeMapper _types = new();
+    private readonly CSharpIrTypeMapper _types = new(options?.UseDateTimeOffset ?? false, options?.ExternalTypes);
+
+    /// <summary>Controls observer and lifecycle generation independently of HTTP diagnostics.</summary>
+    private readonly bool _diagnostics = options?.SignalRDiagnostics == true;
+
+    /// <summary>Derives the interface declaration shared by the hub base and the generation step.</summary>
+    /// <param name="hub">The hub that owns the notifications.</param>
+    /// <returns>The generated interface name.</returns>
+    internal static string EventInterfaceName(IrSignalRHub hub) => "I" + hub.Name + "ClientEvents";
 
     /// <summary>Builds the server implementation surface and its typed event contract.</summary>
     /// <param name="hub">The validated SignalR hub.</param>
     /// <param name="ns">The output namespace.</param>
     /// <param name="name">The generated hub base name.</param>
     /// <returns>The compilation unit containing both declarations.</returns>
+    /// <exception cref="InvalidOperationException">A wire name conflicts with a member of its server declaration.</exception>
     internal CompilationUnitNode BuildHub(IrSignalRHub hub, string ns, string name)
     {
-        var eventsName = "I" + hub.Name + "ClientEvents";
+        var eventsName = EventInterfaceName(hub);
+        var eventNames = new HashSet<string>(StringComparer.Ordinal) { eventsName };
+        foreach (var notification in hub.Events)
+            AddMemberName(eventNames, hub, notification, notification.Name, "event");
+
+        var methodNames = new HashSet<string>(StringComparer.Ordinal)
+        {
+            name, "HubPath", "Clients", "Context", "Groups", "Finalize", "MemberwiseClone",
+        };
+        foreach (var method in hub.Methods)
+            AddMemberName(methodNames, hub, method, method.Name, "method");
+
         var events = new InterfaceDeclarationNode(new(eventsName),
             members: hub.Events.Select(BuildEventDeclaration).ToArray(),
             documentation: Doc("Events the hub may send to connected clients."));
@@ -49,27 +71,65 @@ internal sealed class CSharpSignalRAstBuilder
     /// <param name="ns">The output namespace.</param>
     /// <param name="name">The generated client name.</param>
     /// <returns>The compilation unit containing the adapter.</returns>
-    /// <exception cref="InvalidOperationException">An event exceeds the runtime delegate arity.</exception>
+    /// <exception cref="InvalidOperationException">A generated name collides or an event exceeds the runtime delegate arity.</exception>
     internal CompilationUnitNode BuildClient(IrSignalRHub hub, string ns, string name)
     {
+        var hasEventParameters = hub.Events.Any(notification => notification.Parameters.Count > 0);
+        var memberNames = new HashSet<string>(StringComparer.Ordinal) { name, "HubPath" };
+        if (hasEventParameters)
+            memberNames.Add("ParameterType");
+
         var field = new FieldDeclarationNode(new("_connection"), Type(ConnectionType), isReadOnly: true,
             documentation: Doc("The connection supplied by the application's composition."));
         var assignConnection = new BinaryExpressionNode(ConnectionMember(), BinaryOperator.Assign, Ref("connection"));
-        var constructor = new ConstructorDeclarationNode(new(name), new BlockNode([new ExpressionStatementNode(assignConnection)]),
-            parameters: [new(new("connection"), Type(ConnectionType), documentation: Doc("The configured SignalR connection."))],
-            documentation: Doc("Creates a client over a configured SignalR connection."));
+        var members = new List<DeclarationNode> { field };
+        var parameters = new List<ParameterDeclarationNode>
+        {
+            new(new("connection"), Type(ConnectionType), documentation: Doc("The configured SignalR connection.")),
+        };
+        var assignments = new List<StatementNode> { new ExpressionStatementNode(assignConnection) };
+        if (_diagnostics)
+        {
+            memberNames.UnionWith(["StartAsync", "StopAsync", "Dispose"]);
+            members.Add(new FieldDeclarationNode(new("_diagnostics"), Type("ValioSignalRDiagnostics"), isReadOnly: true,
+                documentation: Doc("Tracks this adapter's subscriptions and connection notifications.")));
+            var observer = new NullableTypeNode(new GenericTypeNode(new("global::System.Action"), [Type("ValioSignalRDiagnostic")]));
+            parameters.Add(new(new("onValioDiagnostic"), observer, defaultValue: new LiteralExpressionNode(null, LiteralKind.Null),
+                documentation: Doc("An optional observer of safe metadata. It may be called on multiple threads.")));
+            var create = new CallExpressionNode(Ref("ValioSignalRDiagnostics"),
+                [Ref("connection"), Literal(hub.Name), Ref("onValioDiagnostic")], isNewExpression: true);
+            assignments.Add(new ExpressionStatementNode(new BinaryExpressionNode(DiagnosticMember(), BinaryOperator.Assign, create)));
+        }
+        members.Add(new ConstructorDeclarationNode(new(name), new BlockNode(assignments), parameters: parameters,
+            documentation: Doc(_diagnostics
+                ? "Observes a borrowed connection. Use StartAsync for initial connection diagnostics and dispose this adapter to detach its handlers."
+                : "Creates a client over a configured SignalR connection.")));
+        members.Add(BuildPath(hub.Path));
+        if (_diagnostics)
+        {
+            members.Add(BuildConnectionOperation("StartAsync", "Starts the supplied connection and reports the initial attempt."));
+            members.Add(BuildConnectionOperation("StopAsync", "Stops the supplied connection without disposing it."));
+            members.Add(new MethodDeclarationNode(new("Dispose"), Type("void"),
+                body: new BlockNode([new ExpressionStatementNode(new CallExpressionNode(DiagnosticMember("Dispose")))]),
+                documentation: Doc("Removes this adapter's subscriptions and lifecycle callbacks. The caller retains the connection.")));
+        }
+        foreach (var method in hub.Methods)
+        {
+            AddMemberName(memberNames, hub, method, method.Name, "method");
+            members.Add(BuildInvocation(method));
+        }
 
-        var members = new List<DeclarationNode> { field, constructor, BuildPath(hub.Path) };
-        members.AddRange(hub.Methods.Select(BuildInvocation));
         foreach (var notification in hub.Events)
         {
             if (notification.Parameters.Count > 16)
                 throw new InvalidOperationException($"SignalR event '{hub.Name}.{notification.Name}' exceeds the C# delegate arity of 16.");
 
-            members.Add(BuildSubscription(notification));
+            var subscriptionName = $"On{char.ToUpperInvariant(notification.Name[0])}{notification.Name[1..]}";
+            AddMemberName(memberNames, hub, notification, subscriptionName, "event");
+            members.Add(BuildSubscription(notification, subscriptionName));
         }
 
-        if (hub.Events.Any(notification => notification.Parameters.Count > 0))
+        if (hasEventParameters)
         {
             members.Add(new MethodDeclarationNode(new("ParameterType"), Type("global::System.Type"),
                 body: Return(new TypeOfExpressionNode(Type("T"))), accessModifier: AccessModifier.Private,
@@ -81,8 +141,36 @@ internal sealed class CSharpSignalRAstBuilder
         }
 
         var client = new ClassDeclarationNode(new(name), isSealed: true, members: members,
+            baseTypes: _diagnostics ? [Type("global::System.IDisposable")] : null,
             documentation: Doc("Invokes hub methods and subscribes to notifications using an existing connection."));
         return BuildFile(ns, [client], client: true);
+    }
+
+    /// <summary>Builds a cancellation-aware operation on the application-owned connection.</summary>
+    /// <param name="method">The client and runtime operation name.</param>
+    /// <param name="summary">The operation's public contract.</param>
+    /// <returns>The generated start or stop operation.</returns>
+    private static MethodDeclarationNode BuildConnectionOperation(string method, string summary) =>
+        new(new(method), Type(TaskName),
+            [new(new("cancellationToken"), Type("global::System.Threading.CancellationToken"),
+                defaultValue: new DefaultExpressionNode(), documentation: Doc("Cancellation of the connection operation."))],
+            Return(new CallExpressionNode(DiagnosticMember(method), [Ref("cancellationToken")])), documentation: Doc(summary))
+        {
+            RemarksDocumentation = "ValioSignalRException and ValioSignalRCanceledException retain the original cause. Only their Diagnostic is intended for telemetry.",
+            ReturnsDocumentation = "The asynchronous connection operation.",
+        };
+
+    /// <summary>Checks an emitted member against the identifiers in the same declaration.</summary>
+    /// <param name="names">The identifiers already in use.</param>
+    /// <param name="hub">The source hub shown in diagnostics.</param>
+    /// <param name="call">The source method or event.</param>
+    /// <param name="emittedName">The identifier used in the C# declaration.</param>
+    /// <param name="kind">The contract member kind shown in diagnostics.</param>
+    /// <exception cref="InvalidOperationException">The emitted identifier is already in use.</exception>
+    private static void AddMemberName(HashSet<string> names, IrSignalRHub hub, IrSignalRCall call, string emittedName, string kind)
+    {
+        if (!names.Add(emittedName))
+            throw new InvalidOperationException($"SignalR {kind} '{hub.Name}.{call.Name}' generates member '{emittedName}', which conflicts with a generated or inherited member.");
     }
 
     /// <summary>Creates a file with the nullable context and the imports required by the mapped types.</summary>
@@ -136,23 +224,33 @@ internal sealed class CSharpSignalRAstBuilder
         var parameters = Parameters(call);
         var arguments = new CollectionExpressionNode(parameters.Select(parameter =>
             (ExpressionNode)new IdentifierExpressionNode(parameter.Name)).ToArray());
+        var token = "valioToken";
+        while (call.Parameters.Any(parameter => parameter.Name == token))
+            token += "_";
+        var resultType = call.Result is null ? null : _types.MapType(call.Result);
         var invoke = new CallExpressionNode(ConnectionMember("InvokeCoreAsync"),
-            [Literal(call.Name), arguments, Ref(cancellation)],
-            genericTypeArgument: call.Result is null ? null : _types.MapType(call.Result));
+            [Literal(call.Name), arguments, Ref(_diagnostics ? token : cancellation)], genericTypeArgument: resultType);
+        if (_diagnostics)
+            invoke = new CallExpressionNode(DiagnosticMember("InvokeAsync"),
+                [Literal(call.Name), new LambdaExpressionNode(new(token), invoke), Ref(cancellation)], genericTypeArgument: resultType);
 
         return new MethodDeclarationNode(new(CSharpIdentifier.Escape(call.Name)), TaskType(call.Result),
             [.. parameters, new(new(cancellation), Type("global::System.Threading.CancellationToken"),
                 defaultValue: new DefaultExpressionNode(), documentation: Doc("Cancellation of the local invocation wait."))],
             Return(invoke), documentation: Doc($"Invokes {call.Name} on the connected hub."))
         {
+            RemarksDocumentation = _diagnostics
+                ? "Inspect Diagnostic on ValioSignalRException or ValioSignalRCanceledException for the stage and outcome. InnerException may contain private data."
+                : null,
             ReturnsDocumentation = "The asynchronous hub result.",
         };
     }
 
     /// <summary>Builds the event binder and handler invocation using the declared positional argument types.</summary>
     /// <param name="notification">The outgoing event signature.</param>
+    /// <param name="subscriptionName">The validated name of the C# subscription method.</param>
     /// <returns>The client method returning the individual subscription handle.</returns>
-    private MethodDeclarationNode BuildSubscription(IrSignalRCall notification)
+    private MethodDeclarationNode BuildSubscription(IrSignalRCall notification, string subscriptionName)
     {
         var parameterTypes = notification.Parameters.Select(parameter => _types.MapType(parameter.Type)).ToArray();
         var handlerType = new GenericTypeNode(new("global::System.Func"), [.. parameterTypes, Type(TaskName)]);
@@ -165,13 +263,17 @@ internal sealed class CSharpSignalRAstBuilder
         }).ToArray();
         var handler = new LambdaExpressionNode(new("arguments"), new CallExpressionNode(Ref("handler"), arguments));
         var subscribe = new CallExpressionNode(ConnectionMember("On"),
-            [Literal(notification.Name), new CollectionExpressionNode(binders), handler]);
-        var subscriptionName = $"On{char.ToUpperInvariant(notification.Name[0])}{notification.Name[1..]}";
-
+            [Literal(notification.Name), new CollectionExpressionNode(binders), _diagnostics ? Ref("callback") : handler]);
+        if (_diagnostics)
+            subscribe = new CallExpressionNode(DiagnosticMember("Subscribe"),
+                [Literal(notification.Name), new LambdaExpressionNode(new("callback"), subscribe), handler]);
         return new MethodDeclarationNode(new(subscriptionName), Type("global::System.IDisposable"),
             [new(new("handler"), handlerType, documentation: Doc("The callback invoked with the notification arguments."))],
             Return(subscribe), documentation: Doc($"Subscribes to the {notification.Name} notification."))
         {
+            RemarksDocumentation = _diagnostics
+                ? "Each registration has its own lifetime. Event diagnostics begin after SignalR binds the notification. Disposing this client removes every remaining registration it owns."
+                : null,
             ReturnsDocumentation = "A subscription handle which removes this handler when disposed.",
         };
     }
@@ -204,6 +306,15 @@ internal sealed class CSharpSignalRAstBuilder
     {
         var connection = new MemberAccessExpressionNode(Ref("this"), new("_connection"));
         return member is null ? connection : new MemberAccessExpressionNode(connection, new(member));
+    }
+
+    /// <summary>References the per-client observation context without ambiguity with wire arguments.</summary>
+    /// <param name="member">An optional operation on the observation context.</param>
+    /// <returns>The field or its selected member.</returns>
+    private static MemberAccessExpressionNode DiagnosticMember(string? member = null)
+    {
+        var diagnostics = new MemberAccessExpressionNode(Ref("this"), new("_diagnostics"));
+        return member is null ? diagnostics : new MemberAccessExpressionNode(diagnostics, new(member));
     }
 
     /// <summary>Builds a body containing the returned expression.</summary>

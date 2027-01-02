@@ -46,6 +46,7 @@ public sealed class FSharpAstRenderer : FSharpAstVisitorBase<string>, IFSharpAst
         return sb.ToString();
     }
 
+    /// <inheritdoc />
     public override string VisitFSharpRecord(FSharpRecordNode node)
     {
         var sb = new StringBuilder();
@@ -61,12 +62,15 @@ public sealed class FSharpAstRenderer : FSharpAstVisitorBase<string>, IFSharpAst
         sb.AppendLine($"type {node.Name.Name} = {{");
         foreach (var field in node.Fields)
         {
+            if (field.WireName is not null)
+                sb.AppendLine($"{Indent(1)}[<System.Text.Json.Serialization.JsonPropertyName({RenderLiteralValue(field.WireName, LiteralKind.String)})>]");
             sb.AppendLine($"{Indent(1)}{field.Name}: {RenderType(field.Type)}");
         }
         sb.AppendLine("}");
         return sb.ToString();
     }
 
+    /// <inheritdoc />
     public override string VisitFSharpDU(FSharpDuNode node)
     {
         var sb = new StringBuilder();
@@ -86,6 +90,14 @@ public sealed class FSharpAstRenderer : FSharpAstVisitorBase<string>, IFSharpAst
                 sb.AppendLine($"{Indent(1)}| {c.Name} of {RenderType(c.Payload)}");
             else
                 sb.AppendLine($"{Indent(1)}| {c.Name}");
+        }
+        if (node.Cases.All(item => item.WireValue is not null && item.Payload is null))
+        {
+            sb.AppendLine($"{Indent(1)}/// Returns the exact HTTP value declared by the schema.");
+            sb.AppendLine($"{Indent(1)}member this.ToWireValue() =");
+            sb.AppendLine($"{Indent(2)}match this with");
+            foreach (var item in node.Cases)
+                sb.AppendLine($"{Indent(2)}| {node.Name.Name}.{item.Name} -> {RenderLiteralValue(item.WireValue, LiteralKind.String)}");
         }
         return sb.ToString();
     }
@@ -116,12 +128,27 @@ public sealed class FSharpAstRenderer : FSharpAstVisitorBase<string>, IFSharpAst
         return sb.ToString();
     }
 
+    /// <inheritdoc />
+    public override string VisitFSharpTypeAbbreviation(FSharpTypeAbbreviationNode node)
+    {
+        var sb = new StringBuilder();
+        if (node.Documentation is { Text: var text } && !string.IsNullOrWhiteSpace(text))
+            AppendDocComment(sb, indent: 0, text);
+        sb.AppendLine($"type {node.Name.Name} = {RenderType(node.Target)}");
+        return sb.ToString();
+    }
+
+    /// <summary>Dispatches a declaration to its F# printer.</summary>
+    /// <param name="declaration">The declaration emitted in a generated module.</param>
+    /// <returns>The rendered declaration.</returns>
+    /// <exception cref="NotSupportedException">The declaration has no F# representation.</exception>
     private string RenderDeclaration(DeclarationNode declaration) =>
         declaration switch
         {
             FSharpRecordNode r   => VisitFSharpRecord(r),
             FSharpDuNode d       => VisitFSharpDU(d),
             FSharpFunctionNode f => VisitFSharpFunction(f),
+            FSharpTypeAbbreviationNode a => VisitFSharpTypeAbbreviation(a),
             _ => throw new NotSupportedException(
                 $"Cannot render declaration of type {declaration.GetType().Name} in F# file"),
         };
@@ -192,6 +219,8 @@ public sealed class FSharpAstRenderer : FSharpAstVisitorBase<string>, IFSharpAst
     public override string VisitCallExpression(CallExpressionNode node)
     {
         var target = Visit(node.Target);
+        if (node.IsLambda && node.LambdaBody is { } body)
+            return $"(fun {target} -> {Visit(body)})";
         var args = string.Join(", ", node.Arguments.Select(Visit));
         var types = node.GenericTypeArgument is null ? "" : $"<{RenderType(node.GenericTypeArgument)}>";
         return $"{target}{types}({args})";
@@ -272,8 +301,12 @@ public sealed class FSharpAstRenderer : FSharpAstVisitorBase<string>, IFSharpAst
         $"let! {node.Name.Name} = {Visit(node.Computation)}";
 
     /// <inheritdoc />
-    public override string VisitFSharpMatchOption(FSharpMatchOptionNode node) =>
-        $"match {Visit(node.Option)} with\n| Some {node.PresentName.Name} -> {Visit(node.Present)}\n| None -> ()";
+    public override string VisitFSharpMatchOption(FSharpMatchOptionNode node)
+    {
+        var body = Visit(node.Present);
+        var branch = body.Contains('\n') ? "\n" + IndentLines(body, 1) : " " + body;
+        return $"match {Visit(node.Option)} with\n| Some {node.PresentName.Name} ->{branch}\n| None -> ()";
+    }
 
     /// <inheritdoc />
     public override string VisitFSharpApplication(FSharpApplicationNode node)
@@ -300,8 +333,9 @@ public sealed class FSharpAstRenderer : FSharpAstVisitorBase<string>, IFSharpAst
     private static string IndentLines(string source, int level) =>
         string.Join("\n", source.Split('\n').Select(line => Indent(level) + line.TrimEnd('\r')));
 
+    /// <inheritdoc />
     public override string VisitForEachStatement(ForEachStatementNode node) =>
-        $"for {node.Variable.Name} in {Visit(node.Collection)} do\n{Visit(node.Body)}";
+        $"for {node.Variable.Name} in {Visit(node.Collection)} do\n{IndentLines(Visit(node.Body), 1)}";
 
     public override string VisitExpressionStatement(ExpressionStatementNode node) =>
         Visit(node.Expression);

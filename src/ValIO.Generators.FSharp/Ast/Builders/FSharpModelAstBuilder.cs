@@ -26,6 +26,7 @@ public sealed class FSharpModelAstBuilder(INamingConverter namingConverter, FSha
         var namespaceEnd = moduleName.LastIndexOf('.');
         var modelsNamespace = namespaceEnd < 0 ? "Generated.Models" : moduleName[..namespaceEnd];
         var referencedTypes = model.Properties.Select(property => property.Type)
+            .Concat(model.ScalarType is { } scalar ? [scalar] : [])
             .Concat(model.Composition?.Types ?? []);
         var opens = FSharpModelImports.Collect(referencedTypes, modelsNamespace, moduleName).Append("System").ToArray();
         // OneOf/AnyOf compose into a DU; everything else is a record.
@@ -38,11 +39,25 @@ public sealed class FSharpModelAstBuilder(INamingConverter namingConverter, FSha
                 opens: opens);
         }
 
-        var record = BuildRecord(model);
+        DeclarationNode declaration = model.ScalarType is not null || model.Properties.Count == 0
+            ? BuildTypeAbbreviation(model)
+            : BuildRecord(model);
         return new FSharpFileNode(
             moduleName: moduleName,
-            declarations: [record],
+            declarations: [declaration],
             opens: opens);
+    }
+
+    /// <summary>Emits named scalar and collection values without wrapping their JSON representation.</summary>
+    /// <param name="model">The IR alias or object schema without declared fields.</param>
+    /// <returns>A type abbreviation preserving the underlying wire value.</returns>
+    private FSharpTypeAbbreviationNode BuildTypeAbbreviation(IrModel model)
+    {
+        var target = model.ScalarType is { } scalar
+            ? typeMapper.MapType(scalar)
+            : new DictionaryTypeNode(new SimpleTypeNode(new("string")), new SimpleTypeNode(new("obj")));
+        return new FSharpTypeAbbreviationNode(new(namingConverter.ToPascalCase(model.Name)), target,
+            string.IsNullOrWhiteSpace(model.Description) ? null : new CommentNode(model.Description, CommentKind.MultiLine));
     }
 
     /// <summary>Builds record fields with source presence represented through option types.</summary>
@@ -51,14 +66,17 @@ public sealed class FSharpModelAstBuilder(INamingConverter namingConverter, FSha
     private FSharpRecordNode BuildRecord(IrModel model)
     {
         var fields = new List<FSharpRecordNode.Field>(model.Properties.Count);
+        var usedNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var prop in model.Properties)
         {
             var pascalName = namingConverter.ToPascalCase(prop.Name);
+            while (!usedNames.Add(pascalName))
+                pascalName += "_";
             var safeName = FSharpReservedNames.Avoid(pascalName);
             var mapped = typeMapper.MapType(prop.Type);
             var isOptional = typeMapper.IsOptionalInLanguage(prop);
             var finalType = isOptional ? EnsureNullable(mapped) : mapped;
-            fields.Add(new FSharpRecordNode.Field(safeName, finalType));
+            fields.Add(new FSharpRecordNode.Field(safeName, finalType, prop.OriginalName));
         }
 
         return new FSharpRecordNode(

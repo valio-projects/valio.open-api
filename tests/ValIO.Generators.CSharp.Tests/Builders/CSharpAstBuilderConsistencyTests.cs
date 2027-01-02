@@ -301,6 +301,28 @@ public sealed class CSharpAstBuilderConsistencyTests
         build.Should().Throw<NotSupportedException>().WithMessage("*incompatible media schemas for HTTP 200*");
     }
 
+    /// <summary>Rejects missing, unused and malformed path placeholders before rendering a client.</summary>
+    /// <param name="path">An invalid path for the one declared item-id parameter.</param>
+    [TestCase("/items/{item_id}")]
+    [TestCase("/items/{item-id")]
+    [TestCase("/items/{item-id}}")]
+    [TestCase("/items")]
+    public void PathTemplate_MustMatchOriginalNames(string path)
+    {
+        var operation = new IrOperation(OperationWithResponses(new IrResponse { StatusCode = "204" }))
+        {
+            Path = path,
+            PathParameters = [new()
+            {
+                Name = "item_id", OriginalName = "item-id", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String },
+                IsRequired = true
+            }]
+        };
+        var builder = new CSharpAstBuilder(new CSharpNamingConverter(), CSharpDocumentFixture.Context([], []));
+        var build = () => builder.BuildMethod(operation);
+        build.Should().Throw<InvalidOperationException>().WithMessage("*path*");
+    }
+
     /// <summary>Serializes array query and header values using the declared delimiters.</summary>
     [Test]
     public void ParameterArrays_PreserveQueryExpansionAndHeaderWireNames()

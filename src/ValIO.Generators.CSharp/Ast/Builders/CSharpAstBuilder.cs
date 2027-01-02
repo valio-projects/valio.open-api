@@ -20,6 +20,7 @@ using ValIO.Core.Utilities;
 using ValIO.Generators.CSharp.Ast.Nodes;
 using ValIO.Generators.CSharp.Models;
 using ValIO.Generators.CSharp.Options;
+using ValIO.Generators.CSharp.Services;
 
 namespace ValIO.Generators.CSharp.Ast.Builders;
 
@@ -1101,6 +1102,54 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         }
     }
 
+    /// <summary>Expands each original path placeholder once per occurrence, retaining the gateway base path.</summary>
+    /// <param name="operation">The operation with its original template and collision-free source names.</param>
+    /// <returns>Literal path fragments and individually escaped values in wire order.</returns>
+    /// <exception cref="InvalidOperationException">The template is malformed or disagrees with its parameters.</exception>
+    /// <exception cref="NotSupportedException">The declared path style cannot represent the argument.</exception>
+    private static IEnumerable<ExpressionNode> BuildHttpPath(IrOperation operation)
+    {
+        var path = operation.Path.TrimStart('/');
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        for (var start = 0; start < path.Length;)
+        {
+            var open = path.IndexOfAny(['{', '}'], start);
+            if (open < 0)
+            {
+                yield return new LiteralExpressionNode(path[start..], LiteralKind.String);
+                break;
+            }
+            if (open > start)
+                yield return new LiteralExpressionNode(path[start..open], LiteralKind.String);
+            var close = path.IndexOfAny(['{', '}'], open + 1);
+            if (path[open] != '{' || close <= open + 1 || path[close] != '}')
+                throw new InvalidOperationException($"C# operation '{operation.MethodName}' has a malformed path template.");
+
+            var name = path[(open + 1)..close];
+            var parameter = operation.PathParameters.FirstOrDefault(item => item.OriginalName == name)
+                ?? throw new InvalidOperationException($"C# operation '{operation.MethodName}' has no path parameter for '{{{name}}}'.");
+            used.Add(name);
+            var prefix = parameter.Style switch
+            {
+                null or IrParameterStyle.Simple => "",
+                IrParameterStyle.Label => ".",
+                IrParameterStyle.Matrix => $";{Uri.EscapeDataString(name)}=",
+                _ => throw new NotSupportedException($"C# path parameter '{name}' requires simple, label or matrix style.")
+            };
+            if (prefix.Length != 0)
+                yield return new LiteralExpressionNode(prefix, LiteralKind.String);
+            var argument = new IdentifierExpressionNode(new IdentifierNode(parameter.Name));
+            var delimiter = parameter.Explode == true && prefix.Length != 0 ? prefix : ",";
+            yield return UnwrapNullableOrOptional(parameter.Type) is IrArrayType
+                ? BuildJoinedParameterExpression(argument, delimiter, escape: true)
+                : BuildQueryValueExpression(argument);
+            start = close + 1;
+        }
+        foreach (var parameter in operation.PathParameters)
+            if (!used.Contains(parameter.OriginalName))
+                throw new InvalidOperationException($"C# operation '{operation.MethodName}' has no placeholder for path parameter '{parameter.OriginalName}'.");
+    }
+
     /// <summary>Builds escaped URL scalar text with invariant formatting and enum wire values.</summary>
     /// <param name="valueExpr">The source value expression.</param>
     /// <returns>An expression producing one percent-encoded URL component.</returns>
@@ -1568,7 +1617,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         return candidate;
     }
 
-    /// <summary>Resolves the client type before prefixing operations that would hide it or its validation options.</summary>
+    /// <summary>Resolves the client type before prefixing operations that would hide it or an enabled client property.</summary>
     /// <param name="client">The normalized HTTP client.</param>
     /// <returns>The original client or a copy with distinct CLR names and unchanged operation identifiers.</returns>
     private IrClient ResolveMemberNameCollisions(IrClient client)
@@ -1577,19 +1626,25 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         if (className != client.Name)
             client = new IrClient(client) { Name = className };
 
-        if (!client.Operations.Any(operation => operation.MethodName == client.Name ||
-            _options.DetailedValidation && operation.MethodName == "ValidationOptions"))
-        {
+        var reserved = new HashSet<string>(StringComparer.Ordinal) { client.Name };
+        if (_options.DetailedValidation)
+            reserved.Add("ValidationOptions");
+        if (_options.TransportDiagnostics)
+            reserved.Add("OnValioDiagnostic");
+        if (!client.Operations.Any(operation => reserved.Contains(operation.MethodName)))
             return client;
-        }
 
-        var operations = client.Operations
-            .Select(operation => operation.MethodName == client.Name ||
-                _options.DetailedValidation && operation.MethodName == "ValidationOptions"
-                ? new IrOperation(operation) { MethodName = ToPascalCase(operation.HttpMethod) + operation.MethodName,
-                    OriginalMethodName = operation.OriginalMethodName }
-                : operation)
-            .ToList();
+        var used = client.Operations.Select(operation => operation.MethodName).ToHashSet(StringComparer.Ordinal);
+        used.UnionWith(reserved);
+        var operations = client.Operations.Select(operation =>
+        {
+            if (!reserved.Contains(operation.MethodName))
+                return operation;
+            var candidate = ToPascalCase(operation.HttpMethod) + operation.MethodName;
+            while (!used.Add(candidate))
+                candidate += "_";
+            return new IrOperation(operation) { MethodName = candidate, OriginalMethodName = operation.OriginalMethodName };
+        }).ToList();
 
         return new IrClient(client) { Operations = operations };
     }
@@ -1897,8 +1952,8 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             usedNames.Add(RuleClass(operation));
         IrParameter Resolve(IrParameter parameter)
         {
-            var name = parameter.Name;
-            while (!usedNames.Add(name))
+            var name = CSharpIdentifier.Escape(parameter.Name);
+            while (!usedNames.Add(name.TrimStart('@')))
                 name += "_";
             return new IrParameter(parameter) { Name = name, OriginalName = parameter.OriginalName };
         }
@@ -2004,7 +2059,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var parameterNames = operation.PathParameters
             .Concat(operation.QueryParameters)
             .Concat(operation.HeaderParameters)
-            .Select(parameter => parameter.Name)
+            .Select(parameter => parameter.Name.TrimStart('@'))
             .ToHashSet(StringComparer.Ordinal);
 
         parameterNames.UnionWith(["request", "cancellationToken"]);
@@ -2031,6 +2086,8 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         statements.AddRange(_options.DetailedValidation
             ? BuildDetailedInputChecks(operation, Local)
             : BuildInputChecks(operation));
+        if (_options.TransportDiagnostics)
+            statements.Add(new ExpressionStatementNode(DiagnosticCall(Local, "Serializing")));
         var successResponses = GetSuccessResponses(operation);
         var successResponse = SelectSuccessResponse(successResponses);
         var streamResponse = !withResponse && IsStreamingResponse(successResponse);
@@ -2050,82 +2107,11 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 isNewExpression: true));
         statements.Add(urlBuilderVar);
         
-        // Строим URL по частям, заменяя {param} на значения
-        // A relative path retains the gateway prefix for streaming and metadata methods.
-        var basePath = operation.Path.TrimStart('/');
         var appendMethod = new MemberAccessExpressionNode(
-            @object: new IdentifierExpressionNode(new IdentifierNode(Local("urlBuilder"))),
-            member: new IdentifierNode("Append"));
-        
-        // Парсим путь и добавляем части в StringBuilder
-        var pathParts = new List<(string? Text, string? ParamName)>();
-        var currentIndex = 0;
-        
-        while (currentIndex < basePath.Length)
-        {
-            var paramStart = basePath.IndexOf('{', currentIndex);
-            if (paramStart == -1)
-            {
-                // Остаток пути без параметров
-                if (currentIndex < basePath.Length)
-                {
-                    pathParts.Add((basePath.Substring(currentIndex), null));
-                }
-                break;
-            }
-            
-            // Добавляем текст до параметра
-            if (paramStart > currentIndex)
-            {
-                pathParts.Add((basePath.Substring(currentIndex, paramStart - currentIndex), null));
-            }
-            
-            // Находим конец параметра
-            var paramEnd = basePath.IndexOf('}', paramStart);
-            if (paramEnd == -1)
-            {
-                // Некорректный формат, добавляем как есть
-                pathParts.Add((basePath.Substring(paramStart), null));
-                break;
-            }
-            
-            // Извлекаем имя параметра
-            var paramName = basePath.Substring(paramStart + 1, paramEnd - paramStart - 1);
-            pathParts.Add((Text: (string?)null, ParamName: paramName));
-            
-            currentIndex = paramEnd + 1;
-        }
-        
-        // Добавляем части в StringBuilder
-        foreach (var (text, paramName) in pathParts)
-        {
-            if (text != null)
-            {
-                // Исправляем двойное экранирование - убираем лишние кавычки
-                var appendTextCall = new CallExpressionNode(
-                    target: appendMethod,
-                    arguments: new[] { new LiteralExpressionNode(text, LiteralKind.String) }.ToImmutableList());
-                statements.Add(new ExpressionStatementNode(appendTextCall));
-            }
-            else if (paramName != null)
-            {
-                // Находим соответствующий path parameter
-                var pathParam = operation.PathParameters.FirstOrDefault(p => p.OriginalName == paramName);
-                if (pathParam != null)
-                {
-                    var paramExpr = new IdentifierExpressionNode(new IdentifierNode(pathParam.Name));
-                    var paramValue = UnwrapNullableOrOptional(pathParam.Type) is IrArrayType
-                        ? BuildJoinedParameterExpression(paramExpr, ",", escape: true)
-                        : BuildQueryValueExpression(paramExpr);
+            new IdentifierExpressionNode(new IdentifierNode(Local("urlBuilder"))), new IdentifierNode("Append"));
+        foreach (var component in BuildHttpPath(operation))
+            statements.Add(new ExpressionStatementNode(new CallExpressionNode(appendMethod, [component])));
 
-                    var appendParamCall = new CallExpressionNode(
-                        target: appendMethod,
-                        arguments: new[] { paramValue }.ToImmutableList());
-                    statements.Add(new ExpressionStatementNode(appendParamCall));
-                }
-            }
-        }
-        
         // Preserve original query names and the declared array expansion.
         if (operation.QueryParameters.Count > 0)
         {
@@ -2172,7 +2158,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                         collection: new IdentifierExpressionNode(new IdentifierNode(queryParam.Name)),
                         body: new BlockNode(new StatementNode[] { addItemStatement }.ToImmutableList()));
 
-                    statements.Add(queryParam.IsRequired
+                    statements.Add(queryParam.IsRequired && queryParam.Type is not (IrNullableType or IrOptionalType)
                         ? foreachStatement
                         : BuildNotNullGuard(queryParam.Name, foreachStatement));
                 }
@@ -2438,10 +2424,15 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                     new BlockNode(requestContentStatements.ToImmutableList())));
         }
 
+        if (_options.TransportDiagnostics)
+            requestMessageUsingBodyStatements.Add(new ExpressionStatementNode(DiagnosticCall(Local, "Sending",
+                new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("this")), new IdentifierNode("_httpClient")),
+                new IdentifierExpressionNode(new IdentifierNode(Local("requestMessage"))))));
+
         if (withResponse)
         {
             requestMessageUsingBodyStatements.AddRange(BuildMetadataSend(operation, successResponse, Local));
-            return BuildRequestBlock(statements, requestMessageVar, requestMessageUsingBodyStatements);
+            return WithTransportDiagnostics(operation, Local, BuildRequestBlock(statements, requestMessageVar, requestMessageUsingBodyStatements));
         }
 
         if (streamResponse)
@@ -2453,10 +2444,12 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                     new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("HttpCompletionOption")), new IdentifierNode("ResponseHeadersRead")),
                     new IdentifierExpressionNode(new IdentifierNode("cancellationToken")),
                 ]);
-            var streamed = new AwaitExpressionNode(send);
+            ExpressionNode streamed = new AwaitExpressionNode(send);
+            if (_options.TransportDiagnostics)
+                streamed = DiagnosticCall(Local, "Received", streamed);
             requestMessageUsingBodyStatements.Add(new ReturnStatementNode(ValidateResponseHeaders(operation)
                 ? ValidationCall(Local, "CheckedResponse", [streamed]) : streamed));
-            return BuildRequestBlock(statements, requestMessageVar, requestMessageUsingBodyStatements);
+            return WithTransportDiagnostics(operation, Local, BuildRequestBlock(statements, requestMessageVar, requestMessageUsingBodyStatements));
         }
 
         // Извлекаем данные из requestMessage для ApiException (до отправки запроса, чтобы были доступны в блоках обработки ошибок)
@@ -2490,7 +2483,9 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var sendAsyncCall = new CallExpressionNode(
             target: sendAsyncMethod,
             arguments: new[] { requestMessageExpr, cancellationTokenParam }.ToImmutableList());
-        var awaitSend = new AwaitExpressionNode(sendAsyncCall);
+        ExpressionNode awaitSend = new AwaitExpressionNode(sendAsyncCall);
+        if (_options.TransportDiagnostics)
+            awaitSend = DiagnosticCall(Local, "Received", awaitSend);
         
         // Создаем блок для вложенного using statement (responseMessage внутри requestMessage)
         // Сначала создаем переменную responseMessage
@@ -2519,6 +2514,8 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             type: new SimpleTypeNode(new IdentifierNode("string"), isPrimitive: true),
             initializer: awaitRead);
         responseMessageUsingBodyStatements.Add(responseContentVar);
+        if (_options.TransportDiagnostics)
+            responseMessageUsingBodyStatements.Add(new ExpressionStatementNode(DiagnosticCall(Local, "Processing")));
         
         // Извлекаем данные из responseMessage для ApiException
         var statusCodeAccess = new MemberAccessExpressionNode(
@@ -2575,6 +2572,9 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         // If statement для обработки success/error
         var ifStatements = new List<StatementNode>();
         var elseStatements = new List<StatementNode>();
+
+        if (_options.TransportDiagnostics && successType != null)
+            ifStatements.Add(new ExpressionStatementNode(DiagnosticCall(Local, "Validating")));
         
         // Keep text scalar decoding and JSON validation on the same typed path.
         var hasText = MetadataRepresentations(operation).Any(entry => entry.Type is not null &&
@@ -2646,7 +2646,12 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                         genericTypeArgument: successType)
                     : new AwaitExpressionNode(deserializeCall));
 
-            var readBodyStatements = new List<StatementNode> { responseVar };
+            var readBodyStatements = new List<StatementNode>();
+            if (_options.TransportDiagnostics)
+                readBodyStatements.Add(new ExpressionStatementNode(DiagnosticCall(Local, "Decoding")));
+            readBodyStatements.Add(responseVar);
+            if (_options.TransportDiagnostics)
+                readBodyStatements.Add(new ExpressionStatementNode(DiagnosticCall(Local, "Validating")));
             var responseExpr = new IdentifierExpressionNode(new IdentifierNode(Local("response")));
             var schemaType = successResponse?.Type is IrOptionalType optional ? optional.InnerType : successResponse?.Type;
             if (schemaType is not (IrNullableType or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Null }))
@@ -2728,7 +2733,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         // Добавляем using для responseMessage в requestMessageUsingBodyStatements (который уже содержит объявления requestUri и httpMethod)
         requestMessageUsingBodyStatements.Add(responseMessageUsing);
         
-        return BuildRequestBlock(statements, requestMessageVar, requestMessageUsingBodyStatements);
+        return WithTransportDiagnostics(operation, Local, BuildRequestBlock(statements, requestMessageVar, requestMessageUsingBodyStatements));
     }
 
     /// <summary>Completes request generation with a scope that disposes request content for both response modes.</summary>
@@ -2898,11 +2903,12 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <returns>True when the contract declares a body, including a JSON value that may be null.</returns>
     private static bool RequiresBody(IrResponse? response) => response?.Type is not null and not IrOptionalType;
 
-    /// <summary>Reports a successful response with invalid content without exposing its payload or parser error.</summary>
+    /// <summary>Reports a successful response with invalid content without copying its payload into the error message.</summary>
     /// <param name="local">The method's allocated local names.</param>
     /// <param name="message">The constant error message for callers.</param>
+    /// <param name="cause">The native parser error retained locally when diagnostics are enabled.</param>
     /// <returns>An API exception that preserves HTTP status and operation context.</returns>
-    private ThrowStatementNode BuildInvalidSuccessBodyThrow(Func<string, string> local, string message) => new(BuildApiExceptionCall(
+    private ThrowStatementNode BuildInvalidSuccessBodyThrow(Func<string, string> local, string message, ExpressionNode? cause = null) => new(BuildApiExceptionCall(
         requestUri: new IdentifierExpressionNode(new IdentifierNode(local("requestUri"))),
         httpMethod: new IdentifierExpressionNode(new IdentifierNode(local("httpMethod"))),
         statusCode: new IdentifierExpressionNode(new IdentifierNode(local("statusCode"))),
@@ -2910,7 +2916,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         version: new IdentifierExpressionNode(new IdentifierNode(local("version"))),
         content: new LiteralExpressionNode("null", LiteralKind.Null),
         message: new LiteralExpressionNode(message, LiteralKind.String),
-        innerException: null));
+        innerException: cause));
 
     /// <summary>Resolves the JSON or streaming representations that share the generated C# response signature.</summary>
     /// <param name="operation">The operation whose successful responses are exposed by the client.</param>
@@ -3124,6 +3130,14 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             isReadOnly: true,
             defaultValue: null);
         members.Add(httpClientField);
+
+        if (_options.TransportDiagnostics)
+        {
+            members.Add(new PropertyDeclarationNode(new IdentifierNode("OnValioDiagnostic"),
+                new NullableTypeNode(new GenericTypeNode(new IdentifierNode("Action"), [BuildSimpleType("ValioCallDiagnostic")])),
+                accessor: PropertyAccessorKind.GetInit,
+                documentation: new CommentNode("Observes immutable HTTP diagnostics. Observer exceptions are ignored.", CommentKind.Xml)));
+        }
 
         if (_options.DetailedValidation)
         {

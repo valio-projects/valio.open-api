@@ -1,6 +1,6 @@
 # ValIO.Generators.CSharp
 
-The **C#** generator plugin (`LanguageId = "csharp"`). Generates POCO/record models and a typed
+The **C#** generator plugin (`LanguageId = "csharp"`). Generates class models and a typed
 `HttpClient` client using `System.Text.Json`.
 
 - HTTP client: `HttpClient`. Serialization: System.Text.Json.
@@ -8,6 +8,93 @@ The **C#** generator plugin (`LanguageId = "csharp"`). Generates POCO/record mod
 
 Layout: `*GeneratorPlugin.cs` (entry point), `Steps/`, `Ast/` (nodes, builders, renderers), `Options/`.
 See the [Developer Guide](../../docs/DEVELOPER_GUIDE.md).
+
+## HTTP transport diagnostics
+
+Set `transportDiagnostics` in the C# generator options. It defaults to `false`. The following profile also enables structured schema errors and response metadata so both are available in the examples.
+
+```json
+{
+  "namespace": "Generated.Contracts",
+  "transportDiagnostics": true,
+  "detailedValidation": true,
+  "generateResponseMetadata": true
+}
+```
+
+Attach the observer to the concrete client. The [HTTP integration example](../../tests/ValIO.Generators.CSharp.Tests/CSharpGeneratedCompilationTests.TransportDiagnostics.cs) uses an `Orders` client with `Read(string, string, CancellationToken)`. Supply the application's configured `HttpClient` with its base address. Pass unescaped parameter values. For example, `a/b` occupies one path component as `a%2Fb`.
+
+```csharp
+using Generated.Contracts;
+
+var api = new Orders(http)
+{
+    OnValioDiagnostic = d => Console.WriteLine(
+        $"{d.OperationId} {d.Method} {d.Path} {d.Stage} {d.Code} {d.Status}")
+};
+
+try
+{
+    var value = await api.Read("a/b", "open", cancellationToken);
+}
+catch (ValioCallCanceledException) when (cancellationToken.IsCancellationRequested)
+{
+    throw;
+}
+catch (ValioCallException error) when (error.InnerException is ApiValidationException validation)
+{
+    foreach (var issue in validation.Issues)
+        Console.WriteLine($"{issue.Path} {issue.Code}");
+    throw;
+}
+```
+
+Each invocation owns its diagnostic state. The callback runs synchronously and concurrent operations can call it on different threads. Keep it short and thread-safe. The client ignores observer exceptions. When a call throws, the observer has already seen the failure. Count it once.
+
+Use `d.Phase` in C# and `d.Stage` to compare observations with [F#](../ValIO.Generators.FSharp/README.md#http-transport-diagnostics) and other generated clients.
+
+| `ValioCallPhase` | `Stage` | `Code` |
+|---|---|---|
+| `RequestValidation` | `request-validation` | `request_validation_failed` |
+| `RequestSerialization` | `request-serialization` | `request_serialization_failed` |
+| `Transport` | `transport` | `request_sent`, `transport_failed`, `cancelled`, `timeout` |
+| `ResponseReceive` | `response-receive` | `response_received`, `response_receive_failed` |
+| `Http` | `http` | `http_error` |
+| `ResponseJson` | `response-json` | `invalid_json` |
+| `ResponseValidation` | `response-validation` | `response_validation_failed` |
+| `ResponseProcessing` | `response-processing` | `response_processing_failed` |
+
+### Reading an HTTP outcome
+
+- `request_sent` marks entry into `HttpClient.SendAsync`. Deferred JSON serialization can still fail. Retries within a handler appear as a single dispatch to the generated client.
+- `response_received` means the generated code has a response with a valid status. Decoding and validation can still fail. If buffering fails before `HttpClient` returns the response, the status can be absent.
+- An ordinary method can throw after `http_error`. A declared 409 returned by `ReadWithResponse` can carry a typed body. In basic validation mode, a metadata response can retain its status and headers after decoding fails. Use `TryGetBody<T>` before consuming a body. For streaming methods the caller owns the returned `HttpResponseMessage`, its disposal and any subsequent read errors.
+- `ValioCallException.Diagnostic` describes a fault. `ValioCallCanceledException` derives from `OperationCanceledException` and retains the native token. A timeout can surface through either wrapper depending on the underlying exception. Use `Diagnostic.Code` to distinguish `timeout` from `cancelled`.
+
+Send only `Diagnostic` to telemetry. It contains the operation ID, verb, path template, optional status, validated UUIDs from `X-Request-Id` and `X-Response-Id`, a trace ID from `X-Trace-Id` or `traceparent`, and an optional `RetryAfterSeconds` delay. The delay is measured in whole seconds and leaves the retry decision to the caller. Keep identifiers out of metric labels. `InnerException` preserves the underlying error for local inspection and can contain private values.
+
+### HTTP traces and metrics
+
+`transportDiagnostics` provides observations without registering instruments. C# also supports independent `generateTraces` and `generateMetrics` decorators. With both enabled, use the application's long-lived `ActivitySource` and `Meter`. The example names below are chosen by the application. Configure listeners for those names.
+
+```csharp
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
+using Generated.Contracts;
+
+using var source = new ActivitySource("Orders.Http");
+using var meter = new Meter("Orders.Http");
+var observed = new OrdersTelemetryDecorator(api, source, new HttpClientMetrics(meter));
+var result = await observed.ReadWithResponse("a/b", "open", cancellationToken);
+```
+
+The decorator emits `requests.success` and `requests.error` counters in `requests` and the `request.duration` histogram in `seconds`. Configuring `serviceName` prefixes each name with `<serviceName>.`. Dimensions are `client` and `method`. The counters follow task completion. A returned 409 counts as a completed call even though the observer reports `http_error`. The trace decorator can include exception messages and stack traces. Review its output separately from the safe callback before enabling export.
+
+## SignalR contracts
+
+The adapter uses the application's `HubConnection`. Each generated subscription returns its own `IDisposable`. Use `signalRDiagnostics` for callbacks, `signalROpenTelemetry` for callbacks plus client spans and metrics, and `generateSignalRHubs` for typed server bases and client event interfaces. All three default to `false`. HTTP instrumentation is configured separately.
+
+See [SignalR client and server diagnostics](docs/signalr-diagnostics.md) for a typed client callback, exception handling, independent subscriptions, OpenTelemetry registration, units and a server-side `IHubFilter`.
 
 ## Detailed HTTP validation
 
@@ -42,6 +129,8 @@ These media types work with either validation profile.
 - If an operation declares compatible JSON and text schemas for one success status, the ordinary method prefers JSON in its Accept header. Different result types still require an explicit union.
 
 ## Validation diagnostics
+
+The following catch block assumes `detailedValidation` is enabled and `transportDiagnostics` is disabled. With both enabled, inspect the inner `ApiValidationException` as shown in [HTTP transport diagnostics](#http-transport-diagnostics).
 
 ```csharp
 try
