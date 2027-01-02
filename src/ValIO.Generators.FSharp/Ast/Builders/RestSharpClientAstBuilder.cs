@@ -8,6 +8,7 @@ using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
+using ValIO.Core.IR.Utilities;
 using ValIO.Generators.FSharp.Ast.Nodes;
 
 namespace ValIO.Generators.FSharp.Ast.Builders;
@@ -28,6 +29,8 @@ public sealed partial class RestSharpClientAstBuilder(INamingConverter namingCon
     /// <param name="client">The operations grouped into the generated API module.</param>
     /// <param name="moduleName">The fully qualified output module.</param>
     /// <returns>A client module with explicit model imports and cancellation-aware operations.</returns>
+    /// <exception cref="InvalidOperationException">A path parameter and its placeholder do not agree.</exception>
+    /// <exception cref="NotSupportedException">The parameter style or combination of success payloads cannot be represented.</exception>
     public FSharpFileNode BuildFile(IrClient client, string moduleName) => BuildFile(client, moduleName, null);
 
     /// <summary>Builds operations and optionally instruments their request and response boundaries.</summary>
@@ -35,6 +38,8 @@ public sealed partial class RestSharpClientAstBuilder(INamingConverter namingCon
     /// <param name="moduleName">The fully qualified output module.</param>
     /// <param name="diagnosticsModule">The generated runtime module, or null when diagnostics are disabled.</param>
     /// <returns>A client module with a companion function per operation when diagnostics are enabled.</returns>
+    /// <exception cref="InvalidOperationException">A path parameter and its placeholder do not agree.</exception>
+    /// <exception cref="NotSupportedException">The parameter style or combination of success payloads cannot be represented.</exception>
     public FSharpFileNode BuildFile(IrClient client, string moduleName, string? diagnosticsModule)
     {
         var functions = new List<DeclarationNode>(client.Operations.Count);
@@ -63,6 +68,8 @@ public sealed partial class RestSharpClientAstBuilder(INamingConverter namingCon
     /// <param name="boundNames">The public operation and companion names reserved in the same module.</param>
     /// <param name="diagnosticsModule">The generated runtime module, or null when diagnostics are disabled.</param>
     /// <returns>The executable F# declarations in dependency order.</returns>
+    /// <exception cref="InvalidOperationException">The operation has an invalid path template.</exception>
+    /// <exception cref="NotSupportedException">A parameter style or success payload cannot be represented by this operation.</exception>
     private IEnumerable<FSharpFunctionNode> BuildFunctions(IrOperation op, HashSet<string> boundNames, string? diagnosticsModule)
     {
         var methodName = OperationName(op);
@@ -74,7 +81,7 @@ public sealed partial class RestSharpClientAstBuilder(INamingConverter namingCon
         var localNames = new HashSet<string>(StringComparer.Ordinal)
         {
             "client", "cancellationToken", "req", "response", "__valioOptions", "__valioCall",
-            "isNull", "box", "string", "ignore", "int", "not", "raise", "task", "__valioItem",
+            "isNull", "box", "string", "ignore", "int", "not", "raise", "task", "__valioItem", "__valioDecoded",
         };
         if (op.RequestBody is not null)
             localNames.Add("body");
@@ -106,15 +113,13 @@ public sealed partial class RestSharpClientAstBuilder(INamingConverter namingCon
         }
 
         parameters.Add(new FSharpFunctionNode.Parameter("cancellationToken", new SimpleTypeNode(new IdentifierNode("CancellationToken"))));
-        var successResponse = op.Responses.FirstOrDefault(response =>
-            (int.TryParse(response.StatusCode, out var code) && code is >= 200 and < 300 || response.StatusCode == "2XX") && response.Type != null);
-        var payload = successResponse?.Type == null
-            ? new SimpleTypeNode(new IdentifierNode("unit"))
-            : typeMapper.MapType(successResponse.Type);
+        var (resultType, bodyless) = ResolveSuccessBody(op);
+        var payload = resultType ?? new SimpleTypeNode(new IdentifierNode("unit"));
+        if (bodyless is not null)
+            payload = new NullableTypeNode(payload);
         TypeNode returnType = new GenericTypeNode(new IdentifierNode("Task"), [payload]);
 
-        var resultType = successResponse?.Type is null ? null : payload;
-        var body = BuildFunctionBody(op, methodName, resultType, diagnosticsModule, bindings);
+        var body = BuildFunctionBody(op, methodName, resultType, bodyless, diagnosticsModule, bindings);
         if (diagnosticsModule is not null)
         {
             var companion = namingConverter.ToCamelCase(op.MethodName) + "WithDiagnostics";
@@ -137,17 +142,64 @@ public sealed partial class RestSharpClientAstBuilder(INamingConverter namingCon
             parameters,
             returnType,
             body,
-            documentation: BuildDocstring(op));
+            documentation: BuildDocstring(op, bodyless is not null));
     }
+
+    /// <summary>Determines the shared success type and selects bodyless responses before invoking a serializer.</summary>
+    /// <param name="operation">The operation with exact statuses and optional 2XX fallback.</param>
+    /// <returns>The payload type and a condition for returning None when only some statuses carry a body.</returns>
+    /// <exception cref="NotSupportedException">Two different payload types would require an explicit result union.</exception>
+    private (TypeNode? Type, ExpressionNode? Bodyless) ResolveSuccessBody(IrOperation operation)
+    {
+        if (operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase))
+            return (null, null);
+
+        var wildcard = operation.Responses.FirstOrDefault(response =>
+            response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
+        var exact = operation.Responses.Where(response =>
+            int.TryParse(response.StatusCode, out var status) && status is >= 200 and < 300).ToArray();
+        var typed = exact.Where(HasSuccessBody).ToArray();
+        var bodyType = typed.FirstOrDefault()?.Type ?? wildcard?.Type;
+        if (bodyType is null)
+            return (null, null);
+        if (typed.Any(response => !IrTypeComparer.AreSemanticallyEqual(bodyType, response.Type, ignorePresence: false)) ||
+            wildcard?.Type is { } family && !IrTypeComparer.AreSemanticallyEqual(bodyType, family, ignorePresence: false))
+            throw new NotSupportedException($"F# operation '{operation.MethodName}' has different success body types and requires an explicit result union.");
+
+        var emptyFamily = wildcard is { Type: null };
+        var statuses = emptyFamily
+            ? typed.Select(response => response.StatusCode)
+            : exact.Where(response => !HasSuccessBody(response)).Select(response => response.StatusCode);
+        if (wildcard?.Type is not null)
+            statuses = statuses.Concat(["204", "205"]);
+
+        var status = Apply("int", Member(Ref("response"), "StatusCode"));
+        ExpressionNode? condition = null;
+        foreach (var code in statuses.Distinct(StringComparer.Ordinal))
+        {
+            var matches = new BinaryExpressionNode(status, emptyFamily ? BinaryOperator.NotEqual : BinaryOperator.Equal,
+                new LiteralExpressionNode(int.Parse(code, System.Globalization.CultureInfo.InvariantCulture), LiteralKind.Number));
+            condition = condition is null ? matches :
+                new BinaryExpressionNode(condition, emptyFamily ? BinaryOperator.LogicalAnd : BinaryOperator.LogicalOr, matches);
+        }
+        return (typeMapper.MapType(bodyType), condition);
+    }
+
+    /// <summary>Excludes statuses that always prohibit a body, even if a schema was supplied.</summary>
+    /// <param name="response">An exact successful response declaration.</param>
+    /// <returns>True when the contract supplies a response schema for a status that allows a payload.</returns>
+    private static bool HasSuccessBody(IrResponse response) =>
+        response.StatusCode is not ("204" or "205") && response.Type is not null;
 
     /// <summary>Builds request construction and typed asynchronous response handling.</summary>
     /// <param name="op">The operation whose parameters retain their original wire names.</param>
     /// <param name="methodName">The emitted operation name used in diagnostics.</param>
     /// <param name="responseType">The selected success type, or null for bodyless operations.</param>
+    /// <param name="bodyless">The status predicate for an operation with both typed and bodyless successes.</param>
     /// <param name="diagnosticsModule">The runtime module that observes this computation, when enabled.</param>
     /// <param name="bindings">The unique local name bound to each source wire parameter.</param>
     /// <returns>The AST for the RestSharp computation.</returns>
-    private BlockNode BuildFunctionBody(IrOperation op, string methodName, TypeNode? responseType, string? diagnosticsModule,
+    private BlockNode BuildFunctionBody(IrOperation op, string methodName, TypeNode? responseType, ExpressionNode? bodyless, string? diagnosticsModule,
         IReadOnlyDictionary<IrParameter, string> bindings)
     {
         var cancellation = Ref("cancellationToken");
@@ -186,7 +238,8 @@ public sealed partial class RestSharpClientAstBuilder(INamingConverter namingCon
 
         if (diagnosticsModule is not null)
             statements.Add(Observe("Attach", request));
-        var send = new CallExpressionNode(Member(Ref("client"), "ExecuteAsync"), [request, cancellation], genericTypeArgument: responseType);
+        var send = new CallExpressionNode(Member(Ref("client"), "ExecuteAsync"), [request, cancellation],
+            genericTypeArgument: bodyless is null ? responseType : null);
         statements.Add(new FSharpAwaitBindingNode(new("response"), send));
         var response = Ref("response");
         if (diagnosticsModule is not null)
@@ -215,28 +268,46 @@ public sealed partial class RestSharpClientAstBuilder(INamingConverter namingCon
         var message = new InterpolatedStringExpressionNode([Text($"{methodName} failed with HTTP "), statusCode, Text(".")]);
         statements.Add(RejectIf(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "IsSuccessStatusCode")),
             Call(httpError, message, cause, knownStatus)));
-        var processingError = Call(httpError, Text($"{methodName} could not process the HTTP response."), cause, knownStatus);
-        if (responseType is not null)
-            statements.Add(RejectIf(new BinaryExpressionNode(nativeError, BinaryOperator.NotEqual, noInnerError),
-                Call(httpError, Text($"{methodName} could not deserialize the response body."), cause, knownStatus)));
-        statements.Add(RejectIf(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "IsSuccessful")), processingError));
-
+        if (responseType is null || bodyless is not null)
+            statements.Add(RejectIf(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "IsSuccessful")),
+                Call(httpError, Text($"{methodName} could not process the HTTP response."), cause, knownStatus)));
         if (responseType is null)
         {
             statements.Add(new ReturnStatementNode());
         }
         else
         {
-            var data = Member(response, "Data");
+            var typed = new List<StatementNode>();
+            var decoded = bodyless is null ? response : Ref("__valioDecoded");
+            if (bodyless is not null)
+            {
+                var deserialize = new CallExpressionNode(Member(Ref("client"), "Deserialize"), [response, cancellation],
+                    genericTypeArgument: responseType);
+                typed.Add(new FSharpAwaitBindingNode(decoded.Identifier, deserialize));
+                if (diagnosticsModule is not null)
+                    typed.Add(Observe("Completed", decoded));
+                typed.Add(verifyCancellation);
+            }
+            var decodeError = Member(decoded, "ErrorException");
+            ExpressionNode decodeCause = diagnosticsModule is null ? noInnerError : decodeError;
+            typed.Add(RejectIf(new BinaryExpressionNode(decodeError, BinaryOperator.NotEqual, noInnerError),
+                Call(httpError, Text($"{methodName} could not deserialize the response body."), decodeCause, knownStatus)));
+            typed.Add(RejectIf(new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(decoded, "IsSuccessful")),
+                Call(httpError, Text($"{methodName} could not process the HTTP response."), decodeCause, knownStatus)));
+            var data = Member(decoded, "Data");
             if (diagnosticsModule is not null)
-                statements.Add(Observe("ValidatingResponse"));
+                typed.Add(Observe("ValidatingResponse"));
             // RestSharp can return the default value of a scalar when it skips an empty response.
-            statements.Add(RejectIf(Call(Ref("System.String.IsNullOrWhiteSpace"), Member(response, "Content")),
+            typed.Add(RejectIf(Call(Ref("System.String.IsNullOrWhiteSpace"), Member(decoded, "Content")),
                 Call(Ref("System.IO.InvalidDataException"), Text($"{methodName} expected a non-empty response body."))));
             if (responseType is not NullableTypeNode)
-                statements.Add(RejectIf(Apply("isNull", Apply("box", data)),
+                typed.Add(RejectIf(Apply("isNull", Apply("box", data)),
                     Call(Ref("System.IO.InvalidDataException"), Text($"{methodName} received null for a non-nullable response."))));
-            statements.Add(new ReturnStatementNode(data));
+            typed.Add(new ReturnStatementNode(bodyless is null ? data : Apply("Some", data)));
+            if (bodyless is null)
+                statements.AddRange(typed);
+            else
+                statements.Add(new IfStatementNode(bodyless, new BlockNode([new ReturnStatementNode(Ref("None"))]), new BlockNode(typed)));
         }
 
         var task = new FSharpTaskExpressionNode(new BlockNode(statements));
@@ -355,8 +426,9 @@ public sealed partial class RestSharpClientAstBuilder(INamingConverter namingCon
 
     /// <summary>Preserves operation documentation and describes the injected transport boundary.</summary>
     /// <param name="op">The source operation.</param>
+    /// <param name="mixed">Whether the operation may succeed without its declared payload.</param>
     /// <returns>The generated F# XML documentation.</returns>
-    private static CommentNode? BuildDocstring(IrOperation op)
+    private static CommentNode? BuildDocstring(IrOperation op, bool mixed)
     {
         var sb = new StringBuilder();
         if (!string.IsNullOrWhiteSpace(op.Summary))
@@ -369,6 +441,8 @@ public sealed partial class RestSharpClientAstBuilder(INamingConverter namingCon
         if (sb.Length == 0)
             sb.Append($"{op.HttpMethod} {op.Path}");
         sb.AppendLine().Append("Uses the caller-owned RestClient and its interceptors/authenticator. The cancellation token reaches the HTTP transport.");
+        if (mixed)
+            sb.AppendLine().Append("Returns None for a bodyless status and Some for a decoded success body.");
         return new CommentNode(sb.ToString(), CommentKind.MultiLine);
     }
 }

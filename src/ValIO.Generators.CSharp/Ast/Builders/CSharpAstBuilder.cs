@@ -2051,11 +2051,11 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <param name="operation">The operation with unique C# parameter names.</param>
     /// <param name="withResponse">Whether to keep the actual status and response headers.</param>
     /// <returns>The complete asynchronous request implementation.</returns>
+    /// <exception cref="NotSupportedException">The declared header style, body schema or media type cannot be represented by this client.</exception>
     private BlockNode? BuildMethodBody(IrOperation operation, bool withResponse)
     {
-        // Служебные переменные тела запроса именуются генератором, а параметры приходят из схемы,
-        // и они сталкиваются: операция с параметром url давала "string url = urlBuilder.ToString()"
-        // рядом с параметром того же имени. Совпавшее служебное имя получает подчёркивание.
+        // Reserve wire parameters before allocating body locals. Otherwise a parameter named url
+        // could collide with the local holding the resolved URI and produce an invalid method.
         var parameterNames = operation.PathParameters
             .Concat(operation.QueryParameters)
             .Concat(operation.HeaderParameters)
@@ -2573,6 +2573,11 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var ifStatements = new List<StatementNode>();
         var elseStatements = new List<StatementNode>();
 
+        // A bodyless status takes precedence over a text or JSON decoder selected for a different success.
+        if (successType is not null && BuildBodylessSuccessCondition(successResponses, intStatusCodeVar.Name) is { } bodyless)
+            ifStatements.Add(new IfStatementNode(bodyless, new BlockNode([
+                new ReturnStatementNode(new DefaultExpressionNode(suppressNullableWarning: true))
+            ])));
         if (_options.TransportDiagnostics && successType != null)
             ifStatements.Add(new ExpressionStatementNode(DiagnosticCall(Local, "Validating")));
         
@@ -2860,6 +2865,30 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
             {
                 new IdentifierExpressionNode(new IdentifierNode(contentName))
             }.ToImmutableList());
+    }
+
+    /// <summary>Skips decoding on bodyless successes before a text decoder can turn zero bytes into an empty string.</summary>
+    /// <param name="responses">The success declarations of an operation with at least one typed body.</param>
+    /// <param name="statusCode">The generated identifier for the numeric HTTP status.</param>
+    /// <returns>The bodyless status predicate, or null when every declared success has a representation.</returns>
+    private static ExpressionNode? BuildBodylessSuccessCondition(IReadOnlyList<IrResponse> responses, IdentifierNode statusCode)
+    {
+        var family = responses.FirstOrDefault(response => response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
+        var emptyFamily = family is { Type: null };
+        var statuses = responses.Where(response => response != family && (response.Type is not null) == emptyFamily)
+            .Select(response => response.StatusCode);
+        if (family?.Type is not null)
+            statuses = statuses.Concat(["204", "205"]);
+
+        ExpressionNode? condition = null;
+        foreach (var code in statuses.Distinct(StringComparer.Ordinal))
+        {
+            var matches = new BinaryExpressionNode(new IdentifierExpressionNode(statusCode),
+                emptyFamily ? BinaryOperator.NotEqual : BinaryOperator.Equal, new LiteralExpressionNode(code, LiteralKind.Number));
+            condition = condition is null ? matches :
+                new BinaryExpressionNode(condition, emptyFamily ? BinaryOperator.LogicalAnd : BinaryOperator.LogicalOr, matches);
+        }
+        return condition;
     }
 
     /// <summary>Matches successful statuses with body contracts while respecting exact bodyless overrides.</summary>

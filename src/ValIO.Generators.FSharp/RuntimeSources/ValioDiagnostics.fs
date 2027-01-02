@@ -12,16 +12,25 @@ open RestSharp.Interceptors
 
 /// Immutable per-call metadata suitable for telemetry.
 type ValioCallDiagnostic = {
+    /// The operation identifier in the source API contract.
     OperationId: string
+    /// The uppercase HTTP verb.
     Method: string
     /// The OpenAPI path template with any query or fragment removed.
     Path: string
+    /// The observed HTTP status in the range 100 through 599, if available.
     Status: int option
+    /// A single nonempty UUID from the request or response correlation header.
     RequestId: string option
+    /// A single nonempty UUID supplied by the response.
     ResponseId: string option
+    /// A nonzero hexadecimal trace identifier from X-Trace-Id or traceparent.
     TraceId: string option
+    /// The bounded Retry-After interval in whole seconds. The client does not retry automatically.
     RetryAfterSeconds: int64 option
+    /// The observed request or response boundary.
     Stage: string
+    /// A stable milestone or error category without the original exception text.
     Code: string
 }
 
@@ -30,6 +39,7 @@ type ValioCallOptions =
     { /// Observes metadata without participating in request or response processing.
       OnValioDiagnostic: (ValioCallDiagnostic -> unit) option }
 
+    /// Uses the same error model without a callback.
     static member Default = { OnValioDiagnostic = None }
 
 /// The generated operation failed. Use Diagnostic for logging. The inner cause may contain private data.
@@ -37,8 +47,10 @@ type ValioCallOptions =
 type ValioCallException internal (diagnostic: ValioCallDiagnostic, cause: exn) =
     inherit Exception(diagnostic.OperationId + " failed: " + diagnostic.Code, cause)
 
+    /// The safe metadata supplied to the per-call observer.
     member _.Diagnostic = diagnostic
 
+    /// Formats the wrapper without traversing potentially sensitive inner exception messages.
     override this.ToString() =
         let stack = if isNull this.StackTrace then "" else Environment.NewLine + this.StackTrace
         this.GetType().FullName + ": " + this.Message + stack
@@ -241,8 +253,10 @@ type internal RestSharpCall(operationId: string, httpMethod: string, path: strin
         | _, ResponseProcessing, Some (response: RestResponse) -> decodeFailure cause response.Content
         | _ -> activeFailure
 
+    /// Marks the start of URI, header and body construction.
     member _.Serializing() = activeFailure <- RequestSerialization
 
+    /// Installs observers on this request without modifying the caller's RestClient.
     member _.Attach(request: RestRequest) =
         let interceptor =
             { new Interceptor() with
@@ -277,6 +291,7 @@ type internal RestSharpCall(operationId: string, httpMethod: string, path: strin
             request.Interceptors <- ResizeArray()
         request.Interceptors.Add(interceptor)
 
+    /// Classifies the transport or decoder result while publishing a received status only once.
     member _.Completed(response: RestResponse) =
         afterRequest response
         if activeFailure = ResponseProcessing && Option.isSome decoding && not (isNull response.ErrorException) then
@@ -286,8 +301,10 @@ type internal RestSharpCall(operationId: string, httpMethod: string, path: strin
     /// Preserves the observed HTTP status on a late timeout, leaving it absent before a response.
     member _.StatusCode = status |> Option.map enum<System.Net.HttpStatusCode> |> Option.toNullable
 
+    /// Marks the validation of a payload expected for the selected response status.
     member _.ValidatingResponse() = activeFailure <- ResponseValidation
 
+    /// Preserves the task result or native cancellation and attaches safe metadata to failures.
     member _.Run(work: Task<'T>) : Task<'T> = task {
         try
             return! work

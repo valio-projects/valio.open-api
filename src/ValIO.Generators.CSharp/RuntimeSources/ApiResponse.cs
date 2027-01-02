@@ -214,10 +214,13 @@ internal static class ApiResponseReader
             if (contract.Status != selector)
                 continue;
 
+            // A typed family cannot grant a body to a status or method that forbids one.
+            if (method == HttpMethod.Head || status is 204 or 205 or 304)
+                return new ApiResponse<T>(response, isBodyless: true);
+
             if (contract.MediaType is null)
             {
-                var empty = method == HttpMethod.Head || status is 204 or 205 or 304 ||
-                    await HasEmptyBodyAsync(response.Content, cancellationToken).ConfigureAwait(false);
+                var empty = await HasEmptyBodyAsync(response.Content, cancellationToken).ConfigureAwait(false);
                 return new ApiResponse<T>(response, isBodyless: empty);
             }
 

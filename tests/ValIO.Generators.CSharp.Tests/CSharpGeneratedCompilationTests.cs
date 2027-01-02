@@ -811,6 +811,22 @@ public sealed partial class CSharpGeneratedCompilationTests
             Operations =
             [
                 ScalarOperation("EchoText", "text/plain", text),
+                new IrOperation(ScalarOperation("MixedText", "text/plain", text))
+                {
+                    Responses =
+                    [
+                        new() { StatusCode = "2XX", Type = text, MediaTypes = [new() { Name = "text/plain", Type = text }] },
+                        new() { StatusCode = "202" }
+                    ]
+                },
+                new IrOperation(ScalarOperation("PendingText", "text/plain", text))
+                {
+                    Responses =
+                    [
+                        new() { StatusCode = "2XX" },
+                        new() { StatusCode = "200", Type = text, MediaTypes = [new() { Name = "text/plain", Type = text }] }
+                    ]
+                },
                 ScalarOperation("CheckText", "text/plain", text.WithConstraints(new() { MinLength = 2 })),
                 ScalarOperation("EchoNumber", "text/plain", new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Number, Format = "decimal" }),
                 ScalarOperation("EchoBytes", "application/octet-stream", binary)
@@ -1434,10 +1450,12 @@ public sealed partial class CSharpGeneratedCompilationTests
             ],
             Clients = [new IrClient { Name = "TransportApi", Operations = [operation, new IrOperation
             {
-                MethodName = "InspectWire", HttpMethod = "GET", Path = "/inspect/{key}/{key}/{codes}/{labels}",
+                MethodName = "InspectWire", HttpMethod = "GET", Path = "/inspect/{key}/{parts}/{key}/{codes}/{labels}/again-{parts}",
                 PathParameters =
                 [
                     new() { Name = "key", Type = text, IsRequired = true },
+                    new() { Name = "parts", Type = new IrArrayType { ElementType = text },
+                        IsRequired = true, Style = IrParameterStyle.Simple, Explode = false },
                     new() { Name = "codes", Type = new IrArrayType { ElementType = new IrModelReference { ModelName = "LargeCode" } },
                         IsRequired = true, Style = IrParameterStyle.Matrix, Explode = true },
                     new() { Name = "labels", Type = new IrArrayType { ElementType = text },
@@ -1454,7 +1472,7 @@ public sealed partial class CSharpGeneratedCompilationTests
                     new() { Name = "kinds", OriginalName = "X-Kinds", IsRequired = false,
                         Type = new IrArrayType { ElementType = new IrModelReference { ModelName = "Priority" } } }
                 ],
-                Responses = [new IrResponse { StatusCode = "200" }]
+                Responses = [new IrResponse { StatusCode = "2XX" }]
             }, new IrOperation
             {
                 MethodName = "Ping", HttpMethod = "GET", Path = "/ping",
@@ -1610,13 +1628,15 @@ public sealed partial class CSharpGeneratedCompilationTests
 
         const string key = "a/b+%#?%2F";
         const string escaped = "a%2Fb%2B%25%23%3F%252F";
-        const string wirePath = "/inspect/" + escaped + "/" + escaped + "/;codes=9007199254740993;codes=9007199254740993/.x%2Cy.z";
-        await client.InspectWire(key, [LargeCode.Large, LargeCode.Large], ["x,y", "z"], ["+%#?", "x y"],
+        const string parts = "a%2Fb%2B%25%23%3F%252F,x%2Cy,%7Bkey%7D";
+        const string wirePath = "/inspect/" + escaped + "/" + parts + "/" + escaped +
+            "/;codes=9007199254740993;codes=9007199254740993/.x%2Cy.z/again-" + parts;
+        await client.InspectWire(key, [key, "x,y", "{key}"], [LargeCode.Large, LargeCode.Large], ["x,y", "z"], ["+%#?", "x y"],
             false, State.InProgress, [Priority.High, Priority.High]);
         if (handler.Uri?.PathAndQuery != wirePath + "?a%2Fb=%2B%25%23%3F&a%2Fb=x%20y&enabled=false&kind=in_progress" ||
             handler.ArrayHeader != "2,2")
             throw new InvalidOperationException("Path style, query escaping or numeric enum formatting changed.");
-        await client.InspectWire(key, [LargeCode.Large, LargeCode.Large], ["x,y", "z"], null, null, null, null);
+        await client.InspectWire(key, [key, "x,y", "{key}"], [LargeCode.Large, LargeCode.Large], ["x,y", "z"], null, null, null, null);
         if (handler.Uri?.PathAndQuery != wirePath || handler.ArrayHeader != null)
             throw new InvalidOperationException("An omitted HTTP parameter was serialized.");
 
@@ -1873,6 +1893,8 @@ public sealed partial class CSharpGeneratedCompilationTests
                     }).ToArray()
                     : [];
                 Body = request.Content == null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
+                if (Uri?.AbsolutePath.StartsWith("/inspect/", StringComparison.Ordinal) == true)
+                    return new HttpResponseMessage(HttpStatusCode.Accepted);
                 if (Uri?.AbsolutePath == "/money")
                     return new HttpResponseMessage(HttpStatusCode.OK)
                     {

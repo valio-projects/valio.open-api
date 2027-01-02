@@ -22,7 +22,7 @@ Set `transportDiagnostics` in the C# generator options. It defaults to `false`. 
 }
 ```
 
-Attach the observer to the concrete client. The [HTTP integration example](../../tests/ValIO.Generators.CSharp.Tests/CSharpGeneratedCompilationTests.TransportDiagnostics.cs) uses an `Orders` client with `Read(string, string, CancellationToken)`. Supply the application's configured `HttpClient` with its base address. Pass unescaped parameter values. For example, `a/b` occupies one path component as `a%2Fb`.
+Attach the observer to the concrete client. The [HTTP integration example](../../tests/ValIO.Generators.CSharp.Tests/CSharpGeneratedCompilationTests.TransportDiagnostics.cs) uses an `Orders` client with `Read(string, string, CancellationToken)`. Supply the application's configured `HttpClient` with its base address. Pass unescaped parameter values. For example, `a/b` occupies one path component as `a%2Fb`. A simple path array such as `["a/b", "x,y"]` becomes `a%2Fb,x%2Cy` at each occurrence of its placeholder.
 
 ```csharp
 using Generated.Contracts;
@@ -123,6 +123,8 @@ The other parameter prefixes are `path_` and `headers_`. `RequestBody` and `Succ
 ## Text and binary bodies
 
 These media types work with either validation profile.
+
+An exact success declaration overrides `2XX`. HEAD, 204 and 205 never carry a response body. When an operation has both typed and bodyless successes, the ordinary non-streaming method returns the CLR default on a bodyless status. With `generateResponseMetadata` enabled, use `WithResponse` and check `IsBodyless` to confirm an absent body. A returned zero or empty string can be a valid payload. `HasBody` alone cannot distinguish an absent body from JSON null or an unconfirmed value.
 
 - `text/plain` transmits unquoted strings and invariant scalar values. The client uses UTF-8 by default and honors a declared charset. A zero-byte text response is an empty string. Whitespace, embedded quotes and line breaks in string bodies are preserved.
 - `application/octet-stream` transmits `byte[]` directly. The ordinary download method returns an unread `HttpResponseMessage` for the caller to dispose. Its `WithResponse` companion reads up to `responseMetadataMaxBodyBytes` plus one byte to detect overflow. Use `TryGetBody<byte[]>` to retrieve a confirmed, bounded payload. An oversized payload reports `BODY_TOO_LARGE` with detailed validation enabled. Otherwise the response still exposes headers and status without a confirmed body.

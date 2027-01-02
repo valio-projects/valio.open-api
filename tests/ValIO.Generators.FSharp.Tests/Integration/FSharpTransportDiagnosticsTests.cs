@@ -109,12 +109,14 @@ public sealed class FSharpTransportDiagnosticsTests
         contract["components"]!["schemas"]!["DeliveryState"] = JsonNode.Parse("""
             { "type": "string", "enum": ["in-progress", "done"] }
             """);
-        paths["/inspect/{key}/{key}/{codes}/{labels}"] = JsonNode.Parse("""
+        paths["/inspect/{key}/{parts-in-path}/{key}/{codes}/{labels}/again-{parts-in-path}"] = JsonNode.Parse("""
             {
               "get": {
                 "operationId": "inspectWire", "tags": ["Entries"],
                 "parameters": [
                   { "name": "key", "in": "path", "required": true, "schema": { "type": "string" } },
+                  { "name": "parts-in-path", "in": "path", "style": "simple", "explode": false, "required": true,
+                    "schema": { "type": "array", "items": { "type": "string" } } },
                   { "name": "codes", "in": "path", "style": "matrix", "explode": true, "required": true,
                     "schema": { "type": "array", "items": { "$ref": "#/components/schemas/DeliveryCode" } } },
                   { "name": "labels", "in": "path", "style": "label", "explode": true, "required": true,
@@ -129,7 +131,49 @@ public sealed class FSharpTransportDiagnosticsTests
                   { "name": "X-Codes", "in": "header",
                     "schema": { "type": "array", "items": { "$ref": "#/components/schemas/DeliveryCode" } } }
                 ],
-                "responses": { "204": { "description": "Accepted" } }
+                "responses": { "2XX": { "description": "Accepted" } }
+              }
+            }
+            """);
+        paths["/mixed/{key}"] = JsonNode.Parse("""
+            {
+              "parameters": [
+                { "name": "key", "in": "path", "required": true, "schema": { "type": "string" } }
+              ],
+              "get": {
+                "operationId": "readMixed", "tags": ["Entries"],
+                "responses": {
+                  "2XX": { "description": "Entry", "content": { "application/json": {
+                    "schema": { "$ref": "#/components/schemas/Entry" }
+                  } } },
+                  "202": { "description": "Pending" }
+                }
+              },
+              "post": {
+                "operationId": "sendMixed", "tags": ["Entries"],
+                "responses": {
+                  "2XX": { "description": "Pending" },
+                  "200": { "description": "Value", "content": { "application/json": {
+                    "schema": { "type": "integer" }
+                  } } }
+                }
+              },
+              "head": {
+                "operationId": "headMixed", "tags": ["Entries"],
+                "responses": {
+                  "200": { "description": "Metadata", "content": { "application/json": {
+                    "schema": { "$ref": "#/components/schemas/Entry" }
+                  } } }
+                }
+              },
+              "patch": {
+                "operationId": "patchMixed", "tags": ["Entries"],
+                "responses": {
+                  "204": { "description": "No payload" },
+                  "200": { "description": "Nullable count", "content": { "application/json": {
+                    "schema": { "type": ["integer", "null"] }
+                  } } }
+                }
               }
             }
             """);
@@ -247,7 +291,14 @@ public sealed class FSharpTransportDiagnosticsTests
                             | "/entries/shape" -> HttpStatusCode.OK, "{\"id\":\"private-value\"}"
                             | "/entries/empty" -> HttpStatusCode.OK, " "
                             | "/ping" -> HttpStatusCode.NoContent, ""
-                            | value when value.StartsWith("/gateway/inspect/", StringComparison.Ordinal) -> HttpStatusCode.NoContent, ""
+                            | value when value.StartsWith("/gateway/inspect/", StringComparison.Ordinal) -> HttpStatusCode.Accepted, ""
+                            | "/mixed/accepted" -> HttpStatusCode.Accepted, ""
+                            | "/mixed/no-content" -> HttpStatusCode.NoContent, ""
+                            | "/mixed/reset" -> HttpStatusCode.ResetContent, ""
+                            | "/mixed/zero" -> HttpStatusCode.OK, "0"
+                            | "/mixed/null" -> HttpStatusCode.OK, "null"
+                            | "/mixed/empty" -> HttpStatusCode.OK, ""
+                            | "/mixed/broken" -> HttpStatusCode.OK, "private-invalid"
                             | _ -> HttpStatusCode.OK, valid
                         let response = new HttpResponseMessage(status)
                         response.RequestMessage <- request
@@ -277,7 +328,8 @@ public sealed class FSharpTransportDiagnosticsTests
             gatewayHttp.BaseAddress <- Uri("https://native.invalid/gateway/")
             use gateway = new RestClient(gatewayHttp, false)
             let codes = [DeliveryCode.Negative7; DeliveryCode.Value9007199254740993]
-            let inspect = inspectWire gateway "a/b+%#?%2F" codes ["x,y"; "z"]
+            let raw = "a/b+%#?%2F"
+            let inspect = inspectWire gateway raw [raw; "x,y"; "{key}"] codes ["x,y"; "z"]
             let culture = System.Globalization.CultureInfo.CurrentCulture
             try
                 System.Globalization.CultureInfo.CurrentCulture <- System.Globalization.CultureInfo.GetCultureInfo("fr-FR")
@@ -286,7 +338,8 @@ public sealed class FSharpTransportDiagnosticsTests
             finally
                 System.Globalization.CultureInfo.CurrentCulture <- culture
             let key = "a%2Fb%2B%25%23%3F%252F"
-            let path = "/gateway/inspect/" + key + "/" + key + "/;codes=-7;codes=9007199254740993/.x%2Cy.z"
+            let parts = key + ",x%2Cy,%7Bkey%7D"
+            let path = "/gateway/inspect/" + key + "/" + parts + "/" + key + "/;codes=-7;codes=9007199254740993/.x%2Cy.z/again-" + parts
             let query = "?a%2Fb=%2B%25%23%3F&a%2Fb=x%20y&flag=false&ratio=1.5&state=in-progress&parts=a%2Cb,c"
             check (wireUri = path + query && wireHeader = Some "-7,9007199254740993") "HTTP parameters lost their declared wire values."
             inspect None None None None None None CancellationToken.None |> awaitResult
@@ -303,6 +356,22 @@ public sealed class FSharpTransportDiagnosticsTests
                     check (events[events.Count - 1] = diagnostic) "The observer and exception reported different diagnostics."
                     check (not (error.ToString().Contains("private-")) && not ((string diagnostic).Contains("private-"))) "Diagnostic includes native error text."
                     error
+
+            let mixed key : Entry option = readMixedWithDiagnostics options client key CancellationToken.None |> awaitResult
+            for path, code in ["accepted", 202; "no-content", 204; "reset", 205] do
+                events.Clear()
+                check (mixed path = None) "A bodyless status was decoded as a typed response."
+                check (events.Count = 2 && events[1].Status = Some code) "The bodyless success produced a false failure."
+            events.Clear()
+            check ((mixed "found" |> Option.get).Id = 7 && events.Count = 2) "A typed family response was lost or dispatched twice."
+            let submitted key : int option = sendMixed client key CancellationToken.None |> awaitResult
+            check (submitted "zero" = Some 0 && submitted "accepted" = None) "An absent body was confused with a zero payload."
+            let patched key : int option option = patchMixed client key CancellationToken.None |> awaitResult
+            check (patched "zero" = Some (Some 0) && patched "null" = Some None && patched "no-content" = None)
+                "A nullable payload lost the distinction between null and an absent representation."
+            let () = headMixed client "empty" CancellationToken.None |> awaitResult
+            failure "response-validation" "response_validation_failed" (Some 200) (fun () -> mixed "empty" |> ignore) |> ignore
+            failure "response-json" "invalid_json" (Some 200) (fun () -> mixed "broken" |> ignore) |> ignore
 
             let beforeRequest = sent
             let invalid = failure "request-validation" "request_validation_failed" None (fun () -> get null None |> awaitResult |> ignore)

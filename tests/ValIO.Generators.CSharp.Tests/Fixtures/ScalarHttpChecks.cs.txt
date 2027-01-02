@@ -29,6 +29,26 @@ var empty = await client.EchoTextWithResponse("");
 if (empty.IsBodyless || !empty.HasBody || empty.Body != "")
     throw new InvalidOperationException("A declared zero-byte text response must have a confirmed string body.");
 
+foreach (var status in new[] { HttpStatusCode.Accepted, HttpStatusCode.NoContent, HttpStatusCode.ResetContent })
+{
+    handler.Text("MixedText", "ok", "", status);
+    if (await client.MixedText("ok") is not null)
+        throw new InvalidOperationException("The typed 2XX range replaced a bodyless status with an empty string.");
+    handler.Text("MixedText", "ok", "", status);
+    var pending = await client.MixedTextWithResponse("ok");
+    if (pending.StatusCode != (int)status || !pending.IsBodyless || pending.HasBody)
+        throw new InvalidOperationException("The metadata decoder treated a bodyless success as a typed reply.");
+}
+handler.Text("MixedText", "ok", "");
+if (await client.MixedText("ok") != "")
+    throw new InvalidOperationException("A typed family lost a valid empty text response.");
+handler.Text("PendingText", "ok", "", HttpStatusCode.Accepted);
+if (await client.PendingText("ok") is not null)
+    throw new InvalidOperationException("A bodyless family inherited the exact 200 decoder.");
+handler.Text("PendingText", "ok", "");
+if (await client.PendingText("ok") != "")
+    throw new InvalidOperationException("The exact 200 declaration must take priority over a bodyless 2XX family.");
+
 handler.Text("EchoNumber", "9007199254740993.125", "9007199254740993.375");
 if (await client.EchoNumber(9007199254740993.125m) != 9007199254740993.375m)
     throw new InvalidOperationException("Text decimal conversion used the current culture or binary floating point.");
@@ -109,7 +129,7 @@ internal static class Checks
 internal sealed class ScalarHandler : HttpMessageHandler
 {
     /// <summary>Stores exactly one pending exchange, consumed once by the next request.</summary>
-    private (string Path, string Media, byte[] Request, byte[] Response)? _next;
+    private (string Path, string Media, byte[] Request, byte[] Response, HttpStatusCode Status)? _next;
 
     /// <summary>Exposes the last stream to verify ownership and deferred reads.</summary>
     /// <value>The stream given to the HTTP client, or null before the first response.</value>
@@ -119,10 +139,11 @@ internal sealed class ScalarHandler : HttpMessageHandler
     /// <param name="method">The operation name used as a path segment.</param>
     /// <param name="request">The exact expected text, including whitespace.</param>
     /// <param name="response">The unquoted reply to return.</param>
-    internal void Text(string method, string request, string response)
+    /// <param name="status">The success status whose response contract the client must select.</param>
+    internal void Text(string method, string request, string response, HttpStatusCode status = HttpStatusCode.OK)
     {
         VerifyCompleted();
-        _next = ("/" + method, "text/plain", Encoding.UTF8.GetBytes(request), Encoding.UTF8.GetBytes(response));
+        _next = ("/" + method, "text/plain", Encoding.UTF8.GetBytes(request), Encoding.UTF8.GetBytes(response), status);
     }
 
     /// <summary>Schedules a binary exchange without Base64 or JSON conversion.</summary>
@@ -131,7 +152,7 @@ internal sealed class ScalarHandler : HttpMessageHandler
     internal void Binary(byte[] request, byte[] response)
     {
         VerifyCompleted();
-        _next = ("/EchoBytes", "application/octet-stream", request.ToArray(), response);
+        _next = ("/EchoBytes", "application/octet-stream", request.ToArray(), response, HttpStatusCode.OK);
     }
 
     /// <summary>Ensures the preceding exchange was dispatched exactly once and its response disposed.</summary>
@@ -157,7 +178,7 @@ internal sealed class ScalarHandler : HttpMessageHandler
             throw new InvalidOperationException("The request path, content type, charset or raw bytes changed.");
 
         LastStream = new MemoryStream(next.Response, writable: false);
-        var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(LastStream) };
+        var response = new HttpResponseMessage(next.Status) { Content = new StreamContent(LastStream) };
         response.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(next.Media == "text/plain"
             ? "text/plain; charset=utf-8" : next.Media);
         return response;

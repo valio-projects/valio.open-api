@@ -73,8 +73,11 @@ public sealed class FSharpRecordNode : DeclarationNode
     }
 
     /// <summary>Ordered list of record fields.</summary>
+    /// <value>Record fields in source order, or an empty list when none were supplied.</value>
     public IReadOnlyList<Field> Fields { get; }
 
+    /// <summary>Enumerates syntax children in declaration order.</summary>
+    /// <value>The name, optional comment and field types.</value>
     public override IReadOnlyList<AstNode> Children
     {
         get
@@ -87,6 +90,11 @@ public sealed class FSharpRecordNode : DeclarationNode
         }
     }
 
+    /// <summary>Creates a record declaration with a stable snapshot of the field order.</summary>
+    /// <param name="name">The generated identifier for the record.</param>
+    /// <param name="fields">Field declarations, including their original wire names when known.</param>
+    /// <param name="documentation">Optional comment shown above the record.</param>
+    /// <param name="metadata">Metadata passed to downstream renderers.</param>
     public FSharpRecordNode(
         IdentifierNode name,
         IReadOnlyList<Field>? fields = null,
@@ -97,6 +105,11 @@ public sealed class FSharpRecordNode : DeclarationNode
         Fields = fields?.ToImmutableList() ?? ImmutableList<Field>.Empty;
     }
 
+    /// <summary>Dispatches this declaration to a visitor that understands F# record fields.</summary>
+    /// <typeparam name="TResult">The value produced by the visitor.</typeparam>
+    /// <param name="visitor">The language-specific AST visitor.</param>
+    /// <returns>The result of visiting this record.</returns>
+    /// <exception cref="NotSupportedException">The visitor does not implement the F# record contract.</exception>
     public override TResult Accept<TResult>(IAstVisitor<TResult> visitor)
     {
         if (visitor is IFSharpAstVisitor<TResult> fsVisitor)
@@ -104,6 +117,8 @@ public sealed class FSharpRecordNode : DeclarationNode
         throw new NotSupportedException("Visitor must implement IFSharpAstVisitor<TResult> to visit FSharpRecordNode");
     }
 
+    /// <summary>Clones the record and retains each JSON name independently of its F# identifier.</summary>
+    /// <returns>A new declaration with independent type nodes, name and documentation.</returns>
     public override AstNode Clone() =>
         new FSharpRecordNode(
             (IdentifierNode)Name.Clone(),

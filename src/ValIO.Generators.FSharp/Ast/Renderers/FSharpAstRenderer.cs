@@ -280,21 +280,34 @@ public sealed class FSharpAstRenderer : FSharpAstVisitorBase<string>, IFSharpAst
         node.Value == null ? "()" : Visit(node.Value);
 
     /// <inheritdoc />
-    public override string VisitIfStatement(IfStatementNode node)
+    public override string VisitIfStatement(IfStatementNode node) => RenderIf(node, VisitBlock);
+
+    /// <summary>Renders both branches with the surrounding block's return semantics.</summary>
+    /// <param name="node">The conditional statement.</param>
+    /// <param name="renderBlock">The renderer for ordinary or task computation blocks.</param>
+    /// <returns>The indented conditional statement.</returns>
+    private string RenderIf(IfStatementNode node, Func<BlockNode, string> renderBlock)
     {
-        var text = $"if {Visit(node.Condition)} then\n{IndentLines(VisitBlock(node.ThenBlock), 1)}";
+        var text = $"if {Visit(node.Condition)} then\n{IndentLines(renderBlock(node.ThenBlock), 1)}";
         if (node.ElseBlock is { } alternative)
-            text += $"\nelse\n{IndentLines(VisitBlock(alternative), 1)}";
+            text += $"\nelse\n{IndentLines(renderBlock(alternative), 1)}";
         return text;
     }
 
     /// <inheritdoc />
-    public override string VisitFSharpTaskExpression(FSharpTaskExpressionNode node)
-    {
-        var statements = node.Body.Statements.Select(statement =>
-            statement is ReturnStatementNode ? $"return {Visit(statement)}" : Visit(statement));
-        return $"task {{\n{IndentLines(string.Join("\n", statements), 1)}\n}}";
-    }
+    public override string VisitFSharpTaskExpression(FSharpTaskExpressionNode node) =>
+        $"task {{\n{IndentLines(RenderTaskBlock(node.Body), 1)}\n}}";
+
+    /// <summary>Keeps explicit returns in nested branches of an F# task computation.</summary>
+    /// <param name="block">The statements directly inside a task or one of its branches.</param>
+    /// <returns>F# task statements with the correct computation-expression keywords.</returns>
+    private string RenderTaskBlock(BlockNode block) =>
+        string.Join("\n", block.Statements.Select(statement => statement switch
+        {
+            ReturnStatementNode => $"return {Visit(statement)}",
+            IfStatementNode conditional => RenderIf(conditional, RenderTaskBlock),
+            _ => Visit(statement)
+        }));
 
     /// <inheritdoc />
     public override string VisitFSharpAwaitBinding(FSharpAwaitBindingNode node) =>

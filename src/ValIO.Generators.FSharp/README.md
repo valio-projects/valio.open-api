@@ -6,15 +6,31 @@ RestSharp-based client.
 - HTTP client: RestSharp. Idiomatic discriminated unions. Options (e.g. `namespace`) — see `Options/`.
 
 Model files import referenced model/enum modules explicitly and must be compiled in dependency order,
-with enum modules before models. Generated API functions return `Task<T>` or `Task<unit>` and require
+with enum modules before models. Generated API functions require
 a `CancellationToken`; cancellation reaches `RestClient.ExecuteAsync`, including active requests.
 Pass an application-owned `RestClient` configured with its interceptors/authenticator or an injected
 `HttpClient`/`DelegatingHandler` pipeline for logging, dynamic headers and bounded refresh/retry.
 Pass unescaped path and query values. For example, `"a/b"` is one path component and a literal
-`"%2F"` becomes `"%252F"`. Header values use the original wire names without URL escaping.
+`"%2F"` becomes `"%252F"`. A simple path array such as `["a/b"; "x,y"]` becomes `a%2Fb,x%2Cy`.
+Every occurrence of a placeholder receives the same encoded value. Header values use the original wire names without URL escaping.
 Optional query arguments, headers and request bodies accept `None` to omit the value.
 Generated enum cases expose their HTTP literal through `ToWireValue()`, including numeric codes.
 JSON bodies still use the configured RestSharp serializer.
+
+## Successful HTTP responses
+
+The generated return type reflects body presence across the declared 2xx statuses.
+
+- `Task<unit>` covers bodyless operations, including HEAD and responses limited to 204 or 205.
+- `Task<T>` carries a typed body when every declared success has a payload.
+- `Task<T option>` covers mixed success statuses. For example, a declared 200 with an integer body
+  and a bodyless 202 return `Some 0` for a 200 containing zero and `None` for a 202.
+  An exact status overrides `2XX`. A typed `2XX` range also allows bodyless 204 and 205.
+
+For mixed operations the client sends the request once and selects the status before calling
+RestSharp's decoder. An empty required body remains an error. When a typed response permits JSON
+null, the outer option identifies body presence and the inner option represents the nullable value.
+Incompatible successful payload schemas require an explicit result union and stop generation.
 
 ## HTTP transport diagnostics
 
