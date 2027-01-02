@@ -121,14 +121,14 @@ public sealed class IrBuilderPrimitiveFormatTests
             .Should().BeOfType<IrUnionType>().Which;
         value.Kind.Should().Be(IrUnionKind.AnyOf);
         value.Types.Cast<IrPrimitiveType>().Select(type => type.PrimitiveKind)
-            .Should().BeEquivalentTo(IrPrimitiveKind.Integer, IrPrimitiveKind.String);
+            .Should().BeEquivalentTo(new[] { IrPrimitiveKind.Integer, IrPrimitiveKind.String });
         var flags = fields["flags"].Type.Should().BeOfType<IrArrayType>().Which.ElementType
             .Should().BeOfType<IrUnionType>().Which;
         flags.Types.Cast<IrPrimitiveType>().Select(type => type.PrimitiveKind)
-            .Should().BeEquivalentTo(IrPrimitiveKind.Boolean, IrPrimitiveKind.String);
+            .Should().BeEquivalentTo(new[] { IrPrimitiveKind.Boolean, IrPrimitiveKind.String });
         var multiple = fields["multiple"].Type.Should().BeOfType<IrUnionType>().Which;
         multiple.Types.Cast<IrPrimitiveType>().Select(type => type.PrimitiveKind)
-            .Should().BeEquivalentTo(IrPrimitiveKind.Long, IrPrimitiveKind.String, IrPrimitiveKind.Boolean);
+            .Should().BeEquivalentTo(new[] { IrPrimitiveKind.Long, IrPrimitiveKind.String, IrPrimitiveKind.Boolean });
         var price = fields["price"].Type.Should().BeOfType<IrPrimitiveType>().Which;
         price.PrimitiveKind.Should().Be(IrPrimitiveKind.Number);
         price.AcceptsNumericString.Should().BeTrue();

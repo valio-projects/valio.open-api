@@ -220,7 +220,7 @@ public sealed class SwrHookTests
         var paths = document.Paths!;
         paths["/repositories/{id}/resolve"].Operations![HttpMethod.Get].Parameters!.Add(new OpenApiParameter
         {
-            Name = "X-Request-ID", In = ParameterLocation.Header,
+            Name = "X-Request-ID", In = Microsoft.OpenApi.ParameterLocation.Header,
             Schema = new OpenApiSchema { Type = JsonSchemaType.String },
         });
         var writes = await OpenApiFixture.LoadAsync("Transport/runtime-contracts-3.0.json");
