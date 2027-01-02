@@ -93,8 +93,23 @@ public sealed class DioClientAstBuilder
             parameters.Add(Param(p));
         foreach (var p in operation.QueryParameters)
             parameters.Add(Param(p));
+        var headers = new Dictionary<IrParameter, string>(ReferenceEqualityComparer.Instance);
+        var used = parameters.Select(parameter => parameter.Name.Name).ToHashSet(StringComparer.Ordinal);
+        if (operation.RequestBody != null) used.Add("body");
+        used.Add("response");
         foreach (var p in operation.HeaderParameters)
-            parameters.Add(Param(p));
+        {
+            var name = ParameterName(p);
+            if (!used.Add(name))
+            {
+                var stem = "header" + _namingConverter.ToPascalCase(p.Name);
+                name = stem;
+                for (var suffix = 2; !used.Add(name); suffix++)
+                    name = stem + suffix.ToString(CultureInfo.InvariantCulture);
+            }
+            headers.Add(p, name);
+            parameters.Add(Param(p, name));
+        }
         if (operation.RequestBody is { } request)
         {
             parameters.Add(new DartParameterNode(
@@ -112,7 +127,7 @@ public sealed class DioClientAstBuilder
         var result = payloadType is null ? Type("void") : emptyBranches.Count > 0 && payloadType is not NullableTypeNode
             ? new NullableTypeNode(payloadType) : payloadType;
         var returnType = new GenericTypeNode(new("Future"), [result]);
-        var body = BuildBody(operation, payloadType, ResponseMode(success.Response), emptyBranches, safeMethodName, diagnostics);
+        var body = BuildBody(operation, payloadType, ResponseMode(success.Response), emptyBranches, safeMethodName, diagnostics, headers);
 
         return new DartMethodNode(
             new IdentifierNode(safeMethodName),
@@ -124,10 +139,11 @@ public sealed class DioClientAstBuilder
 
     /// <summary>Declares a formal parameter using the same name as its references in the body.</summary>
     /// <param name="p">The operation parameter.</param>
+    /// <param name="allocatedName">The header identifier allocated without shadowing another argument.</param>
     /// <returns>The typed Dart parameter.</returns>
-    private DartParameterNode Param(IrParameter p)
+    private DartParameterNode Param(IrParameter p, string? allocatedName = null)
     {
-        var safe = ParameterName(p);
+        var safe = allocatedName ?? ParameterName(p);
         return new DartParameterNode(
             new IdentifierNode(safe),
             BuildParameterType(p.Type, p.IsRequired),
@@ -266,14 +282,27 @@ public sealed class DioClientAstBuilder
     /// <param name="emptyBranches">The success status checks that precede payload validation.</param>
     /// <param name="methodName">The emitted method name used in diagnostics.</param>
     /// <param name="diagnostics">Whether to observe diagnostic stages around the Dio invocation.</param>
+    /// <param name="headers">The header parameter identifiers selected for the public signature.</param>
     /// <returns>The typed method body.</returns>
     /// <exception cref="NotSupportedException">The route contains an undeclared placeholder or an unsupported path parameter shape or style.</exception>
     private BlockNode BuildBody(IrOperation operation, TypeNode? payloadType, string? responseMode,
-        IReadOnlyList<StatementNode> emptyBranches, string methodName, bool diagnostics)
+        IReadOnlyList<StatementNode> emptyBranches, string methodName, bool diagnostics, Dictionary<IrParameter, string> headers)
     {
         var statements = new List<StatementNode>();
         foreach (var parameter in operation.PathParameters)
+        {
             AddLengthChecks(statements, parameter, $"{methodName}.path");
+            if (parameter.Style == IrParameterStyle.Label && parameter.Explode == true && parameter.Type is IrArrayType)
+            {
+                // Dart Uri normalizes %2E to a literal dot. The HTTP target would lose array boundaries.
+                var item = Ref("_valioItem");
+                var text = new CallExpressionNode(new MemberAccessExpressionNode(item, new("toString")));
+                var containsDot = new CallExpressionNode(new MemberAccessExpressionNode(text, new("contains")), [Text(".")]);
+                var invalidLabel = Error("ArgumentError", Text($"{methodName}.path.{parameter.OriginalName} cannot send a dot inside an exploded label item"));
+                statements.Add(new ForEachStatementNode(item.Identifier, Ref(ParameterName(parameter)),
+                    new BlockNode([new IfStatementNode(containsDot, invalidLabel)])));
+            }
+        }
         foreach (var parameter in operation.QueryParameters)
             AddLengthChecks(statements, parameter, $"{methodName}.query");
         if (diagnostics)
@@ -298,7 +327,7 @@ public sealed class DioClientAstBuilder
             optionArguments.Add(Named("responseType", new MemberAccessExpressionNode(Ref("ResponseType"), new(responseMode))));
         if (operation.HeaderParameters.Count > 0)
         {
-            optionArguments.Add(Named("headers", WireParameters(operation.HeaderParameters)));
+            optionArguments.Add(Named("headers", WireParameters(operation.HeaderParameters, headers)));
             optionArguments.Add(Named("preserveHeaderCase", new LiteralExpressionNode(true, LiteralKind.Boolean)));
         }
         if (acceptsBody && operation.RequestBody is { } request)
@@ -361,13 +390,14 @@ public sealed class DioClientAstBuilder
 
     /// <summary>Creates a native request parameter map, omitting unset optional values.</summary>
     /// <param name="parameters">The path-independent query or header parameters.</param>
+    /// <param name="headers">The allocated header argument names, omitted for a query map.</param>
     /// <returns>The map with original wire names and generated parameter references.</returns>
-    private DartMapLiteralNode WireParameters(IEnumerable<IrParameter> parameters)
+    private DartMapLiteralNode WireParameters(IEnumerable<IrParameter> parameters, Dictionary<IrParameter, string>? headers = null)
     {
         var entries = new List<(ExpressionNode Key, ExpressionNode Value, ExpressionNode? Condition)>();
         foreach (var parameter in parameters)
         {
-            var value = Ref(ParameterName(parameter));
+            var value = Ref(headers == null ? ParameterName(parameter) : headers[parameter]);
             var condition = parameter.IsRequired ? null : new BinaryExpressionNode(value, BinaryOperator.NotEqual,
                 new LiteralExpressionNode(null, LiteralKind.Null));
             entries.Add((Text(parameter.OriginalName), value, condition));

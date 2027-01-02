@@ -13,6 +13,8 @@ See the [Developer Guide](../../docs/DEVELOPER_GUIDE.md).
 Pass raw path arguments. The generated client percent-encodes each UTF-8 value once and reuses it for repeated placeholders. For example, an argument of `a/b?c%2F` reaches the server as `a%2Fb%3Fc%252F`. Arrays use the separators declared by simple, label or matrix style.
 
 Keep the generated `src/valio_path.rs` alongside the `src/api` directory. Clients with path parameters load this private module automatically. A complete segment of `.` or `..` causes a Reqwest URL error before dispatch because URL parsing would change the selected resource.
+This check includes percent-encoded dot segments. Dots inside exploded label values are escaped, so
+`["a.b", "c"]` and `["a", "b", "c"]` produce `.a%2Eb.c` and `.a.b.c` respectively.
 
 ## Successful responses
 

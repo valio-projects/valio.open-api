@@ -23,7 +23,9 @@
       }, "responses": { "204": { "description": "No content" } } }
     },
     "/write-text": {
-      "post": { "tags": ["Review"], "operationId": "writeText", "requestBody": {
+      "post": { "tags": ["Review"], "operationId": "writeText", "parameters": [
+        { "in": "header", "name": "body", "required": true, "schema": { "type": "string" } }
+      ], "requestBody": {
         "required": true, "content": { "text/plain; charset=utf-8": { "schema": { "type": "string" } } }
       }, "responses": { "204": { "description": "No content" } } }
     },

@@ -46,6 +46,7 @@ class WireAdapter implements HttpClientAdapter {
         return ResponseBody.fromString('', 204);
       case '/write-text':
         check(options.method == 'POST' && options.contentType == 'text/plain; charset=utf-8', 'Wrong text request media');
+        check(options.headers['body'] == 'header value', 'Body argument shadowed a declared header');
         check(outgoing != null && sameBytes(outgoing, utf8.encode('Olá')), 'Text was not sent as raw UTF-8');
         return ResponseBody.fromString('', 204);
       case '/maybe':
@@ -56,7 +57,7 @@ class WireAdapter implements HttpClientAdapter {
       default:
         if (options.path.startsWith('/batch/')) {
           check(options.uri.toString() ==
-              'https://example.invalid/batch/a%2Fb/part-a%2Cb,%2F%3F%23%25,%C3%A9/x.blue.red/y;codes=2;codes=5/batch-end',
+              'https://example.invalid/batch/a%2Fb/part-a%2Cb,%2F%3F%23%25,%C3%A9,a.b/x.a.b.c/y;codes=2;codes=5/batch-end',
               'Array values or OpenAPI separators were encoded incorrectly: ' + options.uri.toString());
           return ResponseBody.fromString('', 204);
         }
@@ -85,8 +86,23 @@ Future<void> main(List<String> arguments) async {
     check(sameBytes(binary, adapter.payload) && sameBytes(stringSchema, adapter.payload), 'Dio changed reply bytes');
     check(await service.plain() == 'Olá', 'Wrong plain-text reply');
     await service.writeData(body: adapter.payload);
-    await service.writeText(body: 'Olá');
-    await service.batch(owner: 'a/b', items: ['a,b', '/?#%', 'é'], labels: ['blue', 'red'], codes: [2, 5]);
+    await service.writeText(headerBody: 'header value', body: 'Olá');
+    final normalized = RequestOptions(baseUrl: 'https://example.invalid', path: '/x.a%2Eb.c').uri;
+    check(normalized.toString() == 'https://example.invalid/x.a.b.c', 'Revisit the guard if Dio retains encoded dots');
+    await service.batch(owner: 'a/b', items: ['a,b', '/?#%', 'é', 'a.b'], labels: ['a', 'b', 'c'], codes: [2, 5]);
+    final before = adapter.lastRequest;
+    events.clear();
+    Object? rejected;
+    try {
+      await service.batch(owner: 'a/b', items: ['a,b', '/?#%', 'é', 'a.b'], labels: ['a.b', 'c'], codes: [2, 5]);
+    } catch (error) {
+      rejected = error;
+    }
+    check(rejected is ArgumentError && identical(before, adapter.lastRequest), 'Ambiguous labels reached the adapter');
+    if (observed) {
+      final dynamic failure = events.single;
+      check(failure.code == 'request_validation_failed', 'Ambiguous label was not reported during validation');
+    }
 
     final int? value = await service.maybe();
     check(value == 42, 'Wrong typed success');

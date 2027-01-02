@@ -109,6 +109,8 @@ public sealed class DioTransportDiagnosticsTests
         source.Should().Contain("Future<int?> maybe()").And.Contain("statusCode == 202")
             .And.Contain("statusCode == 204").And.Contain("statusCode == 205");
         source.Should().Contain("Uri.encodeComponent(_valioItem.toString())")
+            .And.Contain("_valioItem.toString().contains('.')")
+            .And.Contain("'body': headerBody")
             .And.Contain("join(',')").And.Contain("join('.')").And.Contain("join(';codes=')");
         source.Should().Contain("Future<int?> range()").And.Contain("Future<int?> typedRange()")
             .And.Contain("_valioStatus != 200").And.Contain("_valioStatus != 201");

@@ -152,6 +152,8 @@ public sealed class SwiftTransportDiagnosticsTests
             .And.Contain("joined(separator: \".\")").And.Contain("joined(separator: \";codes=\")");
         source.Should().Contain("![200, 201].contains(httpResponse.statusCode)")
             .And.Contain("[202, 204, 205].contains(httpResponse.statusCode)");
+        AssertInOrder(source, "func encodedData(components: String)", "var _urlComponents = URLComponents(",
+            "\"\\(components)\".addingPercentEncoding", "decoder.decode(Data?.self, from: data)");
     }
 
     /// <summary>Runs the generated client against an in-process URLProtocol with real Codable and URLSession.</summary>
@@ -195,6 +197,32 @@ public sealed class SwiftTransportDiagnosticsTests
         var parameters = document.Paths!["/entries/{entry-id}"].Operations![HttpMethod.Get].Parameters!;
         ((OpenApiSchema)parameters.Single(parameter => parameter.Name == "entry-id").Schema!).MinLength = 3;
         var tags = document.Paths["/ping"].Operations![HttpMethod.Post].Tags;
+        document.Paths["/nullable/{components}/encoded-data"] = new OpenApiPathItem
+        {
+            Operations = new Dictionary<HttpMethod, OpenApiOperation>
+            {
+                [HttpMethod.Get] = new()
+                {
+                    OperationId = "encodedData", Tags = tags,
+                    Parameters = [new OpenApiParameter
+                    {
+                        Name = "components", In = ParameterLocation.Path, Required = true,
+                        Schema = new OpenApiSchema { Type = JsonSchemaType.String }
+                    }],
+                    Responses = new OpenApiResponses
+                    {
+                        ["200"] = new OpenApiResponse
+                        {
+                            Description = "A nullable base64-encoded string",
+                            Content = Media("application/json", new OpenApiSchema
+                            {
+                                Type = JsonSchemaType.String | JsonSchemaType.Null, Format = "byte"
+                            })
+                        }
+                    }
+                }
+            }
+        };
         document.Paths["/batch/{owner}/part-{items}/x{labels}/y{codes}/batch-end"] = new OpenApiPathItem
         {
             Operations = new Dictionary<HttpMethod, OpenApiOperation>

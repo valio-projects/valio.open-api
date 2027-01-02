@@ -17,6 +17,8 @@ fn raw_values_are_encoded_once_without_changing_the_template() {
 
 #[test]
 fn style_punctuation_is_added_after_each_value_is_encoded() {
+    assert_eq!(segment(["a.b", "c"], ".", "."), ".a%2Eb.c");
+    assert_eq!(segment(["a", "b", "c"], ".", "."), ".a.b.c");
     let values = ["one,two", "three.four", "five;six", "a/b"];
     assert_eq!(segment(&values, "", ","), "one%2Ctwo,three.four,five%3Bsix,a%2Fb");
     assert_eq!(segment(&values, ".", "."), ".one%2Ctwo.three%2Efour.five%3Bsix.a%2Fb");
@@ -36,8 +38,11 @@ fn repeated_simple_arrays_keep_the_commas_outside_the_escaped_items() {
 
 #[test]
 fn a_dot_only_component_cannot_select_another_resource() {
-    for path in ["items/.", "items/../info"] {
+    for path in ["items/.", "items/../info", "items/.%2E", "items/%2e.", "items/%2E%2e", "items/%2e"] {
         assert!(url("https://example.test", path.to_owned()).is_empty());
     }
+    let label = segment(["."], ".", ".");
+    assert!(url("https://example.test", format!("items/{label}")).is_empty());
+    assert_eq!(url("https://example.test", "items/.a%2Eb.c".to_owned()), "https://example.test/items/.a%2Eb.c");
     assert_eq!(url("https://example.test", "items/v1.2".to_owned()), "https://example.test/items/v1.2");
 }

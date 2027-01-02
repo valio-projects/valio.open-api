@@ -39,8 +39,19 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
         var bytes = Data()
         switch scenario {
         case "batch-end":
-            precondition(url.absoluteString ==
-                "https://private-host.invalid/batch/a%2Fb/part-a%2Cb,%2F%3F%23%25,%C3%A9/x.blue.red/y;codes=2;codes=5/batch-end")
+            if url.absoluteString.contains("/batch/a%2Fb/") {
+                precondition(url.absoluteString ==
+                    "https://private-host.invalid/batch/a%2Fb/part-a%2Cb,%2F%3F%23%25,%C3%A9/x.blue.red/y;codes=2;codes=5/batch-end")
+            } else {
+                let labels = url.path.hasPrefix("/batch/dotted/") ? "dotted/part-a.b/x.a%2Eb.c" : "plain/part-a.b/x.a.b.c"
+                precondition(url.absoluteString ==
+                    "https://private-host.invalid/batch/" + labels + "/y;codes=2;codes=5/batch-end")
+            }
+        case "encoded-data":
+            let empty = url.absoluteString == "https://private-host.invalid/nullable/empty/encoded-data"
+            precondition(empty || url.absoluteString == "https://private-host.invalid/nullable/a%2Fb/encoded-data")
+            headers["Content-Type"] = "application/json"
+            bytes = Data((empty ? "null" : "\"AAH/\"").utf8)
         case "range", "typed-range":
             status = Int(url.query!.dropFirst("code=".count))!
             if status == 200 || status == 201 { bytes = Data("42".utf8) }
@@ -72,7 +83,7 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
         switch scenario {
         case "broken": body = "{private-body"
         case "wrong": body = #"{"id":"private-id","nested":{"responseId":"99999999-9999-9999-9999-999999999999"}}"#
-        case "empty", "ping", "maybe", "upload", "plain", "batch-end", "range", "typed-range": body = ""
+        case "empty", "ping", "maybe", "upload", "plain", "batch-end", "range", "typed-range", "encoded-data": body = ""
         default:
             body = #"{"id":1,"label":"private-label","score":1,"active":true,"tags":[],"responseId":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}"#
         }
@@ -133,6 +144,13 @@ struct DiagnosticContract {
         precondition(encoded.count == 2 && encoded.allSatisfy { $0.requestId == explicit && $0.path == "/entries/{entry-id}" })
         try await client.batch(owner: "a/b", items: ["a,b", "/?#%", "é"], labels: ["blue", "red"], codes: [2, 5])
         precondition(events.take().map(\.status) == [nil, 204])
+        try await client.batch(owner: "dotted", items: ["a.b"], labels: ["a.b", "c"], codes: [2, 5])
+        try await client.batch(owner: "plain", items: ["a.b"], labels: ["a", "b", "c"], codes: [2, 5])
+        precondition(events.take().map(\.status) == [nil, 204, nil, 204])
+        let decoded = try await client.encodedData(components: "a/b")
+        let missing = try await client.encodedData(components: "empty")
+        precondition(decoded == Data([0, 1, 255]) && missing == nil)
+        precondition(events.take().map(\.status) == [nil, 200, nil, 200])
         for code in [200, 201, 202, 204, 205] {
             let expected: Int? = code == 200 || code == 201 ? 42 : nil
             let explicitType = try await client.range(code: code)

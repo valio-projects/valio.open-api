@@ -10,6 +10,9 @@ omitted when null.
 Path parameters support `simple`, `label` and `matrix` styles. Arrays of strings, UUIDs, numbers or
 booleans are encoded item by item before joining them with the style's delimiters. Generation rejects
 nested arrays and nullable items without a defined path representation.
+Dart's `Uri` normalizes `%2E` to a dot. To prevent ambiguous exploded label arrays, the client
+throws `ArgumentError` before sending an item containing a dot with `style: label` and `explode: true`.
+Simple arrays, non-exploded labels and matrix values can still contain dots.
 
 Set `transportDiagnostics` to `true` in the Dart generator options to enable `onValioDiagnostic` on
 service constructors. For example, `EntriesService(dio, onValioDiagnostic: (event) => record(event))`

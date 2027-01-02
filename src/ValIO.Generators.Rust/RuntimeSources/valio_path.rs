@@ -29,7 +29,13 @@ pub(super) fn segment<T: Display>(values: impl IntoIterator<Item = T>, prefix: &
 pub(super) fn url(base_url: &str, path: String) -> String {
     // URL parsers consume these segments before the HTTP request is dispatched.
     // Inspect the assembled segment so e.g. a dot in a filename remains valid.
-    if path.split('/').any(|part| matches!(part, "." | "..")) {
+    if path.split('/').any(|part| {
+        matches!(part, "." | "..")
+            || part.eq_ignore_ascii_case("%2e")
+            || part.eq_ignore_ascii_case(".%2e")
+            || part.eq_ignore_ascii_case("%2e.")
+            || part.eq_ignore_ascii_case("%2e%2e")
+    }) {
         return String::new();
     }
     format!("{}/{}", base_url.trim_end_matches('/'), path)

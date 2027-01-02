@@ -313,10 +313,11 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
             Call(Member(Ref("baseURL"), "appendingPathComponent"), new InterpolatedStringExpressionNode(path));
         var createUrl = Call(Ref("URLComponents"), Argument("url", url),
             Argument("resolvingAgainstBaseURL", new LiteralExpressionNode(false, LiteralKind.Boolean)));
-        statements.Add(Bind("components", createUrl, mutable: substitutions || op.QueryParameters.Count > 0));
-        var components = Ref("components");
+        var components = Ref(op.PathParameters.Concat(op.QueryParameters).Any(p => ParameterName(p) == "components")
+            ? "_urlComponents" : "components");
+        statements.Add(Bind(components.Identifier.Name, createUrl, mutable: substitutions || op.QueryParameters.Count > 0));
         if (substitutions)
-            AddEncodedPath(statements, path, pathArguments, methodName);
+            AddEncodedPath(statements, path, pathArguments, methodName, components);
         if (op.QueryParameters.Count > 0)
         {
             var queryItems = Ref("queryItems");
@@ -379,7 +380,7 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
         var maximum = new BinaryExpressionNode(status, BinaryOperator.LessThan, new LiteralExpressionNode(300, LiteralKind.Number));
         statements.Add(new SwiftGuardNode([httpResponse],
             UrlError("badServerResponse", $"{methodName}.response expected an HTTP response")));
-        var binary = success?.Type is { } payload && IsData(payload);
+        var binary = success?.Type is { } payload && IsData(payload) && !IsJsonResponse(success);
         var text = success?.Type is { } valueType && success.ContentTypes.Count > 0 &&
             IsPlainText(valueType, success.ContentTypes[0]);
         if (TransportDiagnostics)
@@ -449,11 +450,12 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
     /// <param name="path">The route's literal text and parameter references.</param>
     /// <param name="arguments">The original wire declarations for the substitutions.</param>
     /// <param name="methodName">The emitted method name used in failure messages.</param>
+    /// <param name="components">The URL components binding allocated independently from the path arguments.</param>
     /// <exception cref="NotSupportedException">The path style or collection element cannot be represented.</exception>
     private static void AddEncodedPath(List<StatementNode> statements, IReadOnlyList<ExpressionNode> path,
-        Dictionary<ExpressionNode, IrParameter> arguments, string methodName)
+        Dictionary<ExpressionNode, IrParameter> arguments, string methodName, IdentifierExpressionNode components)
     {
-        var target = Member(Ref("components"), "percentEncodedPath", optional: true);
+        var target = Member(components, "percentEncodedPath", optional: true);
         var bindings = new List<ExpressionNode> { new SwiftOptionalBindingNode(new("_basePath"), target) };
         var encoded = new List<ExpressionNode> { Ref("_pathPrefix") };
         var unreserved = Call(Ref("CharacterSet"),
@@ -486,13 +488,15 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
                 var name = "_pathItems" + encoded.Count;
                 statements.Add(Bind(name, new SwiftArrayExpressionNode([]), mutable: true, type: new ArrayTypeNode(Type("String"))));
                 var item = new InterpolatedStringExpressionNode([Ref("_item")]);
-                var encode = Call(Member(item, "addingPercentEncoding"), Argument("withAllowedCharacters", unreserved));
+                var delimiter = parameter.Explode == true && prefix.Length > 0 ? prefix : ",";
+                var itemCharacters = delimiter == "." ? Call(Ref("CharacterSet"),
+                    Argument("charactersIn", Text("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_~"))) : unreserved;
+                var encode = Call(Member(item, "addingPercentEncoding"), Argument("withAllowedCharacters", itemCharacters));
                 statements.Add(new ForEachStatementNode(new("_item"), part, new BlockNode([
                     new SwiftGuardNode([new SwiftOptionalBindingNode(new("_encoded"), encode)],
                         UrlError("badURL", $"{methodName}.request could not encode a path item")),
                     new ExpressionStatementNode(Call(Member(Ref(name), "append"), Ref("_encoded"))),
                 ])));
-                var delimiter = parameter.Explode == true && prefix.Length > 0 ? prefix : ",";
                 encoded.Add(Call(Member(Ref(name), "joined"), Argument("separator", Text(delimiter))));
                 continue;
             }
@@ -511,6 +515,18 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
         statements.Add(Bind("_pathPrefix", new ConditionalExpressionNode(Call(Member(basePath, "hasSuffix"), separator),
             basePath, new BinaryExpressionNode(basePath, BinaryOperator.Add, separator)), mutable: false));
         statements.Add(Assign(target, new InterpolatedStringExpressionNode(encoded)));
+    }
+
+    /// <summary>Preserves JSONDecoder's data decoding strategy for JSON byte strings and nullable data.</summary>
+    /// <param name="response">The selected response representation.</param>
+    /// <returns>True when the primary media type is JSON or uses a structured JSON suffix.</returns>
+    private static bool IsJsonResponse(IrResponse response)
+    {
+        var media = response.ContentTypes.Count > 0 ? response.ContentTypes[0] :
+            response.MediaTypes.Count > 0 ? response.MediaTypes[0].Name : null;
+        var token = media?.Split(';', 2)[0].Trim();
+        return string.Equals(token, "application/json", StringComparison.OrdinalIgnoreCase) ||
+            token?.EndsWith("+json", StringComparison.OrdinalIgnoreCase) == true;
     }
 
     /// <summary>Recognizes scalar data values, including optional and nullable binary declarations.</summary>
