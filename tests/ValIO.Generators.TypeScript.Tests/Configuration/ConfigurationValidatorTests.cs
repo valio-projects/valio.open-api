@@ -42,14 +42,21 @@ public class ConfigurationValidatorTests
         result.Warnings.Should().BeEmpty();
     }
 
-    [Test]
-    public void MissingOutputPath_FailsValidation()
+    /// <summary>Checks both missing and explicit null values at the configuration deserialization boundary.</summary>
+    /// <param name="json">An otherwise valid profile with a missing or blank generation directory.</param>
+    /// <exception cref="AssertionException">The fixture itself fails to produce a configuration object.</exception>
+    [TestCase("""{"LanguageId":"typescript"}""")]
+    [TestCase("""{"LanguageId":"typescript","OutputPath":null}""")]
+    [TestCase("""{"LanguageId":"typescript","OutputPath":"  "}""")]
+    public void MissingOutputPath_FailsValidation(string json)
     {
-        var config = Valid();
-        config.OutputPath = null;
+        var config = System.Text.Json.JsonSerializer.Deserialize<GenerationConfiguration>(json)
+            ?? throw new AssertionException("A profile object is required.");
+
         var result = _sut.Validate(config);
+
         result.IsValid.Should().BeFalse();
-        result.Errors.Should().Contain(e => e.Contains("OutputPath"));
+        result.Errors.Should().Equal("OutputPath is required");
     }
 
     [Test]

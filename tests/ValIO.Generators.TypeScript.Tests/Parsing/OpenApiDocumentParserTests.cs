@@ -38,30 +38,34 @@ public class OpenApiDocumentParserTests
         doc.Paths!.Should().ContainKey("/pet");
     }
 
+    /// <summary>Confirms the Dog definition retains its allOf composition.</summary>
+    /// <returns>Completion after the fixture is parsed and its schema checked.</returns>
     [Test]
     public async Task ComplexSchema_PreservesAllOfComposition()
     {
         var doc = await OpenApiFixture.LoadAsync("TypeScript/complex-schema.json");
-        var dog = doc.Components!.Schemas["Dog"];
-        dog.Should().NotBeNull();
+        var dog = doc.RequireSchema("Dog");
         // dog uses allOf; verify the parser preserved that composition (.AllOf is non-null).
-        dog!.AllOf.Should().NotBeNullOrEmpty();
+        dog.AllOf.Should().NotBeNullOrEmpty();
     }
 
+    /// <summary>Confirms the Animal alternatives remain a oneOf composition.</summary>
+    /// <returns>Completion after the fixture is parsed and its schema checked.</returns>
     [Test]
     public async Task ComplexSchema_PreservesOneOfComposition()
     {
         var doc = await OpenApiFixture.LoadAsync("TypeScript/complex-schema.json");
-        var animal = doc.Components!.Schemas["Animal"];
-        animal!.OneOf.Should().NotBeNullOrEmpty();
+        var animal = doc.RequireSchema("Animal");
+        animal.OneOf.Should().NotBeNullOrEmpty();
     }
 
+    /// <summary>Checks that the recursive node still exposes its children property.</summary>
+    /// <returns>Completion after the fixture is parsed and its schema checked.</returns>
     [Test]
     public async Task ComplexSchema_RecursiveTreeNodeReferenceLoads()
     {
         var doc = await OpenApiFixture.LoadAsync("TypeScript/complex-schema.json");
-        var tree = doc.Components!.Schemas["TreeNode"];
-        tree.Should().NotBeNull();
-        tree!.Properties.Should().ContainKey("children");
+        var tree = doc.RequireSchema("TreeNode");
+        tree.Properties.Should().ContainKey("children");
     }
 }
