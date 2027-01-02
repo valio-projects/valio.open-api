@@ -94,6 +94,7 @@ internal sealed partial class ValioSignalRServerDiagnostics(string hub, Action<V
     /// <param name="failed">The failure category when no specific classification applies.</param>
     /// <param name="next">The continuation supplied by ASP.NET Core.</param>
     /// <returns>The exact value supplied by the continuation.</returns>
+    /// <exception cref="Exception">The original hub failure is rethrown after recording its category and duration.</exception>
     internal async ValueTask<object?> ObserveAsync(ValioSignalRStage stage, string? member,
         ValioSignalRCode started, ValioSignalRCode completed, ValioSignalRCode failed, Func<ValueTask<object?>> next)
     {

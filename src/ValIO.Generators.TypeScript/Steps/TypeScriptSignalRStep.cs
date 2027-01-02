@@ -47,6 +47,8 @@ internal sealed class TypeScriptSignalRStep(INamingConverter naming, IEnumerable
     /// <param name="options">Resolved opt-in settings for the TypeScript profile.</param>
     /// <param name="ct">Cancels resource reads before the next generated file.</param>
     /// <returns>A task completed when all selected modules have been registered.</returns>
+    /// <exception cref="InvalidOperationException">A selected framework has no SignalR binding.</exception>
+    /// <exception cref="OperationCanceledException">The caller cancels reading an embedded module.</exception>
     private static async Task EmitObservationRuntime(GenerationContext context, TypeScriptGenerationOptions options, CancellationToken ct)
     {
         await EmitRuntime(context, "observation", [], ct);

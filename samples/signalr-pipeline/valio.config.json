@@ -5,12 +5,18 @@
       "language": "CSharp",
       "namespace": "Generated.Support",
       "namingConvention": { "properties": "PascalCase" },
-      "options": { "generateSignalRHubs": true },
+      "options": { "generateSignalRHubs": true, "signalROpenTelemetry": true },
       "outputPath": "./server/Generated"
     },
     "browser": {
       "schema": "../../tests/Fixtures/OpenApi/SignalR/support.json",
       "language": "TypeScript",
+      "options": {
+        "signalROpenTelemetry": true,
+        "signalRValidation": true,
+        "validation": "zod4",
+        "uuidFormat": "regex"
+      },
       "fileOrganization": { "modelsPath": "dto", "separateModels": true },
       "outputPath": "./client/generated"
     }

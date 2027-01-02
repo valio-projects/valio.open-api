@@ -251,4 +251,3 @@ public sealed class ValioSignalRDiagnostic
         _ => throw new ArgumentOutOfRangeException(nameof(code))
     };
 }
-
