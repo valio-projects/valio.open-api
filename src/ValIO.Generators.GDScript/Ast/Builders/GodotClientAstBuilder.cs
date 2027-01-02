@@ -132,7 +132,7 @@ internal sealed class GodotClientAstBuilder(
         return files;
     }
 
-    /// <summary>Builds a positional entry and shares execution with the optional request wrapper.</summary>
+    /// <summary>Builds the positional entry and shares styled path substitutions with the optional request wrapper.</summary>
     /// <param name="methods">The client methods in declaration order.</param>
     /// <param name="name">The unique method name within this script.</param>
     /// <param name="target">The shared implementation, or the public name for positional-only clients.</param>
@@ -188,7 +188,7 @@ internal sealed class GodotClientAstBuilder(
         var paths = arguments.Where(argument => argument.Group == "path")
             .ToDictionary<GodotArgument, IrParameter, string>(argument => argument.Parameter!, argument => argument.Name, ReferenceEqualityComparer.Instance);
         var pathExpression = OpenApiPathExpressionBuilder.Build(operation,
-            parameter => Invoke(Id("Transport"), "encode_path_segment", Id(paths[parameter])));
+            parameter => GDScriptParameterAstBuilder.PathValue(parameter, Id(paths[parameter])));
         var query = WireValues(arguments, "query");
         var headers = BuildHeaders(operation, arguments, statements, body);
         var method = Member(Id("HTTPClient"), "METHOD_" + operation.HttpMethod.ToUpperInvariant());

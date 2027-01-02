@@ -7,7 +7,7 @@ using static ValIO.Generators.GDScript.Ast.Nodes.Gd;
 
 namespace ValIO.Generators.GDScript.Ast.Builders;
 
-/// <summary>Validates parameter shapes and selects the wire representation for query collections.</summary>
+/// <summary>Validates parameter shapes and selects the wire representation for path and query values.</summary>
 /// <param name="document">The declarations used to resolve enums and scalar aliases.</param>
 internal sealed class GDScriptParameterAstBuilder(IrDocumentContext document)
 {
@@ -21,7 +21,8 @@ internal sealed class GDScriptParameterAstBuilder(IrDocumentContext document)
             return $"non-object form body '{body.ContentType}'";
 
         foreach (var path in operation.PathParameters)
-            if (path.Style is not (null or IrParameterStyle.Simple) || !IsScalarOrList(path.Type))
+            if (path.Style is not (null or IrParameterStyle.Simple or IrParameterStyle.Label or IrParameterStyle.Matrix)
+                || !IsScalarOrList(path.Type))
                 return Diagnostic("path", path, IrParameterStyle.Simple);
 
         foreach (var query in operation.QueryParameters)
@@ -42,6 +43,26 @@ internal sealed class GDScriptParameterAstBuilder(IrDocumentContext document)
             if (header.Style is not (null or IrParameterStyle.Simple) || !IsScalarOrList(header.Type))
                 return Diagnostic("header", header, IrParameterStyle.Simple);
         return null;
+    }
+
+    /// <summary>Encodes one path substitution using the declared style and the original matrix key.</summary>
+    /// <param name="parameter">The validated parameter matched to this occurrence in the route template.</param>
+    /// <param name="value">The expression yielding the scalar or array supplied by the caller.</param>
+    /// <returns>A call to the transport encoder with the default simple style or explicit label or matrix settings.</returns>
+    /// <exception cref="NotSupportedException">The parameter uses a style that is invalid for a route.</exception>
+    public static ExpressionNode PathValue(IrParameter parameter, ExpressionNode value)
+    {
+        var transport = Id("Transport");
+        var style = Member(transport, "PathStyle");
+        var explode = Bool(parameter.Explode == true);
+        return parameter.Style switch
+        {
+            null or IrParameterStyle.Simple => Invoke(transport, "encode_path_segment", value),
+            IrParameterStyle.Label => Invoke(transport, "encode_path_segment", value, Member(style, "LABEL"), explode),
+            IrParameterStyle.Matrix => Invoke(transport, "encode_path_segment", value, Member(style, "MATRIX"), explode,
+                Str(parameter.OriginalName)),
+            _ => throw new NotSupportedException($"Unsupported path style '{parameter.Style}' for '{parameter.OriginalName}'.")
+        };
     }
 
     /// <summary>Separates array delimiters from item data so reserved characters are encoded exactly once.</summary>

@@ -94,12 +94,38 @@ public sealed class FormsTests
             .And.Contain("\"X-Tags\": tags");
     }
 
+    /// <summary>Checks that repeated placeholders reuse the same argument, style and unmodified matrix key.</summary>
+    /// <param name="style">The path serialization style declared by the operation.</param>
+    /// <param name="explode">The explicit explode option, or null to exercise its path default.</param>
+    /// <param name="expected">The encoder call that must appear at both positions in the template.</param>
+    /// <returns>A task completing after the positional client has been rendered.</returns>
+    [TestCase(IrParameterStyle.Simple, true, "Transport.encode_path_segment(tags)")]
+    [TestCase(IrParameterStyle.Label, null, "Transport.encode_path_segment(tags, Transport.PathStyle.LABEL, false)")]
+    [TestCase(IrParameterStyle.Label, true, "Transport.encode_path_segment(tags, Transport.PathStyle.LABEL, true)")]
+    [TestCase(IrParameterStyle.Matrix, null, "Transport.encode_path_segment(tags, Transport.PathStyle.MATRIX, false, \"tag-keys\")")]
+    [TestCase(IrParameterStyle.Matrix, true, "Transport.encode_path_segment(tags, Transport.PathStyle.MATRIX, true, \"tag-keys\")")]
+    public async Task RepeatedPathArraysUseDeclaredStyle(IrParameterStyle style, bool? explode, string expected)
+    {
+        var operation = new IrOperation(Submit())
+        {
+            Path = "/submit/{tag-keys}/copy-{tag-keys}",
+            PathParameters = [new()
+            {
+                Name = "tags", OriginalName = "tag-keys", Type = Tags, Style = style, Explode = explode, IsRequired = true
+            }]
+        };
+        var context = await GenerateAsync(operation);
+        context.Warnings.Should().BeEmpty();
+        context.GeneratedFiles.Single(file => file.RelativePath == "api_client.gd").Content.Should()
+            .Contain($"{expected} + \"/copy-\" + {expected}");
+    }
+
     /// <summary>Ensures a rejected operation produces a diagnostic naming the affected parameter.</summary>
     /// <param name="location">The location that owns the parameter.</param>
     /// <param name="style">The unsupported serialization style for this location and shape.</param>
     /// <returns>A task completing after the generator reports the skipped operation.</returns>
-    [TestCase("path", IrParameterStyle.Matrix)]
-    [TestCase("path", IrParameterStyle.Label)]
+    [TestCase("path", IrParameterStyle.Form)]
+    [TestCase("path", IrParameterStyle.DeepObject)]
     [TestCase("header", IrParameterStyle.Form)]
     [TestCase("query", IrParameterStyle.DeepObject)]
     [TestCase("query", IrParameterStyle.PipeDelimited)]

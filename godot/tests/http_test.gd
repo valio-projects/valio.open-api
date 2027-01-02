@@ -30,6 +30,7 @@ func _run() -> void:
 	_client.headers = {"X-Client": "default", "x-list": "override me"}
 	_client.timeout = 2.0
 	await _test_request()
+	await _test_path_styles()
 	await _test_forms()
 	await _test_responses()
 	_test_failure_diagnostics()
@@ -83,6 +84,18 @@ func _test_request() -> void:
 	_check(response.ok and response.raw == "false".to_utf8_buffer()
 			and _received.back().headers.has("content-type: application/vnd.test+json")
 			and not _received.back().headers.has("Content-Type: application/json"), "scalar and declared MIME type")
+
+
+## Verify the request line before a router has a chance to collapse or decode dot segments.
+func _test_path_styles() -> void:
+	var path := "/styled/" + Transport.encode_path_segment(".") + "/" + Transport.encode_path_segment("..")
+	path += "/" + Transport.encode_path_segment("v.2", Transport.PathStyle.LABEL, true)
+	path += "/" + Transport.encode_path_segment(["a.b", "x/y"], Transport.PathStyle.LABEL, true)
+	path += "/" + Transport.encode_path_segment([0, false], Transport.PathStyle.MATRIX, true, "k;= ?")
+	path += "/" + Transport.encode_path_segment("a;b=c", Transport.PathStyle.MATRIX, true, "key")
+	var reply := await _client.request(HTTPClient.METHOD_GET, path)
+	var expected := "GET /v1/styled/%2E/%2E%2E/.v.2/.a%2Eb.x%2Fy/;k%3B%3D%20%3F=0;k%3B%3D%20%3F=false/;key=a%3Bb%3Dc HTTP/1.1"
+	_check(reply.ok and _received.back().line == expected, "path styles escape only data and preserve delimiters")
 
 
 func _test_forms() -> void:

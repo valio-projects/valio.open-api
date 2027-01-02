@@ -37,9 +37,15 @@ A missing required file, a non-file value in a declared upload field, a filename
 | Location | OpenAPI style | Array representation |
 | --- | --- | --- |
 | Path | `simple` | Individually percent-encoded elements joined by commas |
+| Path | `label`, default or `explode: false` | `.a,b` |
+| Path | `label`, `explode: true` | `.a.b` |
+| Path | `matrix`, default or `explode: false` | `;name=a,b` |
+| Path | `matrix`, `explode: true` | `;name=a;name=b` |
 | Header | `simple` | Text elements joined by commas |
 | Query | `form`, exploded or default | One key per item |
 | Query | `form`, `explode: false` | Comma-separated items |
 | Query | `spaceDelimited` or `pipeDelimited`, `explode: false` | Items joined by `%20` or `%7C` |
 
-Path, query and header parameters support scalar values and one level of arrays. The generator warns and skips operations with unsupported parameter styles or shapes, including `matrix`, `label` and `deepObject`. Form bodies use the default field encodings. The shared IR does not preserve per-field OpenAPI `encoding` overrides.
+For a scalar `a`, the three path styles produce `a`, `.a` or `;name=a` regardless of `explode`. The client encodes each value before inserting separators and uses the original parameter name for matrix keys. Path values equal to `.` and `..` become `%2E` and `%2E%2E`. Exploded label arrays also escape dots inside an item so that only separators remain literal.
+
+Path, query and header parameters support scalar values and one level of arrays. The generator warns and skips operations with unsupported styles or shapes, including `deepObject` and nested arrays. Form bodies use the default field encodings. The shared IR does not preserve per-field OpenAPI `encoding` overrides.

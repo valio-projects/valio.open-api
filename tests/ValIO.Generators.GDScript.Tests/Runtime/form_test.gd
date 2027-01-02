@@ -110,6 +110,10 @@ func _invalid_input() -> void:
 			"request.query.q[0]", "TYPE_MISMATCH")
 	_reject(Request.new(HTTPClient.METHOD_GET, "/a/" + Transport.encode_path_segment([{}])),
 			"request.path", "INVALID_PATH")
+	_reject(Request.new(HTTPClient.METHOD_GET, "/a/" + Transport.encode_path_segment("x", Transport.PathStyle.MATRIX)),
+			"request.path", "INVALID_PATH")
+	_reject(Request.new(HTTPClient.METHOD_GET, "/a/" + Transport.encode_path_segment(["x", []], Transport.PathStyle.LABEL, true)),
+			"request.path", "INVALID_PATH")
 
 
 func _reject_form(form: Form, path: String, code: String) -> void:

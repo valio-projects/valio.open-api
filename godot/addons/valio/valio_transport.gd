@@ -18,12 +18,14 @@ const DiagnosticCode := Types.DiagnosticCode
 const CallFailure := Types.CallFailure
 const Validation := Types.Validation
 const Parameters := preload("valio_parameters.gd")
+const PathStyle := Parameters.PathStyle
 const QueryList := Parameters.QueryList
 const Form := preload("valio_form.gd")
 
-## Encodes a scalar or a simple-style list for a single route placeholder.
-static func encode_path_segment(value: Variant) -> String:
-	return Parameters.encode_path_segment(value)
+## Encodes one route placeholder. Matrix paths require the original, unescaped parameter name.
+static func encode_path_segment(value: Variant, style: PathStyle = PathStyle.SIMPLE,
+		explode := false, wire_name := "") -> String:
+	return Parameters.encode_path_segment(value, style, explode, wire_name)
 
 ## Checks callback lifetime and arity, including trailing defaults on named methods.
 static func _can_call(handler: Callable, count: int) -> bool:

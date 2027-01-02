@@ -194,6 +194,7 @@ func _run() -> void:
 	sent = await api.upload_item_request(upload)
 	_check(sent.ok and sent.status == 204 and not sent.has_data, "multipart upload: " + sent.error)
 	await _path_and_bodyless_cases(api)
+	await _styled_path_cases(api)
 	await _status_cases()
 	if not _failed:
 		print("VALIO_LOOPBACK_OK")
@@ -230,6 +231,23 @@ func _path_and_bodyless_cases(api: Api) -> void:
 	_check(reset.ok and reset.status == 205 and reset.status_case == Api.ReadBodylessResponse.Status.HTTP_2XX
 			and reset.validation.ok and not reset.has_data and not reset.has_error_data,
 			"205 bypasses the 2XX model reader")
+
+
+## Exercise both client entry points. Kestrel inspects the actual request targets before URL decoding.
+func _styled_path_cases(api: Api) -> void:
+	var request := Api.ReadStyledRequest.new()
+	request.path.owner_name = "team/a"
+	request.path.item_keys = ["a,b", "x?#%"]
+	request.path.labels = ["x.y", "a/b"]
+	request.path.ids = ["a;b", "x=y"]
+	request.path.tag = "p/q"
+	request.path.groups = ["m,n", "o"]
+	request.path.literal = [".."]
+	var grouped := await api.read_styled_request(request)
+	_check(grouped.ok and grouped.status == 204, "grouped label and matrix path")
+	var direct := await api.read_styled("a=b", ["a;b", "{labels}"], [".", ".."], ["a,b", "x/y"],
+			"v.2", ["a.b", "%2E"], [".", "a,b"])
+	_check(direct.ok and direct.status == 204, "positional label and matrix path")
 
 
 func _status_cases() -> void:

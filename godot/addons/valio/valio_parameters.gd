@@ -3,6 +3,9 @@ extends RefCounted
 
 const Validation := preload("valio_validation.gd")
 
+## OpenAPI styles supported for a path scalar or one array of scalars.
+enum PathStyle { SIMPLE, LABEL, MATRIX }
+
 ## A non-exploded query array. Snapshot the scalar items before asynchronous middleware runs.
 class QueryList extends RefCounted:
 	var _items: Variant
@@ -13,17 +16,31 @@ class QueryList extends RefCounted:
 		_separator = separator
 
 
-## Encode each simple-style item before joining. An invalid marker fails the codec's path check.
-static func encode_path_segment(value: Variant) -> String:
+## Escape data before inserting path delimiters. An invalid marker fails the codec's path check.
+static func encode_path_segment(value: Variant, style: PathStyle = PathStyle.SIMPLE,
+		explode := false, wire_name := "") -> String:
+	var prefix := ""
+	match style:
+		PathStyle.SIMPLE:
+			pass
+		PathStyle.LABEL:
+			prefix = "."
+		PathStyle.MATRIX:
+			if wire_name.is_empty():
+				return "?"
+			prefix = ";" + wire_name.uri_encode() + "="
+		_:
+			return "?"
+	var separator := prefix if explode and value is Array and not prefix.is_empty() else ","
 	var parts := PackedStringArray()
 	for item: Variant in (value if value is Array else [value]):
 		if not is_scalar(item):
 			return "?"
 		var encoded := stringify(item).uri_encode()
-		if encoded == "." or encoded == "..":
+		if separator == "." or encoded == "." or encoded == "..":
 			encoded = encoded.replace(".", "%2E")
 		parts.append(encoded)
-	return ",".join(parts)
+	return prefix + separator.join(parts)
 
 
 ## Repeated keys represent exploded arrays. Delimited lists keep their separators outside item escaping.

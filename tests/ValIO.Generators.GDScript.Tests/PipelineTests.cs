@@ -168,7 +168,8 @@ public sealed class PipelineTests
     /// <summary>Exercises the generated operation contracts through HTTPRequest against an ephemeral loopback server.</summary>
     /// <remarks>
     /// Kestrel exposes the raw escaped target before routing decodes it and parses form fields and file parts
-    /// independently of ValIO's serializers. The client also checks explicit and wildcard bodyless responses.
+    /// independently of ValIO's serializers. Both entry points exercise repeated simple and matrix parameters,
+    /// exploded and comma-separated labels, dot segments and explicit and wildcard bodyless responses.
     /// </remarks>
     /// <param name="diagnostics">Whether the same wire assertions run with transport diagnostics enabled.</param>
     /// <returns>A task that completes after validating the received HTTP requests and Godot response objects.</returns>
@@ -191,12 +192,18 @@ public sealed class PipelineTests
         IFormCollection? encoded = null, multipart = null;
         var uploads = 0;
         var segmentTargets = new List<string>();
+        var styledTargets = new List<string>();
         var bodylessCalls = 0;
         using var upload = new MemoryStream();
         app.MapPost("/v1/segments/{owner}/{keys}/by-{repeated}", (HttpContext context) =>
         {
             segmentTargets.Add(context.Features.Get<IHttpRequestFeature>()!.RawTarget);
             return Results.StatusCode(StatusCodes.Status201Created);
+        });
+        app.MapGet("/v1/styled/{**segments}", (HttpContext context) =>
+        {
+            styledTargets.Add(context.Features.Get<IHttpRequestFeature>()!.RawTarget);
+            return Results.NoContent();
         });
         app.MapGet("/v1/bodyless", (HttpResponse response) =>
         {
@@ -249,6 +256,11 @@ public sealed class PipelineTests
         const string keys = "a%2Fb%3F%23%25,x%2Cy,%252F,%E5%8C%97";
         const string owner = "u%2F%7Bkeys%7D%3F%23%25";
         segmentTargets.Should().Equal($"/v1/segments/{owner}/{keys}/by-{owner}", $"/v1/segments/v%2B1/{keys}/by-v%2B1");
+        const string groupedKeys = ";item-keys=a%2Cb;item-keys=x%3F%23%25";
+        const string directKeys = ";item-keys=a%3Bb;item-keys=%7Blabels%7D";
+        styledTargets.Should().Equal(
+            $"/v1/styled/;owner-name=team%2Fa/{groupedKeys}/.x%2Ey.a%2Fb/;ids=a%3Bb,x%3Dy/.p%2Fq/.m%2Cn,o/%2E%2E/{groupedKeys}",
+            $"/v1/styled/;owner-name=a%3Db/{directKeys}/.%2E.%2E%2E/;ids=a%2Cb,x%2Fy/.v.2/.a.b,%252E/%2E,a%2Cb/{directKeys}");
         bodylessCalls.Should().Be(2);
         client.Should().Be("editor-42");
         retry.Should().Be("0");
