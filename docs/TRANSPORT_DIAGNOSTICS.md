@@ -23,6 +23,36 @@ Set `"transportDiagnostics": true` in the **language project's** `options`. Gene
 
 A provider may perform several operations behind a single callback. For example, Guzzle reports a completed transfer through `on_stats`. In an Axios client, replacing the whole adapter or transformation chain can also replace the observation point. A diagnostic marks the SDK's visible boundary. It is not proof of TCP delivery or successful application of a command.
 
+## Regenerating an existing SDK
+
+Regenerate the client, DTOs and runtime helpers together. Review positional calls and types before replacing the old SDK. HTTP and hub diagnostics are independent. Changing a diagnostic flag alone does not configure a collector or a retry loop.
+
+### Paths and parameter identity
+
+The API takes raw scalar values. A literal slash inside a value becomes `%2F`, a literal `%2F` becomes `%252F`, and a comma inside an array item becomes `%2C`. Delimiters come from the OpenAPI declaration after encoding each item. For a path parameter named `key`, these examples show the substitution for `["a/b","x,y"]`.
+
+| Path style | `explode: false` | `explode: true` |
+|---|---|---|
+| `simple` | `a%2Fb,x%2Cy` | `a%2Fb,x%2Cy` |
+| `label` | `.a%2Fb,x%2Cy` | `.a%2Fb.x%2Cy` |
+| `matrix` | `;key=a%2Fb,x%2Cy` | `;key=a%2Fb;key=x%2Cy` |
+
+With exploded labels, `["a.b","c"]` and `["a","b","c"]` describe different routes. Clients that preserve encoded dots emit `.a%2Eb.c` and `.a.b.c`. `System.Uri` and Dart's `Uri` normalize the first form. The generated HttpClient, RestSharp and Dio clients reject a dot inside an exploded label item before dispatch. Choose a different path style for arbitrary dotted values if you control the schema. Pass ordinary dotted values such as `book.1` directly for a simple path. Avoid complete `.` or `..` path segments, which URL processors may discard.
+
+### Successful responses
+
+Choose the exact status before a matching range and respect the HTTP method. For an operation declaring a nullable integer on `200` and no content on `204`, exercise all of `200` with `0`, `200` with JSON `null`, `200` with zero bytes and `204`. Only the third case has an invalid JSON payload. A bodyless operation can still require response headers.
+
+| Consumer | Migration check |
+|---|---|
+| C# | Enable `generateResponseMetadata` and check `IsBodyless` on `*WithResponse` where the ordinary method's default value is ambiguous. Use `TryGetBody<T>` to check whether a body has been confirmed. |
+| F# | Mixed typed and empty successes use `Task<T option>`. The outer `None` represents an absent body. A nullable payload can introduce an inner option. |
+| Rust | Mixed successes use `Result<Option<T>, reqwest::Error>`. Handle `Ok(None)` before consuming a typed value. |
+| PHP | Required inputs now precede optional inputs. Check positional calls when regenerating. The caller still decodes PSR-7 responses. |
+| TypeScript | Branch on `status` and `isSuccessful`. Preserve zero, false and empty JSON strings. A time companion converts a validated wire model for use in the application. Encode the companion back to the wire model before sending. |
+
+C# and standard C++ can keep a JSON number and a numeric-looking string distinct in supported primitive unions. An unsupported composition can fail during generation. See the [C#](../src/ValIO.Generators.CSharp/README.md) and [C++](../src/ValIO.Generators.Cpp/README.md) profiles for their accepted branches.
+
 ## TypeScript profile
 
 ```json

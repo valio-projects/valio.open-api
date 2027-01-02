@@ -34,6 +34,11 @@ request-path builder, including the legacy Axios configuration path. Pass raw
 parameter values: a literal `%2F` is data and becomes `%252F`, while `/`, `?`, `#`,
 spaces and `%` cannot escape the substituted path component. Literal path
 separators and independently serialized query parameters are left intact.
+For scalar paths and arrays, `simple`, `label` and `matrix` use the
+[declared style and explode flag](../../docs/TRANSPORT_DIAGNOSTICS.md#paths-and-parameter-identity).
+The client checks the complete interpolated path for dot segments before dispatch.
+An exploded label encodes dots inside each item. For example, `["a.b","c"]`
+becomes `.a%2Eb.c`, preserving the boundary after `b`.
 
 With request validation enabled, the client checks each declared header before
 serializing the request. A missing required header or invalid value raises a
@@ -61,6 +66,8 @@ Choose each provider independently. All three options default to `"none"`. An en
 `"zod4"` when validation is unspecified. Install Zod 4.1 or later and the packages for your providers.
 The HTTP client and original schemas continue to use strings. Each affected model gets a companion
 type and a bidirectional codec, including models that reach time fields through collections or cycles.
+Provider conversion failures appear as Zod issues on the affected field in `safeParse`
+and `z.safeEncode`. The generated issues omit the provider's exception text.
 
 | Option | Value | Decoded type | Package |
 |---|---|---|---|
