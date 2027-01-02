@@ -2,6 +2,37 @@
   "openapi":"3.1.0",
   "info":{"title":"Kotlin diagnostics native audit","version":"1"},
   "paths":{
+    "/labels/{class}/{prices}": { "get": {
+        "operationId": "labels", "tags": ["Entries"],
+        "parameters": [
+            { "name": "class", "in": "path", "required": true, "style": "label", "explode": true,
+              "schema": { "type": "array", "items": { "type": "string" } } },
+            { "name": "prices", "in": "path", "required": true, "style": "label", "explode": true,
+              "schema": { "type": "array", "items": { "type": "number", "format": "double" } } }
+        ],
+        "responses": { "200": { "description": "Path", "content": { "text/plain": { "schema": { "type": "string" } } } } }
+    } },
+    "/media/{kind}": { "get": {
+        "operationId": "readMedia", "tags": ["Entries"],
+        "parameters": [{ "name": "kind", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": false, "content": { "application/json": { "schema": { "type": "string" } } } },
+        "responses": { "200": { "description": "Value", "content": {
+            "text/plain": { "schema": { "type": "string" } },
+            "application/json": { "schema": { "type": "string" } }
+        } } }
+    } },
+    "/body-probe": { "head": {
+        "operationId": "bodyProbe", "tags": ["Entries"],
+        "requestBody": { "required": false, "content": { "application/json": { "schema": { "type": "string" } } } },
+        "responses": { "200": { "description": "Metadata" } }
+    } },
+    "/integer": { "get": {
+        "operationId": "readInteger", "tags": ["Entries"],
+        "responses": { "200": { "description": "Value", "content": {
+            "text/plain": { "schema": { "type": "integer" } },
+            "application/json": { "schema": { "type": "integer" } }
+        } } }
+    } },
     "/segments/{id}/{keys}/{keys}-{suffix}": { "get": {
         "operationId": "segments", "tags": ["Entries"],
         "parameters": [
@@ -84,8 +115,8 @@
       "get":{
         "operationId":"validate",
         "tags":["Entries"],
-        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Entry"}}}},
-        "responses":{"204":{"description":"never executed because OkHttp disallows GET payloads"}}
+        "requestBody":{"required":false,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Entry"}}}},
+        "responses":{"204":{"description":"OkHttp accepts this request only when the optional body is omitted"}}
       }
     },
     "/submit":{

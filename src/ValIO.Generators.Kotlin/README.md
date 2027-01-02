@@ -23,7 +23,13 @@ of logs.
 
 Path substitutions stay inside the declared segment. For a simple path array, the client
 escapes each value before joining them with commas. A value containing `a/b,c` becomes
-`a%2Fb%2Cc`. Empty segments and dot segments produced by substitutions fail before dispatch.
+`a%2Fb%2Cc`. For exploded label arrays, dots inside each value become `%2E`. For example,
+`["a.b", "c"]` becomes `.a%2Eb.c` and `[1.25, -0.5]` becomes `.1%2E25.-0%2E5`.
+Empty segments and dot segments produced by substitutions fail before dispatch.
+OkHttp forbids GET and HEAD request bodies. A required body stops generation with the operation ID.
+Omit an optional body on those verbs. Supplying a non-null value fails request validation.
+For a string returned as either plain text or JSON, the client selects the decoder using the
+response Content-Type and falls back to the first declared media type when the header is absent.
 Optional query and header
 parameters are omitted when null. Form-style query arrays repeat their name by
 default. Non-exploded arrays use their declared delimiter. HEAD and bodyless

@@ -47,7 +47,10 @@ private val http = OkHttpClient.Builder().addInterceptor { chain ->
         .header("Authorization", "Bearer private token")
         .header("x-request-id", requestId)
         .build()
-    val mode = if (request.url.encodedPath.startsWith("/segments/")) {
+    val mode = if (request.url.encodedPath.startsWith("/labels/")) {
+        check(request.url.encodedPath == request.url.toUri().rawPath)
+        "labels"
+    } else if (request.url.encodedPath.startsWith("/segments/")) {
         val empty = request.url.pathSegments[1] == "accepted"
         val part = "a%2Fb%3F%23%25,x%20y%2C%2B~"
         val id = if (empty) "accepted" else "a%2Fb%3F%23%25"
@@ -56,6 +59,10 @@ private val http = OkHttpClient.Builder().addInterceptor { chain ->
         if (empty) "accepted" else "segments"
     } else request.url.pathSegments.last()
     val status = when (mode) {
+        "plain", "quoted", "body-probe" -> {
+            check(original.body == null && original.method == (if (mode == "body-probe") "HEAD" else "GET"))
+            200
+        }
         "a/b" -> {
             check(original.url.encodedPath.equals("/wire/a%2Fb", ignoreCase = true))
             check(original.url.queryParameterValues("tag.value") == listOf("private & first", "private+second"))
@@ -100,6 +107,11 @@ private val http = OkHttpClient.Builder().addInterceptor { chain ->
         else -> 200
     }
     val payload = when (mode) {
+        "labels" -> request.url.toUri().rawPath
+        "integer" -> "42"
+        "plain" -> "two words"
+        "quoted" -> "\"two words\""
+        "body-probe" -> ""
         "syntax" -> "{\"id\":7,"
         "garbage" -> "private invalid token"
         "empty", "submit", "optional", "nullable", "nothing", "reset", "head", "accepted" -> ""
@@ -107,7 +119,9 @@ private val http = OkHttpClient.Builder().addInterceptor { chain ->
         "busy", "unavailable" -> "private server info"
         else -> "{\"id\":7,\"name\":\"private name\",\"score\":2.5}"
     }
+    val contentType = if (mode == "plain" || mode == "labels") "text/plain".toMediaType() else mediaType
     Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+        .header("Content-Type", contentType.toString())
         .code(status).message("private server message")
         .header("Date", "Sun, 06 Nov 1994 08:49:37 GMT")
         .header("Retry-After", when (mode) {
@@ -118,7 +132,7 @@ private val http = OkHttpClient.Builder().addInterceptor { chain ->
         .header("X-Response-ID", if (mode == "busy") responseId else "private identifier")
         .header("X-Trace-ID", "00000000000000000000000000000000")
         .header("traceparent", "00-" + traceId + "-0123456789abcdef-01")
-        .body(if (mode == "broken" || mode == "accepted") brokenBody() else payload.toResponseBody(mediaType)).build()
+        .body(if (mode == "broken" || mode == "accepted") brokenBody() else payload.toResponseBody(contentType)).build()
 }.build()
 
 private val baseUrl = "https://private.invalid/".toHttpUrl()
@@ -224,6 +238,27 @@ fun main() = runBlocking {
         check(events.single().kind == ValioCallCode.REQUEST_VALIDATION_FAILED)
         events.clear()
         println("PASS escaped simple arrays, repeated substitutions, compound paths and wildcard statuses")
+        val prices = listOf(1.25, -0.5)
+        check(client.labels(listOf("a.b", "c"), prices) == "/labels/.a%2Eb.c/.1%2E25.-0%2E5")
+        check(client.labels(listOf("a", "b", "c"), prices) == "/labels/.a.b.c/.1%2E25.-0%2E5")
+        check(baseline.labels(listOf("a%2Eb", "c"), prices) == "/labels/.a%252Eb.c/.1%2E25.-0%2E5")
+        events.clear()
+        check(runCatching { client.labels(listOf("."), prices) }.exceptionOrNull() is ValioCallException.InvalidRequest)
+        check(events.single().kind == ValioCallCode.REQUEST_VALIDATION_FAILED)
+        check(client.readMedia("plain") == "two words")
+        check(client.readMedia("quoted") == "two words")
+        check(client.readInteger() == 42)
+        client.bodyProbe()
+        events.clear()
+        val rejectedGet = runCatching { client.readMedia("plain", "private body") }.exceptionOrNull()
+        check(rejectedGet is ValioCallException.InvalidRequest && rejectedGet.cause!!.message!!.contains("readMedia"))
+        check(events.single().kind == ValioCallCode.REQUEST_VALIDATION_FAILED)
+        events.clear()
+        val rejectedHead = runCatching { client.bodyProbe("private body") }.exceptionOrNull()
+        check(rejectedHead is ValioCallException.InvalidRequest && rejectedHead.cause!!.message!!.contains("bodyProbe"))
+        check(events.single().kind == ValioCallCode.REQUEST_VALIDATION_FAILED)
+        events.clear()
+        println("PASS OkHttp raw labels /labels/.a%2Eb.c/.1%2E25.-0%2E5, text/JSON selection and GET/HEAD body guards")
         check(client.wire("a/b", listOf("private & first", "private+second"), listOf("one", "two"), requestId)?.id == 7)
         check(events.size == 2 && events.first().requestId == requestId && events.last().status == 200)
         check(events.all { it.path == "/wire/{entry-id}" && it.operationId == "wire" })

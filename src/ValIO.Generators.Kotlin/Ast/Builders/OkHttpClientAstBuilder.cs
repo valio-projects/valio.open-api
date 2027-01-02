@@ -26,6 +26,7 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
     /// <param name="modelsPackage">The generated model package.</param>
     /// <param name="knownModelNames">The finalized model and enum names.</param>
     /// <returns>The service and its cancellation adapter.</returns>
+    /// <exception cref="NotSupportedException">The contract requires a request body forbidden by OkHttp.</exception>
     public KotlinFileNode BuildFile(
         IrClient client,
         string apiPackage,
@@ -40,6 +41,7 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
     /// <param name="knownModelNames">The finalized model and enum names.</param>
     /// <param name="transportDiagnostics">Whether to generate the optional call observer.</param>
     /// <returns>The service and its cancellation adapter.</returns>
+    /// <exception cref="NotSupportedException">The contract requires a request body forbidden by OkHttp.</exception>
     public KotlinFileNode BuildFile(
         IrClient client,
         string apiPackage,
@@ -137,6 +139,7 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
     /// <param name="importScan">The recursive type imports for this client.</param>
     /// <param name="transportDiagnostics">Whether to observe this operation.</param>
     /// <returns>The operation declaration.</returns>
+    /// <exception cref="NotSupportedException">The contract requires a request body forbidden by OkHttp.</exception>
     private KotlinFunctionDeclarationNode BuildOperationMethod(
         IrOperation op,
         KotlinTypeImportScanner.Result importScan,
@@ -210,9 +213,14 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
             isVoidReturn = true;
         }
 
-        var media = successResponse?.ContentTypes.FirstOrDefault()?.Split(';', 2)[0].Trim();
-        var jsonResponse = media?.Equals("application/json", StringComparison.OrdinalIgnoreCase) == true ||
-            media?.EndsWith("+json", StringComparison.OrdinalIgnoreCase) == true;
+        var mediaTypes = successResponse?.ContentTypes.Select(value => value.Split(';', 2)[0].Trim()).ToArray() ?? [];
+        var jsonResponse = mediaTypes.Any(value => value.Equals("application/json", StringComparison.OrdinalIgnoreCase) ||
+            value.EndsWith("+json", StringComparison.OrdinalIgnoreCase));
+        bool? preferText = null;
+        if (jsonResponse && successResponse?.Type is { } schema &&
+            Unwrap(schema) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String } &&
+            mediaTypes.Any(value => value.StartsWith("text/", StringComparison.OrdinalIgnoreCase)))
+            preferText = mediaTypes[0].StartsWith("text/", StringComparison.OrdinalIgnoreCase);
         string? observation = null;
         if (transportDiagnostics)
         {
@@ -220,7 +228,7 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
             while (parameters.Any(parameter => parameter.Name.Name == observation)) observation += "_";
         }
         var response = BuildResponse(methodName, responseModelName, responseModelNameForList,
-            isVoidReturn, isBinaryReturn, jsonResponse ? returnType : null, observation, bodyless, bodylessRange);
+            isVoidReturn, isBinaryReturn, jsonResponse ? returnType : null, preferText, observation, bodyless, bodylessRange);
         if (!isVoidReturn && bodyless.Length > 0) returnType = Nullable(returnType);
         var body = BuildMethodBody(op, response, observation, isVoidReturn ? [] : bodyless, isVoidReturn || bodylessRange);
 
@@ -258,11 +266,21 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
     /// <param name="exceptions">Exact statuses with a body policy different from the default.</param>
     /// <param name="bodylessRange">Whether the native callback should skip reading the body by default.</param>
     /// <returns>The coroutine context expression with its nested response lambda.</returns>
+    /// <exception cref="NotSupportedException">The contract requires a request body forbidden by OkHttp.</exception>
     private KotlinTrailingLambdaCallNode BuildMethodBody(IrOperation op, BlockNode response, string? observation,
         int[] exceptions, bool bodylessRange)
     {
         var urlBuilder = Ref("urlBuilder");
         var statements = new List<StatementNode>();
+        var verb = op.HttpMethod.ToUpperInvariant();
+        if (op.RequestBody is { } input && verb is "GET" or "HEAD")
+        {
+            var reason = $"{op.OriginalMethodName}: OkHttp does not support a request body for {verb}.";
+            if (input.IsRequired)
+                throw new NotSupportedException(reason);
+            statements.Add(new IfStatementNode(new BinaryExpressionNode(Ref("body"), BinaryOperator.NotEqual, Null()),
+                new BlockNode([new ThrowStatementNode(Call(Ref("IllegalArgumentException"), Text(reason)))])));
+        }
         foreach (var parameter in op.PathParameters)
         {
             var argument = Ref(ParameterName(parameter));
@@ -276,13 +294,19 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
         if (observation is not null)
             statements.Add(DiagnosticPhase(observation, "REQUEST_SERIALIZATION"));
         statements.Add(Let("urlBuilder", Call(Member(Ref("baseUrl"), "newBuilder"))));
+        var arrays = new Dictionary<IrParameter, IdentifierExpressionNode>(ReferenceEqualityComparer.Instance);
         foreach (var path in op.PathParameters.Where(p => Unwrap(p.Type) is IrArrayType))
         {
             var name = ParameterName(path);
             var separator = path.Explode == true && PathPrefix(path) is { Length: > 0 } prefix ? prefix : ",";
+            var item = EncodePathItem(Ref("valioItem"));
+            if (separator == ".")
+                item = Call(Member(item, "replace"), Text("."), Text("%2E"));
             var join = new KotlinTrailingLambdaCallNode(Call(Member(Ref(name), "joinToString"), Text(separator)),
-                new BlockNode([Statement(EncodePathItem(Ref("valioItem")))]), new IdentifierNode("valioItem"));
-            statements.Add(Let("_encodedPath_" + name, join));
+                new BlockNode([Statement(item)]), new IdentifierNode("valioItem"));
+            var local = Ref($"_encodedPath{arrays.Count}");
+            arrays.Add(path, local);
+            statements.Add(Let(local.Identifier.Name, join));
         }
         var index = 0;
         foreach (var segment in op.Path.TrimStart('/').Split('/'))
@@ -292,7 +316,7 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
             ExpressionNode value = OpenApiPathExpressionBuilder.Build(new IrOperation(op) { Path = segment }, parameter =>
             {
                 var name = ParameterName(parameter);
-                ExpressionNode item = Unwrap(parameter.Type) is IrArrayType ? Ref("_encodedPath_" + name) :
+                ExpressionNode item = arrays.TryGetValue(parameter, out var array) ? array :
                     encoded ? EncodePathItem(Ref(name)) : Ref(name);
                 return PathPrefix(parameter) is { Length: > 0 } prefix ?
                     new BinaryExpressionNode(Text(prefix), BinaryOperator.Add, item) : item;
@@ -301,8 +325,10 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
             {
                 var part = Ref($"_pathSegment{index++}");
                 statements.Add(Let(part.Identifier.Name, value));
-                var dot = new BinaryExpressionNode(new BinaryExpressionNode(part, BinaryOperator.Equal, Text(".")),
-                    BinaryOperator.LogicalOr, new BinaryExpressionNode(part, BinaryOperator.Equal, Text("..")));
+                // OkHttp normalizes a segment such as .%2E to its parent, even in an encoded path.
+                ExpressionNode normalized = encoded ? Call(Member(part, "replace"), Text("%2E"), Text(".")) : part;
+                var dot = new BinaryExpressionNode(new BinaryExpressionNode(normalized, BinaryOperator.Equal, Text(".")),
+                    BinaryOperator.LogicalOr, new BinaryExpressionNode(normalized, BinaryOperator.Equal, Text("..")));
                 var rejected = new List<StatementNode>();
                 if (observation != null) rejected.Add(DiagnosticPhase(observation, "REQUEST_VALIDATION"));
                 rejected.Add(new ThrowStatementNode(Call(Ref("IllegalArgumentException"), Text("Invalid path segment."))));
@@ -330,9 +356,8 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
         statements.Add(Let("requestBuilder", Call(Member(createRequest, "url"), Ref("url"))));
 
         var requestBuilder = Ref("requestBuilder");
-        var verb = op.HttpMethod.ToUpperInvariant();
         ExpressionNode requestBody = Null();
-        if (op.RequestBody is { } sourceBody)
+        if (op.RequestBody is { } sourceBody && verb is not ("GET" or "HEAD"))
         {
             ExpressionNode encoded;
             if (sourceBody.IsJson)
@@ -432,12 +457,13 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
     /// <param name="isVoidReturn">Whether completion itself is the result.</param>
     /// <param name="isBinaryReturn">Whether the caller receives raw bytes.</param>
     /// <param name="jsonType">The declared JSON type for scalar, nullable and generic responses.</param>
+    /// <param name="preferText">The fallback for a text/JSON response without Content-Type, or null for a single reader.</param>
     /// <param name="observation">The optional local observation binding.</param>
     /// <param name="bodyless">Exact status codes that differ from the default success body policy.</param>
     /// <param name="bodylessRange">Whether all successful statuses except the listed ones are bodyless.</param>
     /// <returns>The statements and result inside the resource scope.</returns>
     private static BlockNode BuildResponse(string operation, string? model, string? listModel, bool isVoidReturn,
-        bool isBinaryReturn, TypeNode? jsonType, string? observation, int[] bodyless, bool bodylessRange)
+        bool isBinaryReturn, TypeNode? jsonType, bool? preferText, string? observation, int[] bodyless, bool bodylessRange)
     {
         var response = Ref("response");
         var failure = new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "isSuccessful"));
@@ -478,7 +504,7 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
                 if (observation is not null)
                     blankJson.Add(DiagnosticPhase(observation, "RESPONSE_JSON"));
                 blankJson.Add(Statement(Call(Ref("error"), Text($"{operation}: Empty JSON response body."))));
-                statements.Add(new IfStatementNode(Call(Member(raw, "isBlank")), new BlockNode(blankJson)));
+                var blank = new IfStatementNode(Call(Member(raw, "isBlank")), new BlockNode(blankJson));
                 var reader = Member(Ref("json"), "decodeFromString");
                 var decode = jsonType is NullableTypeNode || model is null && listModel is null
                     ? new CallExpressionNode(reader, [raw], genericTypeArgument: jsonType)
@@ -491,11 +517,22 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
                 decodeFailure.Add(new ThrowStatementNode(observation is null
                     ? Call(Ref("kotlinx.serialization.SerializationException"), Text($"{operation}: Invalid JSON response body."))
                     : Ref("decodingError")));
-                statements.Add(new TryCatchStatementNode(new BlockNode([Statement(decode)]), [
+                var readJson = new TryCatchStatementNode(new BlockNode([Statement(decode)]), [
                     new CatchClauseNode(new BlockNode(decodeFailure),
                         new SimpleTypeNode(new IdentifierNode("IllegalArgumentException")),
                         new IdentifierNode(observation is null ? "_" : "decodingError"))
-                ]));
+                ]);
+                if (preferText is { } fallback)
+                {
+                    var media = Member(Call(Member(responseBody, "contentType", safe: true)), "type", safe: true);
+                    ExpressionNode text = new BinaryExpressionNode(media, BinaryOperator.Equal, Text("text"));
+                    if (fallback)
+                        text = new BinaryExpressionNode(text, BinaryOperator.LogicalOr,
+                            new BinaryExpressionNode(media, BinaryOperator.Equal, Null()));
+                    statements.Add(new IfStatementNode(text, new BlockNode([Statement(raw)]), new BlockNode([blank, readJson])));
+                }
+                else
+                    statements.AddRange([blank, readJson]);
             }
         }
         if (!isVoidReturn && bodyless.Length > 0)

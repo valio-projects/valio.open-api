@@ -83,6 +83,13 @@ public final class JavaDiagnosticsConsumer {
         var http = new OkHttpClient.Builder().addInterceptor(chain -> {
             var request = chain.request();
             String mode = request.url().pathSegments().getLast();
+            if (request.url().encodedPath().startsWith("/labels/")) {
+                check(request.url().encodedPath().equals(request.url().uri().getRawPath()));
+                mode = "labels";
+            }
+            if (mode.equals("plain") || mode.equals("quoted") || mode.equals("body-probe")) {
+                check(request.body() == null && request.method().equals(mode.equals("body-probe") ? "HEAD" : "GET"));
+            }
             if (request.url().encodedPath().startsWith("/segments/")) {
                 boolean empty = request.url().pathSegments().get(1).equals("accepted");
                 var part = "a%2Fb%3F%23%25,x%20y%2C%2B~";
@@ -112,6 +119,10 @@ public final class JavaDiagnosticsConsumer {
                 throw new IOException("private cancellation");
             }
             String payload = switch (mode) {
+                case "labels" -> request.url().uri().getRawPath();
+                case "plain" -> "two words";
+                case "quoted" -> "\"two words\"";
+                case "body-probe" -> "";
                 case "nothing", "reset", "optional", "nullable", "accepted" -> "";
                 case "syntax" -> "private invalid JSON";
                 case "shape" -> "[]";
@@ -127,15 +138,17 @@ public final class JavaDiagnosticsConsumer {
                 case "busy" -> 429;
                 default -> 200;
             };
+            var contentType = mode.equals("labels") || mode.equals("plain") ? "text/plain" : "application/json";
             return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
                 .message("private message").code(status)
+                .header("Content-Type", contentType)
                 .header("X-Response-ID", busy ? RESPONSE : "private identifier")
                 .header("X-Trace-ID", "00000000000000000000000000000000")
                 .header("traceparent", "00-" + TRACE + "-0123456789abcdef-01")
                 .header("Date", "Sun, 06 Nov 1994 08:49:37 GMT")
                 .header("Retry-After", busy ? "Sun, 06 Nov 1994 08:50:07 GMT" : "private delay")
                 .body(mode.equals("interrupted") || mode.equals("accepted") ? interruptedBody() :
-                    ResponseBody.create(payload, MediaType.get("application/json"))).build();
+                    ResponseBody.create(payload, MediaType.get(contentType))).build();
         }).build();
         var url = HttpUrl.get("https://private.invalid/");
         var client = new EntriesApi(http, url, new ObjectMapper(), event -> {
@@ -169,6 +182,20 @@ public final class JavaDiagnosticsConsumer {
             instanceof ValioCallException.InvalidRequest);
         check(failure(() -> client.segments("abc", List.of(".."), "tail"), "request-validation", "request_validation_failed", 1)
             instanceof ValioCallException.InvalidRequest);
+        var prices = List.of(1.25, -0.5);
+        check(client.labels(List.of("a.b", "c"), prices).equals("/labels/.a%2Eb.c/.1%2E25.-0%2E5"));
+        check(client.labels(List.of("a", "b", "c"), prices).equals("/labels/.a.b.c/.1%2E25.-0%2E5"));
+        check(client.labels(List.of("a%2Eb", "c"), prices).equals("/labels/.a%252Eb.c/.1%2E25.-0%2E5"));
+        check(failure(() -> client.labels(List.of("."), prices), "request-validation", "request_validation_failed", 1)
+            instanceof ValioCallException.InvalidRequest);
+        check(client.readMedia("plain", null).equals("two words"));
+        check(client.readMedia("quoted", null).equals("two words"));
+        client.bodyProbe(null);
+        check(failure(() -> client.readMedia("plain", "private body"), "request-validation", "request_validation_failed", 1)
+            .getCause().getMessage().contains("readMedia"));
+        check(failure(() -> client.bodyProbe("private body"), "request-validation", "request_validation_failed", 1)
+            .getCause().getMessage().contains("bodyProbe"));
+        System.out.println("PASS OkHttp raw labels /labels/.a%2Eb.c/.1%2E25.-0%2E5, text/JSON selection and GET/HEAD body guards");
         var encodeFailure = new IllegalStateException("private encoder configuration");
         var invalidWriter = new ObjectMapper() {
             @Override public byte[] writeValueAsBytes(Object value) { throw encodeFailure; }

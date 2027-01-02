@@ -17,6 +17,29 @@ namespace ValIO.Generators.Kotlin.Tests.Integration;
 [TestFixture]
 public sealed class KotlinTransportDiagnosticsTests
 {
+    /// <summary>Rejects a required request body that the OkHttp method cannot carry.</summary>
+    /// <param name="verb">The case-insensitive HTTP method declared by the operation.</param>
+    [TestCase("get")]
+    [TestCase("HEAD")]
+    public void RequiredBodyFailsGenerationWithOriginalOperationId(string verb)
+    {
+        var operation = new IrOperation
+        {
+            MethodName = "PrefixedProbe", OriginalMethodName = "probeStatus", HttpMethod = verb, Path = "/probe",
+            PathParameters = [], QueryParameters = [], HeaderParameters = [],
+            RequestBody = new IrRequestBody
+            {
+                Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String },
+                ContentType = "application/json", IsRequired = true
+            },
+            Responses = [new IrResponse { StatusCode = "204" }]
+        };
+        var client = new IrClient { Name = "Example", Operations = [operation] };
+        Action generate = () => new OkHttpClientAstBuilder(new NamingConverter(), new KotlinIrTypeMapper())
+            .BuildFile(client, "example.api", "example.models", new HashSet<string>());
+        generate.Should().Throw<NotSupportedException>().WithMessage($"*probeStatus*OkHttp*{verb.ToUpperInvariant()}*");
+    }
+
     /// <summary>Ensures optional non-JSON bodies use the corresponding native writer and reader.</summary>
     /// <param name="kind">The declared schema primitive.</param>
     /// <param name="media">The request and success media type.</param>

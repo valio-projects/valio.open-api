@@ -90,6 +90,36 @@ public sealed class GeneratedJavaClientNativeTests
     {
         var root = JsonNode.Parse(contract)!;
         var paths = root["paths"]!.AsObject();
+        paths["/labels/{class}/{prices}"] = JsonNode.Parse("""
+            { "get": {
+                "operationId": "labels", "tags": ["Entries"],
+                "parameters": [
+                    { "name": "class", "in": "path", "required": true, "style": "label", "explode": true,
+                      "schema": { "type": "array", "items": { "type": "string" } } },
+                    { "name": "prices", "in": "path", "required": true, "style": "label", "explode": true,
+                      "schema": { "type": "array", "items": { "type": "number", "format": "double" } } }
+                ],
+                "responses": { "200": { "description": "Path", "content": { "text/plain": { "schema": { "type": "string" } } } } }
+            } }
+            """);
+        paths["/media/{kind}"] = JsonNode.Parse("""
+            { "get": {
+                "operationId": "readMedia", "tags": ["Entries"],
+                "parameters": [{ "name": "kind", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "requestBody": { "required": false, "content": { "application/json": { "schema": { "type": "string" } } } },
+                "responses": { "200": { "description": "Value", "content": {
+                    "text/plain": { "schema": { "type": "string" } },
+                    "application/json": { "schema": { "type": "string" } }
+                } } }
+            } }
+            """);
+        paths["/body-probe"] = JsonNode.Parse("""
+            { "head": {
+                "operationId": "bodyProbe", "tags": ["Entries"],
+                "requestBody": { "required": false, "content": { "application/json": { "schema": { "type": "string" } } } },
+                "responses": { "200": { "description": "Metadata" } }
+            } }
+            """);
         paths["/segments/{id}/{keys}/{keys}-{suffix}"] = JsonNode.Parse("""
             { "get": {
                 "operationId": "segments", "tags": ["Entries"],

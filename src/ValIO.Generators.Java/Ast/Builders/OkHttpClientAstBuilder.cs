@@ -36,6 +36,7 @@ public sealed class OkHttpClientAstBuilder
     /// <param name="client">The operation group.</param>
     /// <param name="rootPackage">The root Java package.</param>
     /// <returns>The generated source AST.</returns>
+    /// <exception cref="NotSupportedException">OkHttp cannot send a required body or Jackson cannot describe a response type.</exception>
     public JavaSourceFileNode BuildSourceFile(IrClient client, string rootPackage) =>
         BuildSourceFile(client, rootPackage, transportDiagnostics: false);
 
@@ -44,7 +45,7 @@ public sealed class OkHttpClientAstBuilder
     /// <param name="rootPackage">The root Java package.</param>
     /// <param name="transportDiagnostics">Whether to generate the diagnostic constructor and per-call state.</param>
     /// <returns>The generated source AST.</returns>
-    /// <exception cref="NotSupportedException">A Java response type has no Jackson type descriptor.</exception>
+    /// <exception cref="NotSupportedException">OkHttp cannot send a required body or Jackson cannot describe a response type.</exception>
     public JavaSourceFileNode BuildSourceFile(IrClient client, string rootPackage, bool transportDiagnostics)
     {
         var pkg = ApiPackage(rootPackage);
@@ -144,7 +145,7 @@ public sealed class OkHttpClientAstBuilder
     /// <param name="transportDiagnostics">Whether to observe the request, response and failure phases.</param>
     /// <param name="exposeCall">Whether a callback exposes the native Call before transport execution for cancellation.</param>
     /// <returns>The generated method declaration.</returns>
-    /// <exception cref="NotSupportedException">A Java response type has no Jackson type descriptor.</exception>
+    /// <exception cref="NotSupportedException">OkHttp cannot send a required body or Jackson cannot describe a response type.</exception>
     private MethodDeclarationNode BuildOperationMethod(IrOperation op, ISet<string> importTargets, string modelsPackage,
         bool transportDiagnostics, bool exposeCall = false)
     {
@@ -172,12 +173,20 @@ public sealed class OkHttpClientAstBuilder
                 name: new IdentifierNode("body"),
                 type: bodyType,
                 isRequired: op.RequestBody.IsRequired));
-            if (op.RequestBody.IsRequired && !AllowsNull(op.RequestBody.Type))
+            if (op.HttpMethod.ToUpperInvariant() is "GET" or "HEAD")
+            {
+                var reason = $"{op.OriginalMethodName}: OkHttp does not support a request body for {op.HttpMethod.ToUpperInvariant()}.";
+                if (op.RequestBody.IsRequired)
+                    throw new NotSupportedException(reason);
+                statements.Add(new IfStatementNode(new BinaryExpressionNode(Id("body"), BinaryOperator.NotEqual,
+                    new LiteralExpressionNode(null, LiteralKind.Null)), Failure("IllegalArgumentException", reason)));
+            }
+            else if (op.RequestBody.IsRequired && !AllowsNull(op.RequestBody.Type))
                 statements.Add(RejectNull("body", $"{methodName}: Required request body is null."));
         }
 
         var returnType = ResolveReturnType(op, importTargets, modelsPackage, out var returnTypeToken, out var nullableResponse,
-            out var nativeReader);
+            out var nativeReader, out var preferText);
         if (exposeCall)
             parameters.Add(new ParameterDeclarationNode(new IdentifierNode("callReady"),
                 new GenericTypeNode(new IdentifierNode("Consumer"), [new SimpleTypeNode(new IdentifierNode("Call"))])));
@@ -252,7 +261,20 @@ public sealed class OkHttpClientAstBuilder
                 BinaryOperator.Equal, new LiteralExpressionNode(null, LiteralKind.Null)),
                 Failure("IOException", $"{methodName}: Missing response body.", transportDiagnostics ? Diagnostic("invalidResponse") : null)));
             if (nativeReader != null)
-                tryStatements.Add(new ReturnStatementNode(Call(responseBody, nativeReader)));
+            {
+                var read = new ReturnStatementNode(Call(responseBody, nativeReader));
+                if (returnTypeToken is null)
+                    tryStatements.Add(read);
+                else
+                {
+                    var media = Call(responseBody, "contentType");
+                    var hasType = new BinaryExpressionNode(media, preferText ? BinaryOperator.Equal : BinaryOperator.NotEqual,
+                        new LiteralExpressionNode(null, LiteralKind.Null));
+                    var text = Call(Text("text"), "equals", Call(media, "type"));
+                    tryStatements.Add(new IfStatementNode(new BinaryExpressionNode(hasType,
+                        preferText ? BinaryOperator.LogicalOr : BinaryOperator.LogicalAnd, text), new BlockNode([read])));
+                }
+            }
         }
         if (returnTypeToken != null)
         {
@@ -436,13 +458,15 @@ public sealed class OkHttpClientAstBuilder
     /// <param name="returnClassToken">The Jackson class or JavaType expression used for deserialization.</param>
     /// <param name="nullableResponse">Whether the selected schema accepts a JSON null document.</param>
     /// <param name="nativeReader">The OkHttp body reader for a raw byte stream or plain string, otherwise null.</param>
+    /// <param name="preferText">Whether to use plain text if a text/JSON response omits its Content-Type.</param>
     /// <returns>The Java payload type or void.</returns>
     private TypeNode? ResolveReturnType(IrOperation op, ISet<string> importTargets, string modelsPackage,
-        out ExpressionNode? returnClassToken, out bool nullableResponse, out string? nativeReader)
+        out ExpressionNode? returnClassToken, out bool nullableResponse, out string? nativeReader, out bool preferText)
     {
         returnClassToken = null;
         nullableResponse = false;
         nativeReader = null;
+        preferText = false;
         var success = op.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase) ? null :
             op.Responses.FirstOrDefault(r => r.StatusCode.StartsWith('2') && r.StatusCode is not ("204" or "205") && r.Type != null);
         if (success?.Type == null)
@@ -455,12 +479,16 @@ public sealed class OkHttpClientAstBuilder
         foreach (var im in _typeMapper.CollectImports(success.Type)) importTargets.Add(im);
 
         CollectModelImports(success.Type, importTargets, modelsPackage);
-        var media = success.ContentTypes.FirstOrDefault()?.Split(';', 2)[0].Trim();
+        var mediaTypes = success.ContentTypes.Select(value => value.Split(';', 2)[0].Trim()).ToArray();
+        var media = mediaTypes.FirstOrDefault();
         if (Unwrap(success.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String } &&
-            media?.StartsWith("text/", StringComparison.OrdinalIgnoreCase) == true)
+            mediaTypes.Any(value => value.StartsWith("text/", StringComparison.OrdinalIgnoreCase)))
         {
             nativeReader = "string";
-            return typeNode;
+            preferText = media!.StartsWith("text/", StringComparison.OrdinalIgnoreCase);
+            if (!mediaTypes.Any(value => value.Equals("application/json", StringComparison.OrdinalIgnoreCase) ||
+                    value.EndsWith("+json", StringComparison.OrdinalIgnoreCase)))
+                return typeNode;
         }
         if (typeNode is ArrayTypeNode)
         {
@@ -552,8 +580,11 @@ public sealed class OkHttpClientAstBuilder
             var item = Id("_wireItem");
             statements.Add(new VariableDeclarationStatementNode(joiner.Identifier, initializer:
                 new CallExpressionNode(Id("java.util.StringJoiner"), [Text(PathSeparator(path))], isNewExpression: true)));
+            var encodedItem = EncodePathItem(item);
+            if (path.Style == IrParameterStyle.Label && path.Explode == true)
+                encodedItem = Call(encodedItem, "replace", Text("."), Text("%2E"));
             statements.Add(new ForEachStatementNode(item.Identifier, value, new BlockNode([
-                new ExpressionStatementNode(Call(joiner, "add", EncodePathItem(item)))
+                new ExpressionStatementNode(Call(joiner, "add", encodedItem))
             ])));
         }
         var index = 0;
@@ -566,8 +597,10 @@ public sealed class OkHttpClientAstBuilder
             {
                 var part = Id($"_pathSegment{index++}");
                 statements.Add(new VariableDeclarationStatementNode(part.Identifier, initializer: value));
-                var dot = new BinaryExpressionNode(Call(Text("."), "equals", part), BinaryOperator.LogicalOr,
-                    Call(Text(".."), "equals", part));
+                // OkHttp normalizes a segment such as .%2E to its parent, even in an encoded path.
+                ExpressionNode normalized = encoded ? Call(part, "replace", Text("%2E"), Text(".")) : part;
+                var dot = new BinaryExpressionNode(Call(Text("."), "equals", normalized), BinaryOperator.LogicalOr,
+                    Call(Text(".."), "equals", normalized));
                 statements.Add(new IfStatementNode(new BinaryExpressionNode(Call(part, "isEmpty"), BinaryOperator.LogicalOr, dot),
                     Failure("IllegalArgumentException", $"{_namingConverter.ToCamelCase(op.MethodName)}: Invalid path segment.",
                         transportDiagnostics ? Diagnostic("invalidRequest") : null)));
@@ -681,7 +714,7 @@ public sealed class OkHttpClientAstBuilder
             ? Call(Id("okhttp3.RequestBody"), "create", Text(""), new LiteralExpressionNode(null, LiteralKind.Null))
             : new LiteralExpressionNode(null, LiteralKind.Null);
         ExpressionNode payload = absent;
-        if (op.RequestBody is { } body)
+        if (op.RequestBody is { } body && verb is not ("GET" or "HEAD"))
         {
             var media = body.ContentType ?? "application/json";
             var binary = !body.IsJson && Unwrap(body.Type) is IrPrimitiveType

@@ -113,7 +113,10 @@ public sealed class GeneratedJavaNativeTests
             await process.WaitForExitAsync();
             Assert.Fail($"Native Java compilation timed out. Sources: {workspace}\n{await output}\n{await error}");
         }
+        var standardOutput = await output;
+        if (!string.IsNullOrWhiteSpace(standardOutput))
+            TestContext.Out.WriteLine(standardOutput);
         process.ExitCode.Should().Be(0, "all generated files must compile unchanged. Sources: {0}\n{1}\n{2}",
-            workspace, await output, await error);
+            workspace, standardOutput, await error);
     }
 }
