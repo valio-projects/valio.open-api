@@ -18,7 +18,6 @@
 
   <ItemGroup>
     <PackageReference Include="MudBlazor" />
-    <PackageReference Include="Microsoft.Extensions.Localization" />
   </ItemGroup>
 
 </Project>
