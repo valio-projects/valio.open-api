@@ -7,12 +7,19 @@ HTTP clients, validation schemas, query-wrapper hooks, and MSW mocks. Every file
 
 ## Features
 
-- **Transports:** Fetch, Axios, Ky, Got, OFetch, Undici, Angular HttpClient, SolidStart.
+- **Transports:** Fetch, Axios, Ky, Got, OFetch, Undici, Angular HttpClient, Next.js, SolidStart.
 - **Validation:** Zod 3/4, Valibot, TypeBox.
 - **Query wrappers:** TanStack Query (React / Vue / Angular / Solid / Svelte), SWR.
 - **Mocks:** Mock Service Worker handlers.
 - **SignalR:** Typed hub invocations and subscriptions on an existing Microsoft SignalR connection.
-  The client factory accepts an optional subscriber that validates event arguments and returns a cleanup function.
+  Enable [hub validation and state adapters](../../docs/SIGNALR_GENERATION.md) with `signalRValidation`,
+  `signalRFrameworks` and `signalROpenTelemetry`. Each subscription owns one cleanup function.
+- [HTTP diagnostics](../../docs/TRANSPORT_DIAGNOSTICS.md) expose typed local errors and safe observation
+  metadata. Set `transportDiagnostics` for all selected clients or `axiosDiagnostics` for Axios only.
+  `transportOpenTelemetry` adds the HTTP instrumentation bridge.
+- [SWR 2 bindings](../../docs/SWR.md) generate React read and mutation hooks for Fetch, Axios or Ky.
+- Set `enumFormat` to `union` for the default literal type, `enum` for a native enum or `constObject`
+  for named constants with a same-named literal type. Every mode exports the original values and a type guard.
 - **Options:** `transports`, `validation`, `detailedValidation`, `queryWrapper`, `mocks`, `enumFormat`, `resultTypeSuffix`,
   `uuidFormat`, custom axios instance, TanStack Query result unwrap (`tanstack.resultUnwrapPath`/`resultUnwrapName`)
   — see `Options/` and `docs-site/.../configuration/options-reference.md`.

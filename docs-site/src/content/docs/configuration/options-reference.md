@@ -27,16 +27,34 @@ The "Kind" column matches the `OptionKind` enum in
 - `EnumMulti` — an array of values from `Choices` (a single string
   is auto-promoted to a one-element array).
 
+## HTTP transport diagnostics
+
+The boolean option `transportDiagnostics` defaults to `false`. C#, F#, TypeScript, Java, Kotlin,
+Swift, Dart, Python, Ruby, PHP, Rust, GDScript and C++ support this common option. Each SDK exposes an
+observer, signal or companion appropriate to the native client. Check the [transport matrix](https://github.com/valio-projects/valio.open-api/blob/main/docs/TRANSPORT_DIAGNOSTICS.md)
+for callback names, typed errors, retry metadata and boundaries. Supply a long-lived application
+observer and export approved metadata only. The option never retries a write.
+
 ## TypeScript
 
 Source: `src/ValIO.Generators.TypeScript/Options/TypeScriptOptionsDescriptor.cs`
 
 | Name           | Kind        | Default | Choices                                                                                              | Description                                                                |
 |----------------|-------------|---------|------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------|
-| `transports`   | EnumMulti   | `fetch` | `fetch`, `axios`, `ky`, `undici`, `ofetch`, `got`, `angular-rxjs`, `angular-promise`, `solid`        | HTTP client library/libraries to generate. At least one required.          |
+| `transports`   | EnumMulti   | `fetch` | `fetch`, `axios`, `ky`, `undici`, `ofetch`, `got`, `angular-rxjs`, `angular-promise`, `solid`, `nextjs`        | HTTP client library/libraries to generate. At least one required.          |
 | `enumFormat`   | EnumSingle  | `union` | `union`, `enum`, `constObject`                                                                       | How OpenAPI enums are represented in TS.                                   |
 | `validation` | EnumSingle | _none_ | `zod3`, `zod4`, `valibot`, `typebox` | Validator for generated runtime schemas. |
 | `detailedValidation` | Bool | `false` | `true`, `false` | Report structured request and response issues. Defaults to Zod 4 if enabled without an explicit validator. |
+| `dateTimeAdapter` | EnumSingle | `none` | `none`, `date`, `dayjs`, `luxon`, `temporal` | Add a companion model and Zod 4.1+ codec for offset date-times. |
+| `calendarAdapter` | EnumSingle | `none` | `none`, `temporal` | Project date and time to Temporal.PlainDate and Temporal.PlainTime. |
+| `durationAdapter` | EnumSingle | `none` | `none`, `temporal` | Convert whole unsigned RFC 3339 duration units to Temporal.Duration. |
+| `transportDiagnostics` | Bool | `false` | `true`, `false` | Enable typed diagnostic events on the selected HTTP clients. |
+| `axiosDiagnostics` | Bool | `false` | `true`, `false` | Enable diagnostics for Axios only. |
+| `transportOpenTelemetry` | Bool | `false` | `true`, `false` | Include HTTP observations and a configurable OpenTelemetry bridge. |
+| `signalRDiagnostics` | Bool | `false` | `true`, `false` | Emit hub lifecycle, protocol and invocation observations. |
+| `signalRValidation` | Bool | `false` | `true`, `false` | Validate positional arguments, results and notifications with Zod 3 or 4. Enables hub diagnostics. |
+| `signalROpenTelemetry` | Bool | `false` | `true`, `false` | Emit hub observations, metrics and invocation trace propagation. |
+| `signalRFrameworks` | EnumMulti | _none_ | `react`, `vue`, `angular`, `solid`, `svelte` | Emit selected reactive snapshot bindings. Enables hub diagnostics. |
 | `queryWrapper` | EnumSingle  | _none_  | `tanstack-react`, `tanstack-vue`, `tanstack-angular`, `tanstack-solid`, `tanstack-svelte`, `swr`     | Client wrapper integration. Depends on `transports`.                       |
 | `mocks`        | EnumSingle  | _none_  | `msw`                                                                                                | Generate mock handlers alongside clients. Aliased as `mockLibrary`.        |
 | `resultTypeSuffix` | EnumSingle | `Results` | `Result`, `Results`, `Response`, `Responses`                                                      | Suffix for the per-operation result-union type name (`{Operation}Results`). Custom strings also accepted. Aliased as `resultSuffix`. |
@@ -219,6 +237,10 @@ Pass these options directly in the project's `options` object.
 | `modelType` | EnumSingle | `Class` | Only classes are currently supported. |
 | `generateEqualityMembers` | Bool | `true` | Generate value comparisons. |
 | `generateValidationAttributes` | Bool | `false` | Add validation attributes. |
+| `transportDiagnostics` | Bool | `false` | Observe generated HTTP call boundaries and retain the original exceptions. |
+| `generateSignalRHubs` | Bool | `false` | Generate typed ASP.NET Core hub bases and server-to-client contracts. |
+| `signalRDiagnostics` | Bool | `false` | Generate client callbacks and server filters for the selected SignalR surfaces. |
+| `signalROpenTelemetry` | Bool | `false` | Add optional Activity and Meter instrumentation to SignalR diagnostics. |
 | `detailedValidation` | Bool | `false` | Check arguments before dispatch and declared headers and typed JSON responses before conversion. |
 
 ```json

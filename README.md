@@ -210,6 +210,13 @@ ValIO.sln
 └── Examples/                      — sample OpenAPI schemas + outputs
 ```
 
+## Client diagnostics
+
+Enable `transportDiagnostics` for the selected HTTP clients. The [transport matrix](docs/TRANSPORT_DIAGNOSTICS.md)
+describes the observation hooks and native failure semantics for each backend. TypeScript supports opt-in
+HTTP and SignalR OpenTelemetry adapters, [SWR hooks](docs/SWR.md) and [time projections](src/ValIO.Generators.TypeScript/README.md#date-time-models).
+The host application owns exporters, authentication and retry policy.
+
 ## SignalR
 
 ValIO can generate C# and TypeScript DTOs and clients for ASP.NET Core SignalR. A C# profile can also generate strongly typed hub bases. [SignalR contract and profile examples](docs/SIGNALR_GENERATION.md)
