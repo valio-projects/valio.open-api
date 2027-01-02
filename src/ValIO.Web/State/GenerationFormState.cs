@@ -5,8 +5,8 @@ using ValIO.Core.Models;
 namespace ValIO.Web.State;
 
 /// <summary>
-/// Scoped per-circuit form state. The Generate page binds to this; the endpoint
-/// reads its snapshot via <see cref="BuildRequest"/>.
+/// Holds a single circuit’s selections for the Generate page. The endpoint receives
+/// the generation settings produced by <see cref="ToConfiguration"/>.
 /// </summary>
 public sealed class GenerationFormState : INotifyPropertyChanged
 {
@@ -51,6 +51,8 @@ public sealed class GenerationFormState : INotifyPropertyChanged
     public bool IsReady =>
         !string.IsNullOrWhiteSpace(LanguageId) && HasSchema;
 
+    /// <summary>Captures the current language, output selection and generator options.</summary>
+    /// <returns>A configuration snapshot for the generation pipeline.</returns>
     public GenerationConfiguration ToConfiguration() => new()
     {
         LanguageId = LanguageId ?? "",

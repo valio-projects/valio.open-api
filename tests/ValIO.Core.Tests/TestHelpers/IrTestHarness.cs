@@ -7,13 +7,15 @@ using ValIO.Core.Services;
 namespace ValIO.Core.Tests.TestHelpers;
 
 /// <summary>
-/// Хелпер для построения IR из встроенного/инлайн OpenAPI JSON.
-/// Сознательно использует реальный ридер <see cref="OpenApiDocument.LoadAsync(Stream, string, OpenApiReaderSettings?, System.Threading.CancellationToken)"/>,
-/// чтобы прогонять нормализацию nullable (3.0 nullable / 3.1 type:[T,"null"] / 2.0 x-nullable),
-/// а не конструировать OpenApiSchema программно.
+/// Builds the IR through the actual JSON reader so fixtures exercise version-specific
+/// nullable and reference normalization before the generator sees the schema.
 /// </summary>
 internal static class IrTestHarness
 {
+    /// <summary>Parses an inline JSON fixture with the OpenAPI reader.</summary>
+    /// <param name="json">The complete OpenAPI document.</param>
+    /// <returns>The reader's document before IR construction.</returns>
+    /// <exception cref="InvalidOperationException">The reader did not produce a document.</exception>
     public static async Task<OpenApiDocument> LoadAsync(string json)
     {
         await using var ms = new MemoryStream(Encoding.UTF8.GetBytes(json));
@@ -24,6 +26,10 @@ internal static class IrTestHarness
                 (result.Diagnostic?.Errors.FirstOrDefault()?.Message ?? "unknown error"));
     }
 
+    /// <summary>Builds a fixture document with the default naming policy.</summary>
+    /// <param name="json">OpenAPI input to normalize.</param>
+    /// <returns>The intermediate document with resolved references.</returns>
+    /// <exception cref="InvalidOperationException">The input did not produce an OpenAPI document.</exception>
     public static async Task<IrDocument> BuildIrAsync(string json)
     {
         var doc = await LoadAsync(json);
@@ -33,8 +39,12 @@ internal static class IrTestHarness
     }
 
     /// <summary>
-    /// Строит IR с применением affix-преобразования имён (prefix/suffix).
+    /// Applies configured prefixes and suffixes during IR naming.
     /// </summary>
+    /// <param name="json">OpenAPI input to normalize.</param>
+    /// <param name="affixOptions">The same affix policy used for declarations and references.</param>
+    /// <returns>The intermediate document with renamed symbols.</returns>
+    /// <exception cref="InvalidOperationException">The input did not produce an OpenAPI document.</exception>
     public static async Task<IrDocument> BuildIrAsync(string json, NameAffixOptions affixOptions)
     {
         var doc = await LoadAsync(json);

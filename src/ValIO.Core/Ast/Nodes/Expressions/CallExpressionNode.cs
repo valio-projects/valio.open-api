@@ -31,8 +31,9 @@ public sealed class CallExpressionNode : ExpressionNode
     public bool IsConstructorBaseCall { get; }
     
     /// <summary>
-    /// Имя generic типа для вызова generic метода (например, "KeyValuePair<string, object?>")
+    /// Identifies an explicit generic argument supplied as a language-specific type name.
     /// </summary>
+    /// <value>For example, <c>KeyValuePair&lt;string, object?&gt;</c>. Null when the call has no textual argument.</value>
     public string? GenericTypeName { get; }
     
     /// <summary>

@@ -5,21 +5,28 @@ using ValIO.Core.Ast.Visitors;
 namespace ValIO.Core.Ast.Nodes.Types;
 
 /// <summary>
-/// Узел intersection типа (A & B & C)
+/// Combines the declared constraints of every constituent type, as in <c>A &amp; B &amp; C</c>.
 /// </summary>
 public sealed class IntersectionTypeNode : TypeNode
 {
     /// <summary>
-    /// Типы в intersection
+    /// Gets the constituent types before any language-specific simplification.
     /// </summary>
+    /// <value>A non-empty immutable snapshot in declaration order.</value>
     public IReadOnlyList<TypeNode> Types { get; }
     
     
+    /// <inheritdoc />
     public override IReadOnlyList<AstNode> Children => Types.Cast<AstNode>().ToImmutableList();
     
     /// <summary>
-    /// Конструктор
+    /// Preserves the intersection and the presence semantics of the outer value.
     /// </summary>
+    /// <param name="types">The types a value must satisfy together.</param>
+    /// <param name="isNullable">Whether the entire intersection also accepts null.</param>
+    /// <param name="isOptional">Whether a containing property may omit this value.</param>
+    /// <param name="metadata">Additional schema information used by visitors.</param>
+    /// <exception cref="ArgumentException">The list of constituent types is null or empty.</exception>
     public IntersectionTypeNode(
         IReadOnlyList<TypeNode> types,
         bool isNullable = false,
@@ -33,11 +40,13 @@ public sealed class IntersectionTypeNode : TypeNode
         Types = types.ToImmutableList();
     }
     
+    /// <inheritdoc />
     public override TResult Accept<TResult>(IAstVisitor<TResult> visitor)
     {
         return visitor.VisitIntersectionType(this);
     }
     
+    /// <inheritdoc />
     public override AstNode Clone()
     {
         return new IntersectionTypeNode(

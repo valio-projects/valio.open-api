@@ -36,7 +36,9 @@ public static class DoxygenCommentBuilder
     /// <summary>
     /// Builds documentation for BuildPathUrl method.
     /// </summary>
-    /// <param name="paramsTypeName">Null if no path params (static path).</param>
+    /// <param name="operation">Provides the HTTP verb, route template and generated method name.</param>
+    /// <param name="paramsTypeName">Null for a static route, otherwise the linked parameter type.</param>
+    /// <returns>A Doxygen block that documents the generated path builder.</returns>
     public static string BuildBuildPathUrlDocumentation(IrOperation operation, string? paramsTypeName)
     {
         var sb = new StringBuilder();

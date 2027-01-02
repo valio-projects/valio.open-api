@@ -4,7 +4,7 @@ using System.Runtime.CompilerServices;
 namespace ValIO.Web.State;
 
 /// <summary>
-/// Per-circuit dark/light mode toggle. <see cref="MainLayout"/> binds the
+/// Per-circuit dark/light mode toggle. <c>MainLayout</c> binds the
 /// <c>MudThemeProvider.IsDarkMode</c> to <see cref="IsDark"/>, and the cookie
 /// persistence layer (JS interop, see Home.razor on first load) hydrates this
 /// from <c>valio-theme</c>.

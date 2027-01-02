@@ -267,6 +267,7 @@ public sealed class DioClientAstBuilder
     /// <param name="methodName">The emitted method name used in diagnostics.</param>
     /// <param name="diagnostics">Whether to observe diagnostic stages around the Dio invocation.</param>
     /// <returns>The typed method body.</returns>
+    /// <exception cref="NotSupportedException">The route contains an undeclared placeholder or an unsupported path parameter shape or style.</exception>
     private BlockNode BuildBody(IrOperation operation, TypeNode? payloadType, string? responseMode,
         IReadOnlyList<StatementNode> emptyBranches, string methodName, bool diagnostics)
     {

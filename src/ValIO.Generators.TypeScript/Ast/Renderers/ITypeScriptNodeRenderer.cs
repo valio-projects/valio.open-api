@@ -17,11 +17,14 @@ public interface ITypeScriptNodeRenderer
     /// <summary>
     /// Higher value wins. Used for ordering when multiple renderers <see cref="CanRender"/>.
     /// </summary>
+    /// <value>The order used when several renderers accept the same node.</value>
     int Priority { get; }
 
     /// <summary>
     /// Returns <c>true</c> iff this renderer claims responsibility for <paramref name="node"/>.
     /// </summary>
+    /// <param name="node">Candidate received from the fallback visitor.</param>
+    /// <returns>True when this renderer supports the supplied node type.</returns>
     bool CanRender(AstNode node);
 
     /// <summary>
@@ -30,7 +33,7 @@ public interface ITypeScriptNodeRenderer
     /// <param name="node">Node to render. Implementations may safely downcast.</param>
     /// <param name="host">The owning <see cref="TypeScriptAstRenderer"/>, exposed via
     /// <see cref="ITypeScriptAstRenderer"/> so the implementation can recursively
-    /// <see cref="Core.Ast.Visitors.IAstVisitor{TResult}.Visit"/> children through the
-    /// host's full visitor.</param>
+    /// render children with the same set of registered visitors.</param>
+    /// <returns>TypeScript text for the node in its host context.</returns>
     string Render(AstNode node, ITypeScriptAstRenderer host);
 }

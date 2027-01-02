@@ -77,8 +77,10 @@ public static class ExpressionBuilders
     }
     
     /// <summary>
-    /// Строит объект Record<string, string> для headers
+    /// Builds the object literal used to pass HTTP headers to a transport.
     /// </summary>
+    /// <param name="headers">Header names and value expressions in emission order.</param>
+    /// <returns>An object expression for the header map, including the empty map.</returns>
     public static ObjectLiteralExpressionNode BuildHeadersObject(
         IReadOnlyList<(string Name, ExpressionNode Value)> headers)
     {

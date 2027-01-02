@@ -14,13 +14,15 @@ namespace ValIO.Generators.TypeScript.Solid.Ast.Builders;
 /// Builds a SolidStart server-function client for a single IR operation.
 /// The generated file has <c>"use server";</c> as its first directive (emitted via
 /// <see cref="SourceFileNode"/>.Metadata["directive"]) and a fetch-based async function
-/// body identical to what <see cref="FetchClientStep"/> emits — Solid's
+/// body identical to what <see cref="ValIO.Generators.TypeScript.Steps.FetchClientStep"/> emits — Solid's
 /// <c>$server</c>-transform compiles the file into an RPC handler on the server
 /// and a typed RPC client on the browser.
 /// </summary>
 public sealed class SolidStartClientAstBuilder : AstBuilderBase
 {
+    /// <summary>Builds the shared Fetch body before applying the SolidStart module directive.</summary>
     private readonly TypeScriptAstBuilder _innerBuilder;
+    /// <summary>Names the generated function consistently with its imported models.</summary>
     private readonly INamingConverter _namingConverter;
 
     /// <summary>Creates a SolidStartClientAstBuilder for one finalized IR document.</summary>

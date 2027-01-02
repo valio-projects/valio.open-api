@@ -280,6 +280,7 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
     /// <param name="payloadType">The mapped payload type, independent of bodyless statuses.</param>
     /// <param name="emptyStatus">The condition identifying bodyless alternatives.</param>
     /// <returns>The operation's executable Swift block.</returns>
+    /// <exception cref="NotSupportedException">The route contains an undeclared placeholder or an unsupported path parameter shape or style.</exception>
     private BlockNode BuildMethodBody(IrOperation op, string methodName, IReadOnlyDictionary<IrParameter, string> headers,
         IrResponse? success, TypeNode? payloadType, ExpressionNode? emptyStatus)
     {

@@ -134,7 +134,8 @@ public sealed class TypeScriptGenerationOptions
     /// transport is not already in <see cref="Transports"/> it is added automatically so its client module is
     /// emitted (see <c>TypeScriptTransportResolutionStep</c>).
     /// </summary>
-    /// <seealso cref="TypeScriptClientTransport.ResolveHookClientSuffix"/>
+    /// <value>The selected client name, or null to use the first compatible configured transport.</value>
+    /// <seealso cref="ValIO.Generators.TypeScript.Steps.TypeScriptClientTransport.ResolveHookClientSuffix"/>
     public string? QueryTransport { get; set; }
 
     /// <summary>

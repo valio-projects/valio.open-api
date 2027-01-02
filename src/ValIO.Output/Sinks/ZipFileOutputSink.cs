@@ -6,7 +6,7 @@ using ValIO.Output.Internal;
 namespace ValIO.Output.Sinks;
 
 /// <summary>
-/// Writes generated files into a .zip archive on disk at <paramref name="path"/>.
+/// Writes generated files to the archive path supplied to the constructor.
 /// Creates parent directories if they don't exist. Overwrites existing file.
 /// </summary>
 public sealed class ZipFileOutputSink : IGenerationOutputSink

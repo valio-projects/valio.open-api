@@ -195,9 +195,10 @@ public sealed partial class GenerationViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Called from drag&drop and the file picker. Updates <see cref="SchemaPath"/>
+    /// Updates <see cref="SchemaPath"/> after a file drop or a file picker selection
     /// and bubbles it into <see cref="RecentSchemas"/> (LRU, capped to 8).
     /// </summary>
+    /// <param name="path">Local file to select. Null and whitespace leave the current selection unchanged.</param>
     public void SetSchemaPath(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return;
