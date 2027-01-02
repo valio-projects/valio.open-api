@@ -520,8 +520,10 @@ public sealed class KotlinAstRenderer : KotlinAstVisitorBase<string>, IKotlinAst
         return $"val {node.Name.Name}{initializer}";
     }
 
+    /// <inheritdoc />
+    /// <exception cref="NotSupportedException">The catch binding is missing from an explicit throw.</exception>
     public override string VisitThrowStatement(ThrowStatementNode node) =>
-        node.Expression == null ? "throw RuntimeException()" : $"throw {Visit(node.Expression)}";
+        $"throw {Visit(node.RequireExpression("Kotlin"))}";
 
     public override string VisitUsingStatement(UsingStatementNode node) =>
         // Kotlin uses .use{} extension; pass-through scope.

@@ -438,8 +438,10 @@ public sealed class RustAstRenderer : RustAstVisitorBase<string>, IRustAstRender
         return $"let {node.Name.Name}{initializer};";
     }
 
+    /// <inheritdoc />
+    /// <exception cref="NotSupportedException">Rust propagates failures through typed results or explicit panic nodes.</exception>
     public override string VisitThrowStatement(ThrowStatementNode node) =>
-        node.Expression == null ? "panic!();" : $"panic!(\"{Visit(node.Expression)}\");";
+        throw new NotSupportedException("Rust has no throw statement. Propagate the original error through Result.");
 
     public override string VisitUsingStatement(UsingStatementNode node) =>
         // Rust has no using; rely on RAII / Drop traits.

@@ -689,8 +689,9 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
     {
         return $"{Indent()}for (const auto& {node.Variable.Name} : {Visit(node.Collection)}){Environment.NewLine}{Visit(node.Body)}";
     }
-    public override string VisitThrowStatement(ThrowStatementNode node)
-        => $"throw {Visit(node.Expression)};";
+    /// <inheritdoc />
+    public override string VisitThrowStatement(ThrowStatementNode node) =>
+        node.Expression is null ? "throw;" : $"throw {Visit(node.Expression)};";
     public override string VisitUsingStatement(UsingStatementNode node) => "";
     /// <inheritdoc />
     /// <exception cref="NotSupportedException">A finally block is supplied without a C++ lifetime guard.</exception>

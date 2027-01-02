@@ -173,4 +173,15 @@ public class FSharpAstRendererDirectTests
         rendered.Should().Contain("open System");
         rendered.Should().Contain("type Empty = { }");
     }
+
+    /// <summary>Checks that propagation in a catch block preserves the original failure.</summary>
+    [Test]
+    public void PreservesTheCatchCauseOrRejectsAnUnsupportedRethrow()
+    {
+        _renderer.VisitThrowStatement(new ThrowStatementNode()).Should().Be("reraise()");
+
+        var original = new IdentifierExpressionNode(new IdentifierNode("failure"));
+        var statement = new ThrowStatementNode(original);
+        _renderer.VisitThrowStatement(statement).Should().Be("raise (failure)");
+    }
 }

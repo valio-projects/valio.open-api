@@ -586,9 +586,10 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return $"let {node.Name.Name}{initializer}";
     }
 
-    /// <inheritdoc/>
+    /// <inheritdoc />
+    /// <exception cref="NotSupportedException">The catch binding is missing from an explicit throw.</exception>
     public override string VisitThrowStatement(ThrowStatementNode node) =>
-        node.Expression == null ? "throw NSError()" : $"throw {Visit(node.Expression)}";
+        $"throw {Visit(node.RequireExpression("Swift"))}";
 
     /// <inheritdoc/>
     public override string VisitUsingStatement(UsingStatementNode node) =>

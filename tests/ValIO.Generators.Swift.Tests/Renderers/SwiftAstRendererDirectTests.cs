@@ -2,6 +2,8 @@ using System.Collections.Immutable;
 using FluentAssertions;
 using NUnit.Framework;
 using ValIO.Core.Ast.Nodes;
+using ValIO.Core.Ast.Nodes.Expressions;
+using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Generators.Swift.Ast.Renderers;
 
@@ -104,5 +106,17 @@ public class SwiftAstRendererDirectTests
     {
         var t = new RawTypeNode("(Int) -> Void");
         _renderer.VisitRawType(t).Should().Be("(Int) -> Void");
+    }
+
+    /// <summary>Checks that propagation in a catch block preserves the original failure.</summary>
+    [Test]
+    public void PreservesTheCatchCauseOrRejectsAnUnsupportedRethrow()
+    {
+        var implicitThrow = () => _renderer.VisitThrowStatement(new ThrowStatementNode());
+        implicitThrow.Should().Throw<NotSupportedException>().WithMessage("*Swift*");
+
+        var original = new IdentifierExpressionNode(new IdentifierNode("failure"));
+        var statement = new ThrowStatementNode(original);
+        _renderer.VisitThrowStatement(statement).Should().Be("throw failure");
     }
 }

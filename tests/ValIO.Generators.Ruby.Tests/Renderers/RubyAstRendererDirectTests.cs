@@ -113,4 +113,15 @@ public class RubyAstRendererDirectTests
         output.Should().Contain("class Empty");
         output.Should().Contain("end");
     }
+
+    /// <summary>Checks that propagation in a catch block preserves the original failure.</summary>
+    [Test]
+    public void PreservesTheCatchCauseOrRejectsAnUnsupportedRethrow()
+    {
+        _renderer.VisitThrowStatement(new ThrowStatementNode()).Should().Be("raise");
+
+        var original = new IdentifierExpressionNode(new IdentifierNode("failure"));
+        var statement = new ThrowStatementNode(original);
+        _renderer.VisitThrowStatement(statement).Should().Be("raise failure");
+    }
 }

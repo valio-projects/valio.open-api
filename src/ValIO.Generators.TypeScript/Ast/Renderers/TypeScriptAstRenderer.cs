@@ -1312,11 +1312,10 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
         return VisitDefault(node);
     }
     
-    public override string VisitThrowStatement(ThrowStatementNode node)
-    {
-        var exception = node.Expression != null ? Visit(node.Expression) : "";
-        return $"throw {exception};";
-    }
+    /// <inheritdoc />
+    /// <exception cref="NotSupportedException">The catch binding is missing from an explicit throw.</exception>
+    public override string VisitThrowStatement(ThrowStatementNode node) =>
+        $"throw {Visit(node.RequireExpression("TypeScript"))};";
     
     public override string VisitBlankLineStatement(BlankLineStatementNode node) => "";
 

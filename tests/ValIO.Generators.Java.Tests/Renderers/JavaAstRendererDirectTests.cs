@@ -2,6 +2,8 @@ using System.Collections.Immutable;
 using FluentAssertions;
 using NUnit.Framework;
 using ValIO.Core.Ast.Nodes;
+using ValIO.Core.Ast.Nodes.Expressions;
+using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Generators.Java.Ast.Renderers;
 
@@ -112,5 +114,17 @@ public class JavaAstRendererDirectTests
     public void Comment_PrefixesDoubleSlash()
     {
         _renderer.VisitComment(new CommentNode("hello")).Should().Be("// hello");
+    }
+
+    /// <summary>Checks that propagation in a catch block preserves the original failure.</summary>
+    [Test]
+    public void PreservesTheCatchCauseOrRejectsAnUnsupportedRethrow()
+    {
+        var implicitThrow = () => _renderer.VisitThrowStatement(new ThrowStatementNode());
+        implicitThrow.Should().Throw<NotSupportedException>().WithMessage("*Java*");
+
+        var original = new IdentifierExpressionNode(new IdentifierNode("failure"));
+        var statement = new ThrowStatementNode(original);
+        _renderer.VisitThrowStatement(statement).Should().Be("throw failure;");
     }
 }

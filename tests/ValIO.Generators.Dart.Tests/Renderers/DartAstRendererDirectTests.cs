@@ -2,6 +2,8 @@ using System.Collections.Immutable;
 using FluentAssertions;
 using NUnit.Framework;
 using ValIO.Core.Ast.Nodes;
+using ValIO.Core.Ast.Nodes.Expressions;
+using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Generators.Dart.Ast.Nodes;
 using ValIO.Generators.Dart.Ast.Renderers;
@@ -136,5 +138,16 @@ public class DartAstRendererDirectTests
         rendered.Should().Contain("enum Status {");
         rendered.Should().Contain("active");
         rendered.Should().Contain("inactive");
+    }
+
+    /// <summary>Checks that propagation in a catch block preserves the original failure.</summary>
+    [Test]
+    public void PreservesTheCatchCauseOrRejectsAnUnsupportedRethrow()
+    {
+        _renderer.VisitThrowStatement(new ThrowStatementNode()).Should().Be("rethrow;");
+
+        var original = new IdentifierExpressionNode(new IdentifierNode("failure"));
+        var statement = new ThrowStatementNode(original);
+        _renderer.VisitThrowStatement(statement).Should().Be("throw failure;");
     }
 }

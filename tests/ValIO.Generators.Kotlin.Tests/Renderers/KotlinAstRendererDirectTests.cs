@@ -2,6 +2,8 @@ using System.Collections.Immutable;
 using FluentAssertions;
 using NUnit.Framework;
 using ValIO.Core.Ast.Nodes;
+using ValIO.Core.Ast.Nodes.Expressions;
+using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Generators.Kotlin.Ast.Renderers;
 
@@ -110,5 +112,17 @@ public class KotlinAstRendererDirectTests
     public void Identifier_RendersAsName()
     {
         _renderer.VisitIdentifier(new IdentifierNode("foo")).Should().Be("foo");
+    }
+
+    /// <summary>Checks that propagation in a catch block preserves the original failure.</summary>
+    [Test]
+    public void PreservesTheCatchCauseOrRejectsAnUnsupportedRethrow()
+    {
+        var implicitThrow = () => _renderer.VisitThrowStatement(new ThrowStatementNode());
+        implicitThrow.Should().Throw<NotSupportedException>().WithMessage("*Kotlin*");
+
+        var original = new IdentifierExpressionNode(new IdentifierNode("failure"));
+        var statement = new ThrowStatementNode(original);
+        _renderer.VisitThrowStatement(statement).Should().Be("throw failure");
     }
 }

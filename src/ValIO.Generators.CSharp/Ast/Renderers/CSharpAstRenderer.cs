@@ -299,6 +299,8 @@ public class CSharpAstRenderer : CSharpAstVisitorBase<string>, ICSharpAstRendere
         return Render(node);
     }
 
+    /// <inheritdoc />
+    /// <exception cref="NotSupportedException">A declared parameter omits its C# type.</exception>
     public override string VisitParameterDeclaration(ParameterDeclarationNode node)
     {
         var sb = new StringBuilder();
@@ -1100,6 +1102,10 @@ public class CSharpAstRenderer : CSharpAstVisitorBase<string>, ICSharpAstRendere
         }
     }
 
+    /// <summary>Renders a declared parameter with its passing mode and optional default value.</summary>
+    /// <param name="sb">The buffer receiving the complete declaration.</param>
+    /// <param name="node">The method, constructor or record parameter to emit.</param>
+    /// <exception cref="NotSupportedException">A declared parameter omits its C# type.</exception>
     private void RenderParameter(StringBuilder sb, ParameterDeclarationNode node)
     {
         var modifiers = node.ParameterKind switch
@@ -1109,7 +1115,8 @@ public class CSharpAstRenderer : CSharpAstVisitorBase<string>, ICSharpAstRendere
             ParameterKind.In => "in ",
             _ => ""
         };
-        var type = RenderType(node.Type);
+        var type = RenderType(node.Type ?? throw new NotSupportedException(
+            $"C# requires an explicit type for declared parameter '{node.Name.Name}'."));
         var defaultValue = node.DefaultValue != null ? $" = {Visit(node.DefaultValue)}" : "";
         sb.Append($"{modifiers}{type} {CSharpIdentifier.Escape(node.Name.Name)}{defaultValue}");
     }

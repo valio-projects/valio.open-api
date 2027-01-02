@@ -304,11 +304,9 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
     }
 
     /// <inheritdoc />
-    public override string VisitThrowStatement(ThrowStatementNode node)
-    {
-        var expr = node.Expression != null ? Visit(node.Expression) : "";
-        return $"throw {expr};";
-    }
+    /// <exception cref="NotSupportedException">The catch binding is missing from an explicit throw.</exception>
+    public override string VisitThrowStatement(ThrowStatementNode node) =>
+        $"throw {Visit(node.RequireExpression("PHP"))};";
 
     /// <inheritdoc />
     public override string VisitUsingStatement(UsingStatementNode node) => VisitDefault(node);

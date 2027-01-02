@@ -3,6 +3,7 @@ using NUnit.Framework;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
+using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Generators.Cpp.Ast.Renderers;
 
@@ -236,5 +237,16 @@ public class CppAstRendererCoreDeclarationTests
 
         Render(node).Should()
             .Be("void List(std::optional<std::string> include = std::nullopt);\n");
+    }
+
+    /// <summary>Checks that propagation in a catch block preserves the original failure.</summary>
+    [Test]
+    public void PreservesTheCatchCauseOrRejectsAnUnsupportedRethrow()
+    {
+        _renderer.VisitThrowStatement(new ThrowStatementNode()).Should().Be("throw;");
+
+        var original = new IdentifierExpressionNode(new IdentifierNode("failure"));
+        var statement = new ThrowStatementNode(original);
+        _renderer.VisitThrowStatement(statement).Should().Be("throw failure;");
     }
 }

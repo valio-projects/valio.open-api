@@ -2,6 +2,8 @@ using System.Collections.Immutable;
 using FluentAssertions;
 using NUnit.Framework;
 using ValIO.Core.Ast.Nodes;
+using ValIO.Core.Ast.Nodes.Expressions;
+using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Generators.Python.Ast.Nodes;
 using ValIO.Generators.Python.Ast.Renderers;
@@ -232,5 +234,16 @@ public class PythonAstRendererDirectTests
             });
         var rendered = _renderer.VisitPythonEnumDeclaration(e);
         rendered.Should().Contain("IntEnum");
+    }
+
+    /// <summary>Checks that propagation in a catch block preserves the original failure.</summary>
+    [Test]
+    public void PreservesTheCatchCauseOrRejectsAnUnsupportedRethrow()
+    {
+        _renderer.VisitThrowStatement(new ThrowStatementNode()).Should().Be("raise");
+
+        var original = new IdentifierExpressionNode(new IdentifierNode("failure"));
+        var statement = new ThrowStatementNode(original);
+        _renderer.VisitThrowStatement(statement).Should().Be("raise failure");
     }
 }

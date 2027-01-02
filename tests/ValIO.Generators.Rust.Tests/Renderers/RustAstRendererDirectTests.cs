@@ -3,6 +3,7 @@ using FluentAssertions;
 using NUnit.Framework;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
+using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Generators.Rust.Ast.Nodes;
 using ValIO.Generators.Rust.Ast.Renderers;
@@ -163,5 +164,18 @@ public class RustAstRendererDirectTests
         var chronoIdx = output.IndexOf("use chrono;", StringComparison.Ordinal);
         var serdeIdx = output.IndexOf("use serde", StringComparison.Ordinal);
         chronoIdx.Should().BeLessThan(serdeIdx);
+    }
+
+    /// <summary>Requires typed error propagation instead of silently turning a throw node into a process panic.</summary>
+    [Test]
+    public void PreservesTheCatchCauseOrRejectsAnUnsupportedRethrow()
+    {
+        var implicitThrow = () => _renderer.VisitThrowStatement(new ThrowStatementNode());
+        implicitThrow.Should().Throw<NotSupportedException>().WithMessage("*Rust*");
+
+        var original = new IdentifierExpressionNode(new IdentifierNode("failure"));
+        var statement = new ThrowStatementNode(original);
+        var explicitThrow = () => _renderer.VisitThrowStatement(statement);
+        explicitThrow.Should().Throw<NotSupportedException>().WithMessage("*Result*");
     }
 }

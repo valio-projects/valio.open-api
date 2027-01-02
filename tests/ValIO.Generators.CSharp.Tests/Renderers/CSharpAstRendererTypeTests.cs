@@ -2,6 +2,8 @@ using System.Collections.Immutable;
 using FluentAssertions;
 using NUnit.Framework;
 using ValIO.Core.Ast.Nodes;
+using ValIO.Core.Ast.Nodes.Expressions;
+using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Generators.CSharp.Ast.Renderers;
 
@@ -91,5 +93,25 @@ public class CSharpAstRendererTypeTests
     {
         var t = new RawTypeNode("ReadOnlySpan<char>");
         _renderer.VisitRawType(t).Should().Be("ReadOnlySpan<char>");
+    }
+
+    /// <summary>Checks that propagation in a catch block preserves the original failure.</summary>
+    [Test]
+    public void PreservesTheCatchCauseOrRejectsAnUnsupportedRethrow()
+    {
+        _renderer.VisitThrowStatement(new ThrowStatementNode()).Should().Be("throw;");
+
+        var original = new IdentifierExpressionNode(new IdentifierNode("failure"));
+        var statement = new ThrowStatementNode(original);
+        _renderer.VisitThrowStatement(statement).Should().Be("throw failure;");
+    }
+
+    /// <summary>Ensures a parameter inferred in another dialect cannot become an invalid C# declaration.</summary>
+    [Test]
+    public void DeclaredParametersRequireAnExplicitType()
+    {
+        var parameter = new ParameterDeclarationNode(new IdentifierNode("ticket"), type: null);
+        var render = () => _renderer.VisitParameterDeclaration(parameter);
+        render.Should().Throw<NotSupportedException>().WithMessage("*type*ticket*");
     }
 }

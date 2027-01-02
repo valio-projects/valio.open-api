@@ -120,4 +120,16 @@ public class TypeScriptStatementsRendererTests
     {
         _renderer.VisitBlankLineStatement(new BlankLineStatementNode()).Should().Be("");
     }
+
+    /// <summary>Checks that propagation in a catch block preserves the original failure.</summary>
+    [Test]
+    public void PreservesTheCatchCauseOrRejectsAnUnsupportedRethrow()
+    {
+        var implicitThrow = () => _renderer.VisitThrowStatement(new ThrowStatementNode());
+        implicitThrow.Should().Throw<NotSupportedException>().WithMessage("*TypeScript*");
+
+        var original = new IdentifierExpressionNode(new IdentifierNode("failure"));
+        var statement = new ThrowStatementNode(original);
+        _renderer.VisitThrowStatement(statement).Should().Be("throw failure;");
+    }
 }

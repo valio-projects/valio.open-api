@@ -212,11 +212,10 @@ public sealed class JavaAstRenderer : JavaAstVisitorBase<string>, IJavaAstRender
         return $"{typeStr} {node.Name.Name}{init};";
     }
 
-    public override string VisitThrowStatement(ThrowStatementNode node)
-    {
-        var expr = node.Expression != null ? Visit(node.Expression) : "";
-        return $"throw {expr};";
-    }
+    /// <inheritdoc />
+    /// <exception cref="NotSupportedException">The catch binding is missing from an explicit throw.</exception>
+    public override string VisitThrowStatement(ThrowStatementNode node) =>
+        $"throw {Visit(node.RequireExpression("Java"))};";
 
     public override string VisitUsingStatement(UsingStatementNode node)
     {

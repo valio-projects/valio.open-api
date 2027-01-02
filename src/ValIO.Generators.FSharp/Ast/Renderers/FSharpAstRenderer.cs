@@ -362,9 +362,7 @@ public sealed class FSharpAstRenderer : FSharpAstVisitorBase<string>, IFSharpAst
 
     /// <inheritdoc />
     public override string VisitThrowStatement(ThrowStatementNode node) =>
-        node.Expression == null
-            ? "raise (System.Exception())"
-            : $"raise ({Visit(node.Expression)})";
+        node.Expression is null ? "reraise()" : $"raise ({Visit(node.Expression)})";
 
     public override string VisitUsingStatement(UsingStatementNode node) =>
         $"use _ = {Visit(node.Resource)}\n{Visit(node.Body)}";
