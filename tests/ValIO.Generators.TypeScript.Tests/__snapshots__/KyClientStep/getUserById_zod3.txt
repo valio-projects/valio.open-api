@@ -33,7 +33,12 @@ export async function getUserById(
     const httpClient = (client ?? ky);
     const parsedRoute = GetUserByIdRouteParamsSchema.parse(params);
 
-    const requestUrl = `/users/${encodeURIComponent(String(parsedRoute.id))}`;
+    const requestUrl = ((path: string) => {
+        if (new RegExp("^(?:[^?#]*/)?(?:[.]|%2[eE]){1,2}(?:[/?#]|$)").test(path)) {
+            throw new TypeError("Invalid path segment.");
+        }
+        return path;
+    })(`/users/${encodeURIComponent(String(parsedRoute.id))}`);
 
     const kyOptions: Options = {
         ...(options ?? {}),

@@ -131,7 +131,9 @@ public class AngularRxjsClientStepTests
         var petService = ctx.GeneratedFiles.First(f =>
             f.RelativePath.EndsWith("petService.service.ts", StringComparison.Ordinal));
 
-        petService.Content.Should().MatchRegex(@"const url = `/pet/\$\{encodeURIComponent\(String\(params\.");
+        petService.Content.Should().Contain("const url = ((path: string) => {")
+            .And.Contain("throw new TypeError(\"Invalid path segment.\");")
+            .And.MatchRegex(@"\}\)\(`/pet/\$\{encodeURIComponent\(String\(params\.");
     }
 
     [Test]

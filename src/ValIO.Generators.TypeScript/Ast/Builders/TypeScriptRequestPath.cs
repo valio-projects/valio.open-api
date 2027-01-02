@@ -17,7 +17,7 @@ namespace ValIO.Generators.TypeScript.Ast.Builders;
 /// corresponding route-parameter access expressions from a <see cref="TypeScriptParameterModel"/>.
 /// </summary>
 /// <remarks>
-/// All HTTP transports encode raw scalar values and simple-style array elements individually.
+/// All HTTP transports encode scalar values and array elements before applying simple, label or matrix delimiters.
 /// The final path is checked after interpolation because adjacent values may form a dot segment together.
 /// Placeholder matching uses <see cref="IrParameter.OriginalName"/> because sanitizing characters such
 /// as dots or hyphens changes the TypeScript member name, while the path template remains an OpenAPI wire value.
@@ -102,7 +102,10 @@ public static class TypeScriptRequestPath
                 continue;
             if (open > literalStart)
                 parts.Add(new TemplateLiteralPart(operation.Path[literalStart..open]));
-            parts.Add(new TemplateLiteralPart(EncodeParameter(parameter, access(parameter))));
+            var prefix = PathPrefix(parameter);
+            if (prefix.Length != 0)
+                parts.Add(new TemplateLiteralPart(prefix));
+            parts.Add(new TemplateLiteralPart(EncodeParameter(parameter, access(parameter), prefix)));
             literalStart = cursor;
         }
 
@@ -113,19 +116,41 @@ public static class TypeScriptRequestPath
         return GuardPath(new TemplateLiteralExpressionNode(parts));
     }
 
-    /// <summary>Inserts the simple-style comma delimiter only after encoding each raw element.</summary>
-    /// <param name="parameter">The declared path style and collection type.</param>
-    /// <param name="value">The caller's raw or validated route value.</param>
-    /// <returns>The encoded scalar or the comma-separated encoded elements for either simple explode setting.</returns>
-    private static CallExpressionNode EncodeParameter(IrParameter parameter, ExpressionNode value)
+    /// <summary>Builds the structural prefix of a path argument, independent of the application property name.</summary>
+    /// <param name="parameter">The parameter with its original wire name and OpenAPI serialization style.</param>
+    /// <returns>An empty string, a label dot or the encoded matrix key.</returns>
+    /// <exception cref="NotSupportedException">The declaration uses a query or header style in a path.</exception>
+    private static string PathPrefix(IrParameter parameter) => parameter.Style switch
     {
-        if ((parameter.Style ?? IrParameterStyle.Simple) != IrParameterStyle.Simple ||
-            IrTypeQueries.UnwrapNullableOptional(parameter.Type) is not IrArrayType)
+        null or IrParameterStyle.Simple => "",
+        IrParameterStyle.Label => ".",
+        IrParameterStyle.Matrix => ";" + Uri.EscapeDataString(parameter.OriginalName) + "=",
+        _ => throw new NotSupportedException(
+            $"TypeScript path parameter '{parameter.OriginalName}' requires simple, label or matrix style.")
+    };
+
+    /// <summary>Encodes leaves before inserting collection delimiters and repeating exploded matrix keys.</summary>
+    /// <param name="parameter">The declaration stating whether the parameter is an exploded array.</param>
+    /// <param name="value">The caller's raw or validated route value.</param>
+    /// <param name="prefix">The static prefix already written at the start of this argument.</param>
+    /// <returns>The encoded scalar or the string of encoded items joined according to the wire style.</returns>
+    private static CallExpressionNode EncodeParameter(IrParameter parameter, ExpressionNode value, string prefix)
+    {
+        if (IrTypeQueries.UnwrapNullableOptional(parameter.Type) is not IrArrayType)
             return EncodeItem(value);
 
-        var encode = new ArrowFunctionExpressionNode([new(new("item"), type: null)], EncodeItem(Id("item")));
+        var delimiter = parameter.Explode == true && prefix.Length != 0 ? prefix : ",";
+        var item = EncodeItem(Id("item"));
+        if (delimiter == ".")
+        {
+            // encodeURIComponent leaves a dot unescaped. Only dots between exploded labels are structural.
+            var segments = Call(Member(item, "split"), new LiteralExpressionNode(".", LiteralKind.String));
+            item = Call(Member(segments, "join"), new LiteralExpressionNode("%2E", LiteralKind.String));
+        }
+
+        var encode = new ArrowFunctionExpressionNode([new(new("item"), type: null)], item);
         var items = Call(Member(value, "map"), encode);
-        return Call(Member(items, "join"), new LiteralExpressionNode(",", LiteralKind.String));
+        return Call(Member(items, "join"), new LiteralExpressionNode(delimiter, LiteralKind.String));
     }
 
     /// <summary>Encodes a scalar without interpreting any caller-supplied percent escapes.</summary>

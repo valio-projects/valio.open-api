@@ -63,7 +63,8 @@ public sealed class SimplePathArrayRuntimeTests
               }});
               const params = {
                 repo_id: 'a/b +#?%', parts_list: ['a/b', '?x#%', 'a,b', 'already%2F', '../', 'π +'],
-                numbers: [0, 7], prefix: '.', suffix: 'hidden'
+                numbers: [0, 7], prefix: '.', suffix: 'hidden',
+                letters: ['a.b', 'c'], codes: ['1;2', 'a=b', '%2E'], compact: [1.5, 2.5], tag: [1, 2], v: 'a/b'
               };
               const events = [];
               const options = diagnostics ? { onValioDiagnostic: event => events.push(event) } : undefined;
@@ -84,15 +85,20 @@ public sealed class SimplePathArrayRuntimeTests
               }
               for (const transport of {{{JsonSerializer.Serialize(Transports)}}}) {
                 const route = 'a%2Fb%20%2B%23%3F%25';
+                const styled = '/.a%2Eb.c/;codes=1%3B2;codes=a%3Db;codes=%252E/.1.5,2.5/;tag=1,2/;v=a%2Fb/.a%2Eb.c/end';
                 const parts = 'a%2Fb,%3Fx%23%25,a%2Cb,already%252F,..%2F,%CF%80%20%2B';
                 await invoke(transport, params);
                 assert.deepEqual(observed.splice(0),
-                  ['/repos/' + route + '/parts/' + parts + '/again/' + parts + '/numbers/0,7/ref/' + route + '/.hidden/end'],
+                  ['/repos/' + route + '/parts/' + parts + '/again/' + parts + '/numbers/0,7/ref/' + route + '/.hidden' + styled],
                   transport);
                 assert.deepEqual(events.map(event => event.code), diagnostics ? ['request_sent', 'response_received'] : [], transport);
                 await invoke(transport, { ...params, repo_id: '%2E', parts_list: ['.', '..'], prefix: '../', suffix: '%' });
                 assert.deepEqual(observed.splice(0),
-                  ['/repos/%252E/parts/.,../again/.,../numbers/0,7/ref/%252E/..%2F%25/end'], transport);
+                  ['/repos/%252E/parts/.,../again/.,../numbers/0,7/ref/%252E/..%2F%25' + styled], transport);
+                await invoke(transport, { ...params, letters: ['a', 'b', 'c'] });
+                assert.deepEqual(observed.splice(0),
+                  ['/repos/' + route + '/parts/' + parts + '/again/' + parts + '/numbers/0,7/ref/' + route +
+                    '/.hidden' + styled.replaceAll('a%2Eb.c', 'a.b.c')], transport);
                 for (const patch of [{ repo_id: '.' }, { repo_id: '..' }, { parts_list: ['..'] },
                                      { prefix: '.', suffix: '.' }, { prefix: '', suffix: '.' }]) {
                   await assert.rejects(invoke(transport, { ...params, ...patch }), error => {

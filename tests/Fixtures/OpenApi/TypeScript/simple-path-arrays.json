@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": { "title": "Simple path arrays", "version": "1" },
   "paths": {
-    "/repos/{repo-id}/parts/{parts-list}/again/{parts-list}/numbers/{numbers}/ref/{repo-id}/{prefix}{suffix}/end": {
+    "/repos/{repo-id}/parts/{parts-list}/again/{parts-list}/numbers/{numbers}/ref/{repo-id}/{prefix}{suffix}/{letters}/{codes}/{compact}/{tag}/{v}/{letters}/end": {
       "get": {
         "operationId": "readParts",
         "tags": ["Parts"],
@@ -17,6 +17,23 @@
             "name": "parts-list", "in": "path", "required": true, "style": "simple", "explode": false,
             "schema": { "type": "array", "items": { "type": "string" } }
           },
+          {
+            "name": "letters", "in": "path", "required": true, "style": "label", "explode": true,
+            "schema": { "type": "array", "items": { "type": "string" } }
+          },
+          {
+            "name": "codes", "in": "path", "required": true, "style": "matrix", "explode": true,
+            "schema": { "type": "array", "items": { "type": "string" } }
+          },
+          {
+            "name": "compact", "in": "path", "required": true, "style": "label", "explode": false,
+            "schema": { "type": "array", "items": { "type": "number" } }
+          },
+          {
+            "name": "tag", "in": "path", "required": true, "style": "matrix", "explode": false,
+            "schema": { "type": "array", "items": { "type": "integer" } }
+          },
+          { "name": "v", "in": "path", "required": true, "style": "matrix", "schema": { "type": "string" } },
           { "name": "repo-id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
         "responses": {
