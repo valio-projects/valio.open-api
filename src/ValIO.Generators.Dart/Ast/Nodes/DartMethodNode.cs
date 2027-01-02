@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using ValIO.Core.Ast.Nodes;
+using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.Ast.Visitors;
 using ValIO.Generators.Dart.Ast.Visitors;
 
@@ -34,6 +35,10 @@ public sealed class DartMethodNode : DeclarationNode
     /// <value>Whether to omit the return type and use a constructor signature.</value>
     public bool IsConstructor { get; }
 
+    /// <summary>Gets the instance initialization expressions before a constructor body.</summary>
+    /// <value>The constructor initializers in declaration order.</value>
+    public IReadOnlyList<ExpressionNode> Initializers { get; }
+
     /// <inheritdoc/>
     public override IReadOnlyList<AstNode> Children
     {
@@ -43,6 +48,7 @@ public sealed class DartMethodNode : DeclarationNode
             if (Documentation != null) children.Insert(0, Documentation);
             if (ReturnType != null) children.Add(ReturnType);
             children.AddRange(Parameters);
+            children.AddRange(Initializers);
             if (Body is not null) children.Add(Body);
             return children;
         }
@@ -58,6 +64,7 @@ public sealed class DartMethodNode : DeclarationNode
     /// <param name="isConstructor">Whether the member constructs its containing type.</param>
     /// <param name="documentation">The optional Dart documentation.</param>
     /// <param name="metadata">Metadata copied into the declaration.</param>
+    /// <param name="initializers">The optional instance initialization expressions.</param>
     public DartMethodNode(
         IdentifierNode name,
         TypeNode? returnType = null,
@@ -67,7 +74,8 @@ public sealed class DartMethodNode : DeclarationNode
         bool isStatic = false,
         bool isConstructor = false,
         CommentNode? documentation = null,
-        IReadOnlyDictionary<string, object>? metadata = null)
+        IReadOnlyDictionary<string, object>? metadata = null,
+        IReadOnlyList<ExpressionNode>? initializers = null)
         : base(name, documentation, attributes: null, metadata)
     {
         ReturnType = returnType;
@@ -76,6 +84,7 @@ public sealed class DartMethodNode : DeclarationNode
         IsAsync = isAsync;
         IsStatic = isStatic;
         IsConstructor = isConstructor;
+        Initializers = initializers?.ToImmutableList() ?? ImmutableList<ExpressionNode>.Empty;
     }
 
     /// <inheritdoc/>
@@ -98,5 +107,6 @@ public sealed class DartMethodNode : DeclarationNode
             IsStatic,
             IsConstructor,
             Documentation != null ? (CommentNode)Documentation.Clone() : null,
-            Metadata.ToImmutableDictionary());
+            Metadata.ToImmutableDictionary(),
+            Initializers.Select(initializer => (ExpressionNode)initializer.Clone()).ToImmutableList());
 }

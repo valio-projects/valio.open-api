@@ -24,6 +24,9 @@
 
     <ItemGroup>
         <Compile Include="../Shared/AllOfModelsContractTests.cs" Link="Fixtures/AllOfModelsContractTests.cs" />
+        <EmbeddedResource Include="Integration/dio_diagnostics_test.dart" LogicalName="ValIO.Dart.Tests.dio_diagnostics_test.dart" />
+        <EmbeddedResource Include="Integration/dio_wire_contract.json" LogicalName="ValIO.Dart.Tests.dio_wire_contract.json" />
+        <EmbeddedResource Include="Integration/dio_wire_test.dart" LogicalName="ValIO.Dart.Tests.dio_wire_test.dart" />
     </ItemGroup>
 
 </Project>

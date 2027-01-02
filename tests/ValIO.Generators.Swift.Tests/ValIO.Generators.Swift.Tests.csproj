@@ -23,6 +23,7 @@
 
 
     <ItemGroup>
+        <None Update="Runtime/DiagnosticContract.swift" CopyToOutputDirectory="PreserveNewest" />
         <Compile Include="../Shared/AllOfModelsContractTests.cs" Link="Fixtures/AllOfModelsContractTests.cs" />
     </ItemGroup>
 

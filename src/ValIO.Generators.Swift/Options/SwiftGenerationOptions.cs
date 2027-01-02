@@ -19,4 +19,8 @@ public sealed class SwiftGenerationOptions
 
     /// <summary>Whether to emit a <c>Package.swift</c> manifest. Disabled by default.</summary>
     public bool GenerateBuildFiles { get; set; } = false;
+
+    /// <summary>Enables the optional diagnostic observer on generated URLSession clients.</summary>
+    /// <value>True to emit per-call transport metadata. Defaults to false.</value>
+    public bool TransportDiagnostics { get; set; }
 }

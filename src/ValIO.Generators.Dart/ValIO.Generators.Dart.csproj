@@ -20,4 +20,8 @@
     <PackageReference Include="Microsoft.OpenApi" />
   </ItemGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="RuntimeSources/dio_diagnostics.dart" LogicalName="ValIO.Dart.dio_diagnostics.dart" />
+  </ItemGroup>
+
 </Project>

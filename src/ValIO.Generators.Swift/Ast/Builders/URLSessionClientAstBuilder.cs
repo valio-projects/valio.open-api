@@ -9,6 +9,7 @@ using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
+using ValIO.Core.IR.Utilities;
 using ValIO.Generators.Swift.Ast.Nodes;
 
 namespace ValIO.Generators.Swift.Ast.Builders;
@@ -17,14 +18,23 @@ namespace ValIO.Generators.Swift.Ast.Builders;
 /// Builds a Swift <c>public final class</c> wrapping URLSession + async/await
 /// for one <see cref="IrClient"/>.
 /// </summary>
+/// <param name="namingConverter">The naming rules used for Swift declarations.</param>
+/// <param name="typeMapper">The mapper for Swift request and response types.</param>
 public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter, SwiftIrTypeMapper typeMapper)
 {
+    /// <summary>Enables per-operation observation of the existing URLSession and Codable calls.</summary>
+    /// <value>True when the module also provides the transport diagnostic runtime.</value>
+    public bool TransportDiagnostics { get; init; }
 
+    /// <summary>Builds a complete Swift client file using the configured runtime options.</summary>
+    /// <param name="client">The contract whose operations belong to this client.</param>
+    /// <returns>The client declaration with its required imports.</returns>
     public SwiftFileNode BuildFile(IrClient client)
     {
         var className = ToClassName(client.Name);
         var importScan = new SwiftTypeImportScanner.Result { };
         importScan.StandardImports.Add("Foundation");
+        importScan.StandardImports.Add("FoundationNetworking");
 
         var storedProps = new List<SwiftPropertyNode>
         {
@@ -49,6 +59,12 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
                 accessModifier: "private",
                 isConstant: true),
         };
+
+        if (TransportDiagnostics)
+        {
+            storedProps.Add(new SwiftPropertyNode(new("onValioDiagnostic"),
+                new NullableTypeNode(Type("ValioDiagnosticObserver")), accessModifier: "private"));
+        }
 
         var members = new List<DeclarationNode>
         {
@@ -77,7 +93,9 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
         return new SwiftFileNode(declarations: [classNode], imports: imports);
     }
 
-    private static SwiftFunctionDeclarationNode BuildInitializer()
+    /// <summary>Creates the client initializer with a default-disabled observer when enabled.</summary>
+    /// <returns>The initializer assigning the client dependencies.</returns>
+    private SwiftFunctionDeclarationNode BuildInitializer()
     {
         var parameters = new List<SwiftParameterNode>
         {
@@ -97,6 +115,10 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
                 new SimpleTypeNode(new IdentifierNode("JSONEncoder"), isPrimitive: true),
                 defaultValue: Call(Ref("JSONEncoder"))),
         };
+
+        if (TransportDiagnostics)
+            parameters.Add(new SwiftParameterNode(new("onValioDiagnostic"),
+                new NullableTypeNode(Type("ValioDiagnosticObserver")), Nil()));
 
         var body = new BlockNode(parameters.Select(parameter =>
             (StatementNode)Assign(Member(Ref("self"), parameter.Name.Name), Ref(parameter.Name.Name))).ToArray());
@@ -134,46 +156,47 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
                 typeMapper.MapType(p.Type)));
         }
 
-        if (op.RequestBody != null)
+        if (op.RequestBody is { } request)
         {
-            SwiftTypeImportScanner.Walk(op.RequestBody.Type, importScan);
-            parameters.Add(new SwiftParameterNode(
-                new IdentifierNode("body"),
-                typeMapper.MapType(op.RequestBody.Type)));
+            parameters.Add(WireParameter("body", request.Type, request.IsRequired, importScan));
         }
 
         foreach (var p in op.QueryParameters)
+            parameters.Add(WireParameter(ParameterName(p), p.Type, p.IsRequired, importScan));
+
+        var headers = new Dictionary<IrParameter, string>();
+        if (op.HeaderParameters.Count > 0)
         {
-            SwiftTypeImportScanner.Walk(p.Type, importScan);
-            var mapped = typeMapper.MapType(p.Type);
-            ExpressionNode? defaultValue = null;
-            if (!p.IsRequired)
+            var used = parameters.Select(parameter => parameter.Name.Name).ToHashSet(StringComparer.Ordinal);
+            used.UnionWith(["request", "url", "components", "queryItems", "session", "baseURL", "encoder", "decoder"]);
+            foreach (var header in op.HeaderParameters)
             {
-                mapped = mapped is NullableTypeNode ? mapped : new NullableTypeNode(mapped);
-                defaultValue = Nil();
+                var name = ParameterName(header);
+                if (!used.Add(name))
+                {
+                    var stem = "header" + namingConverter.ToPascalCase(header.Name);
+                    name = stem;
+                    for (var suffix = 2; !used.Add(name); suffix++)
+                        name = stem + suffix;
+                }
+                headers.Add(header, name);
+                parameters.Add(WireParameter(name, header.Type, header.IsRequired, importScan));
             }
-            parameters.Add(new SwiftParameterNode(
-                new IdentifierNode(SwiftReservedNames.Avoid(namingConverter.ToCamelCase(p.Name))),
-                mapped,
-                defaultValue));
         }
 
-        // Pick first 2xx response as success.
-        var successResponse = op.Responses.FirstOrDefault(r => r.StatusCode.StartsWith("2", StringComparison.Ordinal));
-        TypeNode? returnType = null;
-        bool isVoidReturn = successResponse?.Type == null;
-        bool isBinaryReturn = false;
-        if (successResponse?.Type != null)
+        var successes = op.Responses.Where(r => r.StatusCode.StartsWith('2')).ToArray();
+        var success = successes.FirstOrDefault(HasPayload);
+        TypeNode? payloadType = null;
+        if (success?.Type is { } type)
         {
-            SwiftTypeImportScanner.Walk(successResponse.Type, importScan);
-            returnType = typeMapper.MapType(successResponse.Type);
-            isBinaryReturn = successResponse.Type is IrPrimitiveType
-            {
-                PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File,
-            };
+            SwiftTypeImportScanner.Walk(type, importScan);
+            payloadType = typeMapper.MapType(type);
         }
 
-        var body = BuildMethodBody(op, methodName, returnType, isVoidReturn, isBinaryReturn);
+        var emptyStatus = success is null ? null : EmptyStatusCondition(successes);
+        var returnType = emptyStatus is not null && payloadType is not null and not NullableTypeNode
+            ? new NullableTypeNode(payloadType) : payloadType;
+        var body = BuildMethodBody(op, methodName, headers, success, payloadType, emptyStatus);
 
         return new SwiftFunctionDeclarationNode(
             new IdentifierNode(methodName),
@@ -189,6 +212,52 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
             isInitializer: false);
     }
 
+    /// <summary>Maps a wire input, giving omittable arguments a nil default.</summary>
+    /// <param name="name">The allocated Swift parameter name.</param>
+    /// <param name="type">The declared wire type.</param>
+    /// <param name="required">Whether the argument must be supplied.</param>
+    /// <param name="imports">The imports collected for this client.</param>
+    /// <returns>A parameter with the declared nullability and presence.</returns>
+    private SwiftParameterNode WireParameter(string name, IrType type, bool required, SwiftTypeImportScanner.Result imports)
+    {
+        SwiftTypeImportScanner.Walk(type, imports);
+        var mapped = typeMapper.MapType(type);
+        if (!required && mapped is not NullableTypeNode)
+            mapped = new NullableTypeNode(mapped);
+        return new SwiftParameterNode(new(name), mapped, required ? null : Nil());
+    }
+
+    /// <summary>Identifies typed responses that can carry a payload under HTTP semantics.</summary>
+    /// <param name="response">One successful response declaration.</param>
+    /// <returns>True when a decoder or raw data return is needed.</returns>
+    private static bool HasPayload(IrResponse response) =>
+        response.StatusCode is not ("204" or "205") &&
+        response.Type is not (null or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Void });
+
+    /// <summary>Chooses bodyless successes by status without making the JSON schema nullable.</summary>
+    /// <param name="successes">The successful response declarations, including the optional 2XX range.</param>
+    /// <returns>A test for absent bodies, or null when every success declares a payload.</returns>
+    private static ExpressionNode? EmptyStatusCondition(IEnumerable<IrResponse> successes)
+    {
+        var range = successes.FirstOrDefault(r => r.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
+        var emptyRange = range is not null && !HasPayload(range);
+        var statuses = successes.Where(r => HasPayload(r) == emptyRange && int.TryParse(r.StatusCode, out _))
+            .Select(r => int.Parse(r.StatusCode, System.Globalization.CultureInfo.InvariantCulture)).ToHashSet();
+        if (range is not null && !emptyRange)
+            statuses.UnionWith([204, 205]);
+        if (statuses.Count == 0)
+            return null;
+        var status = Member(Ref("httpResponse"), "statusCode");
+        var codes = statuses.Order().Select(code => (ExpressionNode)new LiteralExpressionNode(code, LiteralKind.Number)).ToArray();
+        if (codes.Length == 1)
+            return new BinaryExpressionNode(status, emptyRange ? BinaryOperator.NotEqual : BinaryOperator.Equal, codes[0]);
+        var match = Call(Member(new SwiftArrayExpressionNode(codes), "contains"), status);
+        return emptyRange ? new UnaryExpressionNode(UnaryOperator.LogicalNot, match) : match;
+    }
+
+    /// <summary>Builds the operation documentation using a method and route fallback.</summary>
+    /// <param name="op">The source operation.</param>
+    /// <returns>The documentation attached to the generated Swift method.</returns>
     private static CommentNode? BuildOperationDocstring(IrOperation op)
     {
         var sb = new StringBuilder();
@@ -198,35 +267,46 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
             if (sb.Length > 0) sb.AppendLine().AppendLine();
             sb.Append(op.Description!.Trim());
         }
-        if (sb.Length == 0) sb.Append($"{op.HttpMethod} {op.Path}");
+        if (sb.Length == 0) sb.Append(op.HttpMethod).Append(' ').Append(op.Path);
         return new CommentNode(sb.ToString(), CommentKind.MultiLine);
     }
 
     /// <summary>Builds URL construction, request execution and typed response decoding.</summary>
     /// <param name="op">The operation and its ordered wire parameters.</param>
     /// <param name="methodName">The emitted method name used in diagnostics.</param>
-    /// <param name="returnType">The mapped response type, when declared.</param>
-    /// <param name="isVoidReturn">Whether the method returns no body.</param>
-    /// <param name="isBinaryReturn">Whether the method returns raw data.</param>
+    /// <param name="headers">The declared headers and their collision-free Swift names.</param>
+    /// <param name="success">The response that supplies the projected payload type.</param>
+    /// <param name="payloadType">The mapped payload type, independent of bodyless statuses.</param>
+    /// <param name="emptyStatus">The condition identifying bodyless alternatives.</param>
     /// <returns>The operation's executable Swift block.</returns>
-    private BlockNode BuildMethodBody(IrOperation op, string methodName, TypeNode? returnType, bool isVoidReturn, bool isBinaryReturn)
+    private BlockNode BuildMethodBody(IrOperation op, string methodName, IReadOnlyDictionary<IrParameter, string> headers,
+        IrResponse? success, TypeNode? payloadType, ExpressionNode? emptyStatus)
     {
         var statements = new List<StatementNode>();
         foreach (var parameter in op.PathParameters)
             AddLengthChecks(statements, parameter, $"{methodName}.path", isOptional: false);
         foreach (var parameter in op.QueryParameters)
             AddLengthChecks(statements, parameter, $"{methodName}.query", isOptional: !parameter.IsRequired);
+        foreach (var (header, name) in headers)
+            AddLengthChecks(statements, header, $"{methodName}.headers", !header.IsRequired, name);
+
+        if (TransportDiagnostics)
+            statements.Add(Observe("serializing"));
 
         var route = OpenApiPathExpressionBuilder.Build(op, parameter => Ref(ParameterName(parameter)));
         var path = route.Parts.ToList();
         if (path.Count > 0 && path[0] is LiteralExpressionNode { Value: string leading })
             path[0] = Text(leading.TrimStart('/'));
 
-        var appendPath = Call(Member(Ref("baseURL"), "appendingPathComponent"), new InterpolatedStringExpressionNode(path));
-        var createUrl = Call(Ref("URLComponents"), Argument("url", appendPath),
+        var substitutions = path.Any(part => part is not LiteralExpressionNode);
+        ExpressionNode url = substitutions ? Ref("baseURL") :
+            Call(Member(Ref("baseURL"), "appendingPathComponent"), new InterpolatedStringExpressionNode(path));
+        var createUrl = Call(Ref("URLComponents"), Argument("url", url),
             Argument("resolvingAgainstBaseURL", new LiteralExpressionNode(false, LiteralKind.Boolean)));
-        statements.Add(Bind("components", createUrl, mutable: op.QueryParameters.Count > 0));
+        statements.Add(Bind("components", createUrl, mutable: substitutions || op.QueryParameters.Count > 0));
         var components = Ref("components");
+        if (substitutions)
+            AddEncodedPath(statements, path, methodName);
         if (op.QueryParameters.Count > 0)
         {
             var queryItems = Ref("queryItems");
@@ -238,7 +318,7 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
                 var item = Call(Ref("URLQueryItem"), Argument("name", Text(parameter.OriginalName)),
                     Argument("value", new InterpolatedStringExpressionNode([value])));
                 var add = new ExpressionStatementNode(Call(Member(queryItems, "append"), item));
-                statements.Add(parameter.IsRequired ? add :
+                statements.Add(parameter.IsRequired && parameter.Type is not IrNullableType ? add :
                     new IfStatementNode(new SwiftOptionalBindingNode(new(name), value), new BlockNode([add])));
             }
 
@@ -252,18 +332,36 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
         statements.Add(Bind("request", Call(Ref("URLRequest"), Argument("url", Ref("url"))), mutable: true));
         statements.Add(Assign(Member(request, "httpMethod"), Text(op.HttpMethod.ToUpperInvariant())));
 
+        foreach (var (header, name) in headers)
+        {
+            var value = Ref(name);
+            var set = new ExpressionStatementNode(Call(Member(request, "setValue"),
+                new InterpolatedStringExpressionNode([value]), Argument("forHTTPHeaderField", Text(header.OriginalName))));
+            statements.Add(header.IsRequired && header.Type is not IrNullableType ? set :
+                new IfStatementNode(new SwiftOptionalBindingNode(new(name), value), new BlockNode([set])));
+        }
+
         if (op.RequestBody is { } body)
         {
-            var contentType = body.IsJson ? "application/json" : "application/octet-stream";
+            var contentType = body.ContentType ?? "application/json";
             var header = Call(Member(request, "setValue"), Text(contentType), Argument("forHTTPHeaderField", Text("Content-Type")));
-            statements.Add(new ExpressionStatementNode(header));
-            var encode = Call(Member(Ref("encoder"), "encode"), Ref("body"));
-            statements.Add(Assign(Member(request, "httpBody"), new SwiftTryExpressionNode(encode)));
+            var encoded = EncodeBody(body);
+            var setBody = new BlockNode([new ExpressionStatementNode(header), Assign(Member(request, "httpBody"), encoded)]);
+            if (body.IsRequired)
+                statements.AddRange(setBody.Statements);
+            else
+                statements.Add(new IfStatementNode(new SwiftOptionalBindingNode(new("body"), Ref("body")), setBody));
         }
+
+        if (TransportDiagnostics)
+            statements.Add(Observe("sending", request, Argument("session", Ref("session"))));
 
         var send = Call(Member(Ref("session"), "data"), Argument("for", request));
         var receive = new SwiftTryExpressionNode(new AwaitExpressionNode(send));
         statements.Add(new SwiftBindingNode([new("data"), new("response")], receive, false, null));
+        if (TransportDiagnostics)
+            statements.Add(Observe("receiving"));
+
         var cast = new CastExpressionNode(Type("HTTPURLResponse"), Ref("response"), useAsOperator: true);
         var httpResponse = new SwiftOptionalBindingNode(new("httpResponse"), cast);
         var status = Member(Ref("httpResponse"), "statusCode");
@@ -271,40 +369,152 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
         var maximum = new BinaryExpressionNode(status, BinaryOperator.LessThan, new LiteralExpressionNode(300, LiteralKind.Number));
         statements.Add(new SwiftGuardNode([httpResponse],
             UrlError("badServerResponse", $"{methodName}.response expected an HTTP response")));
+        var binary = success?.Type is { } payload && IsData(payload);
+        var text = success?.Type is { } valueType && success.ContentTypes.Count > 0 &&
+            IsPlainText(valueType, success.ContentTypes[0]);
+        if (TransportDiagnostics)
+            statements.Add(Observe("received", Ref("httpResponse"),
+                Argument("jsonBody", payloadType is null || binary || text ? Nil() : Ref("data"))));
+
         statements.Add(new SwiftGuardNode([minimum],
             UrlError("badServerResponse", $"{methodName}.response.status expected a final status of at least 200")));
         statements.Add(new SwiftGuardNode([maximum],
             UrlError("badServerResponse", $"{methodName}.response.status expected a success status below 300")));
 
         var data = Ref("data");
-        if (isVoidReturn)
+        if (emptyStatus is not null)
+            statements.Add(new IfStatementNode(emptyStatus, new BlockNode([new ReturnStatementNode(Nil())])));
+
+        if (payloadType is null)
         {
             statements.Add(Assign(Ref("_"), data));
         }
-        else if (isBinaryReturn)
+        else if (binary)
         {
             statements.Add(new ReturnStatementNode(data));
         }
-        else if (returnType is not null)
+        else if (text)
         {
+            if (TransportDiagnostics)
+                statements.Add(Observe("processing"));
+            var decodeText = Call(Ref("String"), Argument("data", data),
+                Argument("encoding", new SwiftImplicitMemberNode(new("utf8"))));
+            statements.Add(new SwiftGuardNode([new SwiftOptionalBindingNode(new("_text"), decodeText)],
+                UrlError("cannotDecodeContentData", $"{methodName}.response.body expected UTF-8 text")));
+            statements.Add(new ReturnStatementNode(Ref("_text")));
+        }
+        else
+        {
+            if (TransportDiagnostics)
+                statements.Add(Observe("decoding"));
+
             var context = Call(Member(Ref("DecodingError"), "Context"), Argument("codingPath", new SwiftArrayExpressionNode([])),
                 Argument("debugDescription", Text($"{methodName}.response.body expected non-empty JSON")));
             var failure = new ThrowStatementNode(Call(Member(Ref("DecodingError"), "dataCorrupted"), context));
             statements.Add(new SwiftGuardNode([new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(data, "isEmpty"))],
                 new BlockNode([failure])));
-            var decode = Call(Member(Ref("decoder"), "decode"), new SwiftMetatypeExpressionNode(returnType), Argument("from", data));
+            var decode = Call(Member(Ref("decoder"), "decode"), new SwiftMetatypeExpressionNode(payloadType), Argument("from", data));
             statements.Add(new ReturnStatementNode(new SwiftTryExpressionNode(decode)));
         }
 
-        return new BlockNode(statements);
+        var block = new BlockNode(statements);
+        if (!TransportDiagnostics)
+            return block;
+
+        var pathEnd = op.Path.AsSpan().IndexOfAny('?', '#');
+        var call = Bind("_valioCall", Call(Ref("ValioURLSessionCall"),
+            Argument("operationId", Text(op.OriginalMethodName)),
+            Argument("method", Text(op.HttpMethod.ToUpperInvariant())),
+            Argument("path", Text(pathEnd < 0 ? op.Path : op.Path[..pathEnd])),
+            Argument("observer", Member(Ref("self"), "onValioDiagnostic"))), mutable: false);
+        var observeFailure = new CatchClauseNode(new BlockNode([
+            Observe("failed", Ref("error")),
+            new ThrowStatementNode(Ref("error")),
+        ]), exceptionVariable: new("error"));
+        return new BlockNode([call, new TryCatchStatementNode(block, [observeFailure])]);
     }
+
+    /// <summary>Encodes each path argument exactly once while preserving route separators and the base URL prefix.</summary>
+    /// <param name="statements">The operation body after creating URLComponents.</param>
+    /// <param name="path">The route's literal text and parameter references.</param>
+    /// <param name="methodName">The emitted method name used in failure messages.</param>
+    private static void AddEncodedPath(List<StatementNode> statements, IReadOnlyList<ExpressionNode> path, string methodName)
+    {
+        var target = Member(Ref("components"), "percentEncodedPath", optional: true);
+        var bindings = new List<ExpressionNode> { new SwiftOptionalBindingNode(new("_basePath"), target) };
+        var encoded = new List<ExpressionNode> { Ref("_pathPrefix") };
+        var unreserved = Call(Ref("CharacterSet"),
+            Argument("charactersIn", Text("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")));
+        foreach (var part in path)
+        {
+            if (part is LiteralExpressionNode { Value: string literal } &&
+                literal.All(c => char.IsAsciiLetterOrDigit(c) || c is '/' or '-' or '_' or '.' or '~'))
+            {
+                encoded.Add(part);
+                continue;
+            }
+
+            var name = "_path" + bindings.Count;
+            ExpressionNode allowed = part is LiteralExpressionNode ? new SwiftImplicitMemberNode(new("urlPathAllowed")) : unreserved;
+            var value = new InterpolatedStringExpressionNode([part]);
+            var escape = Call(Member(value, "addingPercentEncoding"), Argument("withAllowedCharacters", allowed));
+            bindings.Add(new SwiftOptionalBindingNode(new(name), escape));
+            encoded.Add(Ref(name));
+        }
+
+        statements.Add(new SwiftGuardNode(bindings, UrlError("badURL", $"{methodName}.request could not encode the path")));
+        var prefix = Ref("_basePath");
+        var separator = Text("/");
+        statements.Add(Bind("_pathPrefix", new ConditionalExpressionNode(Call(Member(prefix, "hasSuffix"), separator),
+            prefix, new BinaryExpressionNode(prefix, BinaryOperator.Add, separator)), mutable: false));
+        statements.Add(Assign(target, new InterpolatedStringExpressionNode(encoded)));
+    }
+
+    /// <summary>Recognizes scalar data values, including optional and nullable binary declarations.</summary>
+    /// <param name="type">The body type.</param>
+    /// <returns>True if the generated value is Swift Data.</returns>
+    private static bool IsData(IrType type) => IrTypeQueries.UnwrapNullableOptional(type) is IrPrimitiveType
+    {
+        PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File,
+    };
+
+    /// <summary>Distinguishes unquoted UTF-8 text from a JSON string literal.</summary>
+    /// <param name="type">The body type.</param>
+    /// <param name="media">The declared media type with optional parameters.</param>
+    /// <returns>True for a plain text string representation.</returns>
+    private static bool IsPlainText(IrType type, string? media) =>
+        media?.Split(';', 2)[0].Trim().Equals("text/plain", StringComparison.OrdinalIgnoreCase) == true &&
+        IrTypeQueries.UnwrapNullableOptional(type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String };
+
+    /// <summary>Passes raw bytes through and reserves JSON encoding for structured values.</summary>
+    /// <param name="body">The selected request representation.</param>
+    /// <returns>The Swift expression producing URLRequest body data.</returns>
+    private static ExpressionNode EncodeBody(IrRequestBody body)
+    {
+        var value = Ref("body");
+        if (!body.IsJson && IsData(body.Type))
+            return value;
+        if (IsPlainText(body.Type, body.ContentType))
+            return Call(Member(value, "data", optional: body.IsRequired && body.Type is IrNullableType),
+                Argument("using", new SwiftImplicitMemberNode(new("utf8"))));
+        return new SwiftTryExpressionNode(Call(Member(Ref("encoder"), "encode"), value));
+    }
+
+    /// <summary>Invokes a diagnostic hook on the operation-local observer state.</summary>
+    /// <param name="name">The hook for the current transport boundary.</param>
+    /// <param name="arguments">The native values available at this boundary.</param>
+    /// <returns>A call statement that leaves the native workflow intact.</returns>
+    private static ExpressionStatementNode Observe(string name, params ExpressionNode[] arguments) =>
+        new(Call(Member(Ref("_valioCall"), name), arguments));
 
     /// <summary>Checks each declared string length bound using Unicode code points.</summary>
     /// <param name="statements">The operation body before constructing its URL.</param>
-    /// <param name="parameter">The constrained path or query argument.</param>
+    /// <param name="parameter">The constrained path, query, or header argument.</param>
     /// <param name="location">The method and parameter location.</param>
     /// <param name="isOptional">Whether omission of the argument is permitted.</param>
-    private void AddLengthChecks(List<StatementNode> statements, IrParameter parameter, string location, bool isOptional)
+    /// <param name="allocatedName">The header name allocated to avoid collisions, if applicable.</param>
+    private void AddLengthChecks(List<StatementNode> statements, IrParameter parameter, string location, bool isOptional,
+        string? allocatedName = null)
     {
         if (parameter.Constraints is not { } constraints)
             return;
@@ -313,7 +523,7 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
         if (inner is not SimpleTypeNode { Name.Name: "String" })
             return;
 
-        var name = ParameterName(parameter);
+        var name = allocatedName ?? ParameterName(parameter);
         var length = Member(Member(Ref(name), "unicodeScalars"), "count");
         var path = $"{location}.{parameter.OriginalName}";
         var checks = new List<StatementNode>();
@@ -406,6 +616,9 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
     /// <returns>The type reference.</returns>
     private static SimpleTypeNode Type(string name) => new(new(name));
 
+    /// <summary>Converts a client name into its public Swift API class name.</summary>
+    /// <param name="clientName">The client name from the contract.</param>
+    /// <returns>The PascalCase name with an API suffix.</returns>
     private string ToClassName(string clientName)
     {
         var pascal = namingConverter.ToPascalCase(clientName);

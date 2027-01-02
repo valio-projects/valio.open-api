@@ -52,8 +52,11 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitSwiftImport(SwiftImportNode node) =>
-        $"import {node.ModuleName}";
+        node.ModuleName == "FoundationNetworking"
+            ? "#if canImport(FoundationNetworking)\nimport FoundationNetworking\n#endif"
+            : $"import {node.ModuleName}";
 
     public override string VisitSwiftAttribute(SwiftAttributeNode node) =>
         node.Arguments.Count == 0
@@ -522,15 +525,16 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         // Swift has no exact equivalent — emit a defer-block stand-in.
         $"defer {{ {Visit(node.Resource)} }}\n{Visit(node.Body)}";
 
+    /// <inheritdoc/>
     public override string VisitTryCatchStatement(TryCatchStatementNode node)
     {
         var sb = new StringBuilder();
         sb.AppendLine("do {");
-        sb.AppendLine(Visit(node.TryBlock));
+        sb.AppendLine(IndentLines(Visit(node.TryBlock), 1));
         sb.Append("}");
         foreach (var c in node.CatchClauses)
         {
-            sb.AppendLine(" " + Visit(c));
+            sb.Append(" " + Visit(c));
         }
         if (node.FinallyBlock != null)
         {
@@ -539,10 +543,11 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitCatchClause(CatchClauseNode node)
     {
         var exVar = node.ExceptionVariable?.Name ?? "error";
-        return $"catch let {exVar} {{\n{Visit(node.Body)}\n}}";
+        return $"catch let {exVar} {{\n{IndentLines(Visit(node.Body), 1)}\n}}";
     }
 
     public override string VisitTypeDeclaration(TypeDeclarationNode node) =>

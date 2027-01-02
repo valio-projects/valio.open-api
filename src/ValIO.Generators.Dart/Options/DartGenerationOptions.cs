@@ -10,4 +10,8 @@ public sealed class DartGenerationOptions
 
     /// <summary>How to map IR <c>Any</c> to a Dart type. Defaults to <c>dynamic</c>.</summary>
     public string AnyMapping { get; set; } = DartOptionIds.AnyMapping.Dynamic;
+
+    /// <summary>Gets or sets whether to emit opt-in Dio call diagnostics.</summary>
+    /// <value>Whether services expose the diagnostic observer and its runtime.</value>
+    public bool TransportDiagnostics { get; set; }
 }

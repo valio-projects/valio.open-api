@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <Compile Remove="UePlugin/**/*.cs" />
+    <EmbeddedResource Include="RuntimeSources/ValioTransportDiagnostics.swift" LogicalName="ValIO.Swift.ValioTransportDiagnostics.swift" />
     <ProjectReference Include="..\ValIO.Core\ValIO.Core.csproj" />
   </ItemGroup>
 

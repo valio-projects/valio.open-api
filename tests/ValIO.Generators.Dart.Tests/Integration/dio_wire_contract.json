@@ -1,0 +1,47 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Dart wire contract", "version": "1" },
+  "paths": {
+    "/raw": {
+      "get": { "tags": ["Review"], "operationId": "raw", "responses": {
+        "200": { "description": "Bytes", "content": { "application/octet-stream": {} } }
+      } }
+    },
+    "/raw-string": {
+      "get": { "tags": ["Review"], "operationId": "rawString", "responses": {
+        "200": { "description": "Bytes", "content": { "application/octet-stream": { "schema": { "type": "string" } } } }
+      } }
+    },
+    "/text": {
+      "get": { "tags": ["Review"], "operationId": "plain", "responses": {
+        "200": { "description": "Text", "content": { "text/plain": {} } }
+      } }
+    },
+    "/binary": {
+      "post": { "tags": ["Review"], "operationId": "writeData", "requestBody": {
+        "required": true, "content": { "application/octet-stream": {} }
+      }, "responses": { "204": { "description": "No content" } } }
+    },
+    "/write-text": {
+      "post": { "tags": ["Review"], "operationId": "writeText", "requestBody": {
+        "required": true, "content": { "text/plain; charset=utf-8": { "schema": { "type": "string" } } }
+      }, "responses": { "204": { "description": "No content" } } }
+    },
+    "/maybe": {
+      "get": { "tags": ["Review"], "operationId": "maybe", "responses": {
+        "204": { "description": "No content" },
+        "200": { "description": "Integer", "content": { "application/json": { "schema": { "type": "integer" } } } },
+        "205": { "description": "Reset content" },
+        "202": { "description": "Accepted without content" }
+      } }
+    },
+    "/parameter/{key}": {
+      "get": { "tags": ["Review"], "operationId": "echoParameter", "parameters": [
+        { "in": "path", "name": "key", "required": true, "schema": { "type": "string" } },
+        { "in": "header", "name": "X-Request-ID", "required": true, "schema": { "type": "string" } },
+        { "in": "header", "name": "X-Optional", "schema": { "type": "string" } },
+        { "in": "query", "name": "q", "schema": { "type": "string" } }
+      ], "responses": { "204": { "description": "No content" } } }
+    }
+  }
+}

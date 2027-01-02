@@ -8,6 +8,7 @@ namespace ValIO.Generators.Dart.Options;
 /// </summary>
 public sealed class DartOptionsDescriptor : IGeneratorOptionsDescriptor
 {
+    /// <inheritdoc/>
     public object? ParseOptions(Dictionary<string, JsonElement> rawOptions, out IReadOnlyList<string> errors)
     {
         var errorList = new List<string>();
@@ -25,6 +26,14 @@ public sealed class DartOptionsDescriptor : IGeneratorOptionsDescriptor
             var normalized = NormalizeAnyMapping(any.GetString(), errorList);
             if (normalized != null)
                 opts.AnyMapping = normalized;
+        }
+
+        if (rawOptions.TryGetValue("transportDiagnostics", out var diagnostics))
+        {
+            if (diagnostics.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                opts.TransportDiagnostics = diagnostics.GetBoolean();
+            else
+                errorList.Add("transportDiagnostics must be a boolean");
         }
 
         errors = errorList.AsReadOnly();
@@ -51,10 +60,12 @@ public sealed class DartOptionsDescriptor : IGeneratorOptionsDescriptor
         return errors.AsReadOnly();
     }
 
+    /// <inheritdoc/>
     public IReadOnlyList<OptionDescription> GetOptionDescriptions() =>
     [
         new("packageName", "Top-level Dart package name", "generated", false),
         new("anyMapping", "How to map IR Any: dynamic (default), object, or string", "dynamic", false),
+        new("transportDiagnostics", "Emit a Dio call observer with safe transport metadata", "false", false, OptionKind.Bool),
     ];
 
     private static string? NormalizeAnyMapping(string? value, List<string> errors)

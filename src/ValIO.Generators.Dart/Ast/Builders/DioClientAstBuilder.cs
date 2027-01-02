@@ -1,3 +1,4 @@
+using System.Globalization;
 using ValIO.Core.Ast.Builders;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
@@ -6,7 +7,9 @@ using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
+using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
+using ValIO.Core.IR.Utilities;
 using ValIO.Generators.Dart.Ast.Nodes;
 
 namespace ValIO.Generators.Dart.Ast.Builders;
@@ -29,53 +32,52 @@ public sealed class DioClientAstBuilder
     /// <summary>Builds the service and imports for the models used by its operations.</summary>
     /// <param name="client">The source operation group.</param>
     /// <param name="context">The original model and enum names in the document.</param>
-    public DartFileNode BuildFile(IrClient client, IrDocumentContext context)
+    /// <param name="diagnostics">Whether to generate the Dio diagnostic observer.</param>
+    /// <returns>The service source declaration and its imports.</returns>
+    public DartFileNode BuildFile(IrClient client, IrDocumentContext context, bool diagnostics = false)
     {
         var serviceName = _namingConverter.ToPascalCase(client.Name) + "Service";
-        var dioField = new DartFieldNode(
-            new IdentifierNode("_dio"),
-            new SimpleTypeNode(new IdentifierNode("Dio")),
-            isNullable: false,
-            isFinal: true);
+        var fields = new List<DartFieldNode> { new(new("_dio"), Type("Dio"), isFinal: true) };
+        var ctorParameters = new List<DartParameterNode>
+        {
+            new(new("_dio"), Type("Dio"), isRequired: true, isNamed: false, isFieldFormal: true),
+        };
+        var initializers = new List<ExpressionNode>();
+        var imports = new List<DartImportNode> { new("package:dio/dio.dart") };
+        if (diagnostics)
+        {
+            var observer = new NullableTypeNode(Type("_valioDiagnostics.ValioDiagnosticObserver"));
+            fields.Add(new DartFieldNode(new("_onValioDiagnostic"), observer, isFinal: true));
+            ctorParameters.Add(new DartParameterNode(new("onValioDiagnostic"), observer, isRequired: false, isNamed: true));
+            initializers.Add(new BinaryExpressionNode(Ref("_onValioDiagnostic"), BinaryOperator.Assign, Ref("onValioDiagnostic")));
+            imports.Add(new DartImportNode("../runtime/dio_diagnostics.dart", "_valioDiagnostics"));
+        }
 
-        var ctor = new DartMethodNode(
-            new IdentifierNode(serviceName),
-            returnType: null,
-            parameters: new[]
-            {
-                new DartParameterNode(
-                    new IdentifierNode("_dio"),
-                    new SimpleTypeNode(new IdentifierNode("Dio")),
-                    isRequired: true,
-                    isNamed: false,
-                    isFieldFormal: true),
-            },
-            isAsync: false,
-            isStatic: false,
-            isConstructor: true);
+        var ctor = new DartMethodNode(new(serviceName), parameters: ctorParameters,
+            isConstructor: true, initializers: initializers);
 
         var methods = new List<DartMethodNode> { ctor };
         foreach (var op in client.Operations)
-            methods.Add(BuildMethod(op));
+            methods.Add(BuildMethod(op, diagnostics));
 
         var cls = new DartClassDeclarationNode(
             new IdentifierNode(serviceName),
-            fields: new[] { dioField },
+            fields: fields,
             methods: methods);
 
         var types = client.Operations.SelectMany(operation => operation.PathParameters.Concat(operation.QueryParameters)
             .Concat(operation.HeaderParameters).Select(parameter => parameter.Type)
-            .Concat(operation.Responses.Select(response => response.Type).OfType<IrType>())
-            .Concat(operation.RequestBody is { } request ? [request.Type] : []));
-        IReadOnlyList<DartImportNode> imports =
-            [new("package:dio/dio.dart"), .. DartImports.Build(context, _namingConverter, types, "../models/")];
+            .Concat(operation.Responses.Select(ResponseBodyType).OfType<IrType>())
+            .Concat(operation.RequestBody is { } request ? [RequestBodyType(request)] : []));
+        imports.AddRange(DartImports.Build(context, _namingConverter, types, "../models/"));
         return new DartFileNode(declarations: new[] { cls }, imports: imports);
     }
 
     /// <summary>Builds a typed Dart operation declaration and its executable body.</summary>
     /// <param name="operation">The contract to lower.</param>
+    /// <param name="diagnostics">Whether to observe the operation's transport stages.</param>
     /// <returns>The generated service method.</returns>
-    private DartMethodNode BuildMethod(IrOperation operation)
+    private DartMethodNode BuildMethod(IrOperation operation, bool diagnostics)
     {
         var methodName = _namingConverter.ToCamelCase(operation.MethodName);
         var safeMethodName = DartReservedNames.Avoid(methodName);
@@ -87,20 +89,25 @@ public sealed class DioClientAstBuilder
             parameters.Add(Param(p));
         foreach (var p in operation.HeaderParameters)
             parameters.Add(Param(p));
-        if (operation.RequestBody != null)
+        if (operation.RequestBody is { } request)
         {
             parameters.Add(new DartParameterNode(
                 new IdentifierNode("body"),
-                BuildParameterType(operation.RequestBody.Type, operation.RequestBody.IsRequired),
-                isRequired: operation.RequestBody.IsRequired,
+                BuildParameterType(RequestBodyType(request), request.IsRequired),
+                isRequired: request.IsRequired,
                 isNamed: true));
         }
 
-        var success = operation.Responses.FirstOrDefault(response => response.Type is not null &&
-            response.StatusCode.StartsWith("2", StringComparison.Ordinal));
-        var payloadType = success?.Type is { } type ? _typeMapper.MapType(type) : null;
-        var returnType = new GenericTypeNode(new("Future"), [payloadType ?? Type("void")]);
-        var body = BuildBody(operation, payloadType, safeMethodName);
+        var successes = operation.Responses.Where(response => response.StatusCode.StartsWith('2')).ToArray();
+        var success = successes.Select(response => (Response: response, Body: ResponseBodyType(response)))
+            .FirstOrDefault(candidate => candidate.Body is not null);
+        var payloadType = success.Body is { } type ? _typeMapper.MapType(type) : null;
+        var bodylessStatuses = successes.Where(IsBodylessResponse)
+            .Select(response => ParseStatus(response.StatusCode)).OfType<int>().Distinct().ToArray();
+        var result = payloadType is null ? Type("void") : bodylessStatuses.Length > 0 && payloadType is not NullableTypeNode
+            ? new NullableTypeNode(payloadType) : payloadType;
+        var returnType = new GenericTypeNode(new("Future"), [result]);
+        var body = BuildBody(operation, payloadType, ResponseMode(success.Response), bodylessStatuses, safeMethodName, diagnostics);
 
         return new DartMethodNode(
             new IdentifierNode(safeMethodName),
@@ -132,59 +139,233 @@ public sealed class DioClientAstBuilder
         return required || type is NullableTypeNode ? type : new NullableTypeNode(type);
     }
 
+    /// <summary>Identifies exact HTTP status codes used by the generated response branches.</summary>
+    /// <param name="status">The response key from the OpenAPI contract.</param>
+    /// <returns>The concrete status, or null for a response range.</returns>
+    private static int? ParseStatus(string status) =>
+        int.TryParse(status, NumberStyles.None, CultureInfo.InvariantCulture, out var value) ? value : null;
+
+    /// <summary>Recognizes explicit no-content responses independent of their order.</summary>
+    /// <param name="response">The response declaration.</param>
+    /// <returns>Whether the HTTP status or contract excludes a body.</returns>
+    private static bool IsBodylessResponse(IrResponse response) => response.StatusCode is "204" or "205" ||
+        (response.ContentTypes.Count == 0 && response.MediaTypes.Count == 0 &&
+            response.Type is null or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Void });
+
+    /// <summary>Gets the primary declared representation without changing media selection order.</summary>
+    /// <param name="response">The response whose primary media type is needed.</param>
+    /// <returns>The declared primary media type, if it exists.</returns>
+    private static string? PrimaryMedia(IrResponse response) =>
+        response.MediaTypes.Count > 0 ? response.MediaTypes[0].Name
+            : response.ContentTypes.Count > 0 ? response.ContentTypes[0] : null;
+
+    /// <summary>Compares a full media declaration to an unparameterized media type.</summary>
+    /// <param name="declared">The media declaration, possibly with parameters.</param>
+    /// <param name="media">The media token to match.</param>
+    /// <returns>Whether the declaration uses that media type.</returns>
+    private static bool IsMedia(string? declared, string media) =>
+        string.Equals(declared?.Split(';', 2)[0].Trim(), media, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Falls back to the wire type of standard raw representations when the IR lacks a schema.</summary>
+    /// <param name="type">The existing IR type, if declared.</param>
+    /// <param name="media">The primary media declaration.</param>
+    /// <returns>The inferred raw type or the original type.</returns>
+    private static IrType? MediaBodyType(IrType? type, string? media)
+    {
+        if (IsMedia(media, "application/octet-stream"))
+            return AsOctetStream(type);
+        return type ?? (IsMedia(media, "text/plain") ? new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String } : null);
+    }
+
+    /// <summary>Represents unformatted octet streams as bytes while preserving nullable and optional wrappers.</summary>
+    /// <param name="type">The type provided for the octet stream.</param>
+    /// <returns>The binary wire type or an explicit non-default declaration.</returns>
+    private static IrType AsOctetStream(IrType? type) => type switch
+    {
+        null => new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Binary },
+        IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String, Format: null or "" } text =>
+            new IrPrimitiveType(text) { PrimitiveKind = IrPrimitiveKind.Binary },
+        IrNullableType nullable => new IrNullableType(nullable) { InnerType = AsOctetStream(nullable.InnerType) },
+        IrOptionalType optional => new IrOptionalType(optional) { InnerType = AsOctetStream(optional.InnerType) },
+        _ => type,
+    };
+
+    /// <summary>Gets the payload type for a request using its declared media representation.</summary>
+    /// <param name="body">The request body contract.</param>
+    /// <returns>The requested wire value type.</returns>
+    private static IrType RequestBodyType(IrRequestBody body) => MediaBodyType(body.Type, body.ContentType) ?? body.Type;
+
+    /// <summary>Gets the response payload type except for declared bodyless responses.</summary>
+    /// <param name="response">The response declaration.</param>
+    /// <returns>The payload wire type or null for a bodyless response.</returns>
+    private static IrType? ResponseBodyType(IrResponse response) => IsBodylessResponse(response)
+        ? null : MediaBodyType(response.Type, PrimaryMedia(response));
+
+    /// <summary>Chooses Dio's decoder for the primary raw response representation.</summary>
+    /// <param name="response">The selected payload response.</param>
+    /// <returns>The Dio response mode, or null to preserve the injected client's defaults.</returns>
+    private static string? ResponseMode(IrResponse? response)
+    {
+        if (response is null || ResponseBodyType(response) is not { } body)
+            return null;
+        var media = PrimaryMedia(response);
+        if (IrTypeQueries.UnwrapNullableOptional(body) is not IrPrimitiveType primitive)
+            return null;
+        return primitive.PrimitiveKind switch
+        {
+            IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File when
+                IsMedia(media, "application/octet-stream") || media is null => "bytes",
+            IrPrimitiveKind.String when IsMedia(media, "text/plain") => "plain",
+            _ => null,
+        };
+    }
+
     /// <summary>Builds the Dio invocation and its result handling from the operation.</summary>
     /// <param name="operation">The HTTP operation.</param>
     /// <param name="payloadType">The expected Dio data type, if a response body is declared.</param>
+    /// <param name="responseMode">The native Dio decoder for the selected response, if required.</param>
+    /// <param name="bodylessStatuses">The declared concrete statuses that return before payload validation.</param>
     /// <param name="methodName">The emitted method name used in diagnostics.</param>
+    /// <param name="diagnostics">Whether to observe diagnostic stages around the Dio invocation.</param>
     /// <returns>The typed method body.</returns>
-    private BlockNode BuildBody(IrOperation operation, TypeNode? payloadType, string methodName)
+    private BlockNode BuildBody(IrOperation operation, TypeNode? payloadType, string? responseMode,
+        IReadOnlyList<int> bodylessStatuses, string methodName, bool diagnostics)
     {
         var statements = new List<StatementNode>();
         foreach (var parameter in operation.PathParameters)
             AddLengthChecks(statements, parameter, $"{methodName}.path");
         foreach (var parameter in operation.QueryParameters)
             AddLengthChecks(statements, parameter, $"{methodName}.query");
-        var arguments = new List<ExpressionNode> { OpenApiPathExpressionBuilder.Build(operation, parameter => Ref(ParameterName(parameter))) };
+        if (diagnostics)
+            statements.Add(Observe("serializing"));
+
+        var arguments = new List<ExpressionNode> { OpenApiPathExpressionBuilder.Build(operation, EncodePathParameter) };
         var method = operation.HttpMethod.ToLowerInvariant();
 
         var member = method;
         var acceptsBody = method is "post" or "put" or "patch";
+        var optionArguments = new List<ExpressionNode>();
         if (!acceptsBody && method is not ("get" or "delete" or "head"))
         {
             member = "request";
             acceptsBody = method != "options";
-            var options = new CallExpressionNode(Ref("Options"),
-                [new DartNamedArgumentNode(new("method"), Text(operation.HttpMethod.ToUpperInvariant()))]);
-            arguments.Add(new DartNamedArgumentNode(new("options"), options));
+            optionArguments.Add(Named("method", Text(operation.HttpMethod.ToUpperInvariant())));
         }
-        if (acceptsBody && operation.RequestBody is not null)
-            arguments.Add(new DartNamedArgumentNode(new("data"), Ref("body")));
+        if (responseMode is not null)
+            optionArguments.Add(Named("responseType", new MemberAccessExpressionNode(Ref("ResponseType"), new(responseMode))));
+        if (operation.HeaderParameters.Count > 0)
+        {
+            optionArguments.Add(Named("headers", WireParameters(operation.HeaderParameters)));
+            optionArguments.Add(Named("preserveHeaderCase", new LiteralExpressionNode(true, LiteralKind.Boolean)));
+        }
+        if (acceptsBody && operation.RequestBody is { } request)
+        {
+            arguments.Add(Named("data", Ref("body")));
+            var contentType = request.ContentType;
+            if (contentType is not null && (IsMedia(contentType, "application/octet-stream") || IsMedia(contentType, "text/plain")))
+                optionArguments.Add(Named("contentType", Text(contentType)));
+        }
+
+        ExpressionNode? options = optionArguments.Count == 0 ? null : new CallExpressionNode(Ref("Options"), optionArguments);
+        if (diagnostics)
+            options = options is null ? DiagnosticCall("options", Ref("_dio")) : DiagnosticCall("options", Ref("_dio"), options);
+        if (options is not null)
+            arguments.Add(Named("options", options));
 
         if (operation.QueryParameters.Count > 0)
-        {
-            var entries = operation.QueryParameters.Select(parameter =>
-                ((ExpressionNode)Text(parameter.OriginalName), (ExpressionNode)Ref(ParameterName(parameter)))).ToArray();
-            var query = new DartMapLiteralNode(Type("String"), Type("dynamic"), entries);
-            statements.Add(new VariableDeclarationStatementNode(new("query"), initializer: query));
-            arguments.Add(new DartNamedArgumentNode(new("queryParameters"), Ref("query")));
-        }
+            arguments.Add(Named("queryParameters", WireParameters(operation.QueryParameters)));
 
         var target = new MemberAccessExpressionNode(Ref("_dio"), new(member));
         var awaitResponse = new AwaitExpressionNode(new CallExpressionNode(target, arguments, genericTypeArgument: Type("dynamic")));
-        if (payloadType is null or SimpleTypeNode { Name.Name: "void" })
-        {
-            statements.Add(new ExpressionStatementNode(awaitResponse));
-        }
+        var hasPayload = payloadType is not (null or SimpleTypeNode { Name.Name: "void" });
+        var responseName = diagnostics ? "_valioResponse" : "response";
+        if (hasPayload || diagnostics)
+            statements.Add(new VariableDeclarationStatementNode(new(responseName), initializer: awaitResponse));
         else
+            statements.Add(new ExpressionStatementNode(awaitResponse));
+
+        if (diagnostics)
+            statements.Add(Observe("complete", Ref(responseName)));
+
+        if (hasPayload)
         {
-            statements.Add(new VariableDeclarationStatementNode(new("response"), initializer: awaitResponse));
-            var data = new MemberAccessExpressionNode(Ref("response"), new("data"));
-            AddResponseChecks(statements, data, payloadType, $"{methodName}.response.body");
+            foreach (var statusCode in bodylessStatuses)
+            {
+                var status = new MemberAccessExpressionNode(Ref(responseName), new("statusCode"));
+                var matches = new BinaryExpressionNode(status, BinaryOperator.Equal, new LiteralExpressionNode(statusCode, LiteralKind.Number));
+                statements.Add(new IfStatementNode(matches, new BlockNode([new ReturnStatementNode(new LiteralExpressionNode(null, LiteralKind.Null))])));
+            }
+
+            ExpressionNode data = new MemberAccessExpressionNode(Ref(responseName), new("data"));
+            if (diagnostics)
+            {
+                statements.Add(new VariableDeclarationStatementNode(new("_valioData"), initializer: data));
+                statements.Add(Observe("validating"));
+                data = Ref("_valioData");
+            }
+            AddResponseChecks(statements, data, payloadType!, $"{methodName}.response.body");
             statements.Add(new ReturnStatementNode(data));
         }
 
-        return new BlockNode(statements);
+        var body = new BlockNode(statements);
+        if (!diagnostics)
+            return body;
+
+        var call = new CallExpressionNode(new MemberAccessExpressionNode(Ref("_valioDiagnostics"), new("ValioDioCall")),
+            [Text(operation.OriginalMethodName), Text(operation.HttpMethod.ToUpperInvariant()), Text(operation.Path), Ref("_onValioDiagnostic")]);
+        var failure = new BlockNode([Observe("failure", Ref("_valioCause")), new ThrowStatementNode()]);
+        return new BlockNode([
+            new VariableDeclarationStatementNode(new("_valioCall"), initializer: call),
+            new TryCatchStatementNode(body, [new CatchClauseNode(failure, exceptionVariable: new("_valioCause"))],
+                finallyBlock: new BlockNode([Observe("finish")]))
+        ]);
     }
+
+    /// <summary>Creates a native request parameter map, omitting unset optional values.</summary>
+    /// <param name="parameters">The path-independent query or header parameters.</param>
+    /// <returns>The map with original wire names and generated parameter references.</returns>
+    private DartMapLiteralNode WireParameters(IEnumerable<IrParameter> parameters)
+    {
+        var entries = new List<(ExpressionNode Key, ExpressionNode Value, ExpressionNode? Condition)>();
+        foreach (var parameter in parameters)
+        {
+            var value = Ref(ParameterName(parameter));
+            var condition = parameter.IsRequired ? null : new BinaryExpressionNode(value, BinaryOperator.NotEqual,
+                new LiteralExpressionNode(null, LiteralKind.Null));
+            entries.Add((Text(parameter.OriginalName), value, condition));
+        }
+        return new DartMapLiteralNode(Type("String"), Type("dynamic"), entries);
+    }
+
+    /// <summary>Encodes one path argument without escaping separators in the route template.</summary>
+    /// <param name="parameter">The source parameter substituted for one placeholder.</param>
+    /// <returns>A call encoding the string form as one URI component.</returns>
+    private CallExpressionNode EncodePathParameter(IrParameter parameter)
+    {
+        var argument = Ref(ParameterName(parameter));
+        var text = new CallExpressionNode(new MemberAccessExpressionNode(argument, new("toString")));
+        return new CallExpressionNode(new MemberAccessExpressionNode(Ref("Uri"), new("encodeComponent")), [text]);
+    }
+
+    /// <summary>Associates an argument with a named Dart parameter.</summary>
+    /// <param name="name">The declared parameter name.</param>
+    /// <param name="value">The value to pass to that parameter.</param>
+    /// <returns>The named argument expression.</returns>
+    private static DartNamedArgumentNode Named(string name, ExpressionNode value) => new(new(name), value);
+
+    /// <summary>Creates a structured call into the per-operation diagnostics runtime.</summary>
+    /// <param name="method">The runtime method to invoke.</param>
+    /// <param name="arguments">The diagnostic method arguments.</param>
+    /// <returns>The call expression.</returns>
+    private static CallExpressionNode DiagnosticCall(string method, params ExpressionNode[] arguments) =>
+        new(new MemberAccessExpressionNode(Ref("_valioCall"), new(method)), arguments);
+
+    /// <summary>Records a phase transition or receives metadata at that boundary.</summary>
+    /// <param name="method">The diagnostic runtime method.</param>
+    /// <param name="arguments">The data needed to perform the transition.</param>
+    /// <returns>A standalone diagnostic call statement.</returns>
+    private static ExpressionStatementNode Observe(string method, params ExpressionNode[] arguments) =>
+        new(DiagnosticCall(method, arguments));
 
     /// <summary>Checks each declared string length bound using Unicode code points.</summary>
     /// <param name="statements">The operation body before the request is sent.</param>

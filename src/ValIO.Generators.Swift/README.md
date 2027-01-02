@@ -8,3 +8,28 @@ client for iOS/macOS.
 
 Layout: `*GeneratorPlugin.cs`, `Steps/`, `Ast/`, `Options/`.
 See the [Developer Guide](../../docs/DEVELOPER_GUIDE.md).
+
+Each path argument is encoded as a single segment. The client preserves the base URL prefix and
+declared header names, and omits optional query parameters, headers and bodies when nil.
+It sends and receives binary payloads as raw bytes and plain strings as UTF-8 text. When a
+typed success has a declared bodyless alternative, that status returns nil while the typed
+status still uses the original payload schema.
+
+## URLSession diagnostics
+
+Set `transportDiagnostics` to `true` to generate `ValioTransportDiagnostics.swift` and the optional
+`onValioDiagnostic` initializer argument. The default is `false`.
+
+```swift
+let api = EntriesApi(baseURL: baseURL, onValioDiagnostic: { event in
+    print(event.operationId, event.stage, event.code)
+})
+```
+
+Observers can run concurrently across calls. They receive the operation, method, path template,
+stage, code and available HTTP status, validated correlation IDs and retry delay. A configured
+observer also checks the top-level JSON envelope for missing IDs on typed JSON operations.
+The client preserves URLSession and Codable results and errors. Keep native errors out of telemetry
+because they may contain the URL or payload.
+
+Set `VALIO_SWIFTC` to the Swift compiler path to run the optional in-process URLProtocol integration test.

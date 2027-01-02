@@ -182,6 +182,8 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
         }
 
         sb.Append(RenderParameterList(node.Parameters));
+        if (node.Initializers.Count > 0)
+            sb.Append(" : ").Append(string.Join(", ", node.Initializers.Select(Visit)));
 
         if (node.IsAsync) sb.Append(" async");
 
@@ -294,6 +296,20 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
         (node.ElseBlock is null ? "" : $" else {VisitBlock(node.ElseBlock)}");
 
     /// <inheritdoc/>
+    public override string VisitTryCatchStatement(TryCatchStatementNode node) =>
+        $"try {VisitBlock(node.TryBlock)}" + string.Concat(node.CatchClauses.Select(clause => " " + VisitCatchClause(clause))) +
+        (node.FinallyBlock is null ? "" : $" finally {VisitBlock(node.FinallyBlock)}");
+
+    /// <inheritdoc/>
+    public override string VisitCatchClause(CatchClauseNode node)
+    {
+        var type = node.ExceptionType is null ? "" : $"on {RenderType(node.ExceptionType)} ";
+        var variable = node.ExceptionVariable is not null ? $"catch ({node.ExceptionVariable.Name}) "
+            : node.ExceptionType is null ? "catch (_) " : "";
+        return type + variable + VisitBlock(node.Body);
+    }
+
+    /// <inheritdoc/>
     public override string VisitThrowStatement(ThrowStatementNode node) =>
         node.Expression is null ? "rethrow;" : $"throw {Visit(node.Expression)};";
 
@@ -303,6 +319,7 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
     {
         var op = node.Operator switch
         {
+            BinaryOperator.Assign => "=",
             BinaryOperator.Equal => "==",
             BinaryOperator.NotEqual => "!=",
             BinaryOperator.LessThan => "<",
@@ -322,7 +339,8 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
     /// <inheritdoc/>
     public override string VisitDartMapLiteral(DartMapLiteralNode node)
     {
-        var entries = string.Join(", ", node.Entries.Select(entry => $"{Visit(entry.Key)}: {Visit(entry.Value)}"));
+        var entries = string.Join(", ", node.Elements.Select(entry =>
+            (entry.Condition is null ? "" : $"if ({Visit(entry.Condition)}) ") + $"{Visit(entry.Key)}: {Visit(entry.Value)}"));
         return $"<{RenderType(node.KeyType)}, {RenderType(node.ValueType)}>{{{entries}}}";
     }
 
