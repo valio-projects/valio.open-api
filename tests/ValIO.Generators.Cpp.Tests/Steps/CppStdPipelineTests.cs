@@ -169,6 +169,8 @@ public class CppStdPipelineTests
         files["Clients/StoreClient.h"].Should().Contain("class StoreClient final");
     }
 
+    /// <summary>Checks path expansion, stable wire names and the const implementation of generated operations.</summary>
+    /// <returns>The asynchronous generation and source assertion operation.</returns>
     [Test]
     public async Task StdClient_Implementation_HasNamedLocals_WireQueryName_AndConstDefinitions()
     {
@@ -183,7 +185,7 @@ public class CppStdPipelineTests
 
         // Именованные локали — безусловный стиль тел (требование W5).
         impl.Should().Contain("std::string path = std::string(GetOrderByIdPath);");
-        impl.Should().Contain("ValIO::ReplacePathParameter(path, \"{orderId}\", ValIO::UrlEncode(std::to_string(OrderId)));");
+        impl.Should().Contain("ValIO::ReplacePathParameter(path, \"{orderId}\", ValIO::EncodePathParameter(\"orderId\", OrderId, ValIO::PathStyle::Simple, false));");
         impl.Should().Contain("ValIO::Request httpRequest;");
         impl.Should().Contain("const ValIO::Expected<ValIO::Response, ValIO::Error> sendResult = _http->Send(httpRequest, cancellationToken);");
         impl.Should().Contain("const ValIO::Response& response = sendResult.value();");

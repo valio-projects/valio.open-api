@@ -301,6 +301,11 @@ inline int RunHttpRuntimeTests()
     const auto pathResponse = raw.Send(pathRequest);
     check(pathResponse && pathResponse->Body == "/paths/segment%20with%2Bcomma%2Cand%2Fencoded",
           "request paths retain their existing encoding while preencoded route values are not encoded twice");
+    pathRequest.Syntax = ValIO::PathSyntax::OpenApi;
+    pathRequest.Path = "/paths/name%2Cvalue,second/;id=%3B;id=%23";
+    const auto expandedResponse = raw.Send(pathRequest);
+    check(expandedResponse && expandedResponse->Body == pathRequest.Path,
+          "expanded OpenAPI paths preserve structural separators independently of escaped argument data");
     ValIO::Request quick;
     quick.Path = "/quick";
     ValIO::CancellationSource preCancelled;

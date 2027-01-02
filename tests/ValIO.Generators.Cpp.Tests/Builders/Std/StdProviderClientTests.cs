@@ -75,7 +75,8 @@ public sealed class StdProviderClientTests
             declaration.Should().Contain("ValIO::Date When");
             declaration.Should().Contain("std::optional<ValIO::Time> At = std::nullopt");
         }
-        source.Should().Contain("ValIO::UrlEncode(ValIO::ToWireText(Id, ValIO::JsonStringFormat::Uuid))");
+        source.Should().Contain("ValIO::EncodePathParameter(\"id\", Id, ValIO::PathStyle::Simple, false, [](const auto& value)");
+        source.Should().Contain("return ValIO::ToWireText(value, ValIO::JsonStringFormat::Uuid);");
         source.Should().Contain("httpRequest.AddQuery(\"date\", When, [](const auto& value)");
         source.Should().Contain("return ValIO::ToWireText(value, ValIO::JsonStringFormat::Date);");
         source.Should().Contain("httpRequest.AddQuery(\"time\", At, [](const auto& value)");
@@ -98,7 +99,7 @@ public sealed class StdProviderClientTests
             declaration.Should().Contain("std::string Id");
             declaration.Should().Contain("std::string When");
         }
-        source.Should().Contain("ValIO::UrlEncode(Id)");
+        source.Should().Contain("ValIO::EncodePathParameter(\"id\", Id, ValIO::PathStyle::Simple, false)");
         source.Should().Contain("httpRequest.AddQuery(\"date\", When);");
     }
 

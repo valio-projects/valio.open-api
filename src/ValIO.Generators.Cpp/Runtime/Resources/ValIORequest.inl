@@ -141,6 +141,40 @@ template <class T> const T& RequireParameterValue(const std::string_view name, c
     if (!value) throw std::invalid_argument("Required HTTP parameter '" + std::string(name) + "' cannot encode an explicit null");
     return *value;
 }
+
+/// @brief Serializes a required path argument before expanding its placeholders.
+/// @tparam T Scalar or vector of scalar values.
+/// @tparam Formatter A wire formatter for one present value, including native dates and UUIDs.
+/// @param name Original name, used as the key in matrix style.
+/// @param value One parameter, possibly a list. A present empty list has no values to join.
+/// @param style Separators for this parameter only.
+/// @param explode Whether label or matrix separators repeat for each element.
+/// @param formatter Provider-specific codec or the built-in scalar formatter.
+/// @return Encoded parameter value with structural delimiters intact.
+/// @throws std::invalid_argument If a parameter or an element cannot be expressed as a wire value.
+template <class T, class Formatter = RequestDetail::DefaultFormatter>
+std::string EncodePathParameter(const std::string_view name, const T& value, const PathStyle style,
+                                const bool explode, Formatter formatter = {}) {
+    const auto values = RequestDetail::CollectParameterValues(value, formatter);
+    if (!values) throw std::invalid_argument("Required path parameter is absent");
+    std::string prefix;
+    switch (style) {
+        case PathStyle::Simple: break;
+        case PathStyle::Label: prefix = "."; break;
+        case PathStyle::Matrix: prefix = ";" + UrlEncode(std::string(name)) + "="; break;
+        default: throw std::invalid_argument("Unsupported path style");
+    }
+    const std::string separator = explode && style != PathStyle::Simple ? prefix : ",";
+    std::string encoded = prefix;
+    bool first = true;
+    for (const auto& element : *values) {
+        if (!first) encoded += separator;
+        first = false;
+        encoded += UrlEncode(element);
+    }
+    return encoded;
+}
+
 template <class T> void Request::AddQuery(std::string name, const T& value) {
     AddQuery(std::move(name), value, RequestDetail::DefaultFormatter{}, CollectionEncoding::Repeated);
 }

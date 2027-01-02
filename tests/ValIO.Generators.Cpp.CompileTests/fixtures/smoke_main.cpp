@@ -122,6 +122,17 @@ int main()
         }
         res.set_content(valid ? "true" : "false", "application/json");
     });
+    std::atomic<int> pathCalls{0};
+    server.Get(R"(/store/wire/.*)", [&](const httplib::Request& request, httplib::Response& response) {
+        ++pathCalls;
+        const std::string items = "x%2Fy,%3F%23%25,%2C,%7Blabels%7D,%C3%A9";
+        const std::string expected = "/store/wire/id%2F%252E/" + items + "/.0.2/;modes=placed;modes=approved/" + items;
+        response.set_content(request.target == expected ? "true" : "false", "application/json");
+    });
+    server.Get(R"(/store/null/(\d+))", [](const httplib::Request& request, httplib::Response& response) {
+        if (request.matches[1] == "0") response.status = 204;
+        else response.set_content("null", "application/json");
+    });
     server.Get("/store/order/42", [](const httplib::Request&, httplib::Response& res) {
         res.status = 200;
         res.set_content(kCanaryBody, "application/json");
@@ -250,6 +261,21 @@ int main()
     Check(!redirect300 && redirect300.error().StatusCode == 300, "300 is outside the successful HTTP range");
     Check(!error500 && error500.error().What == ValIO::Error::Code::Status
         && error500.error().Body == "not-json error body", "non2xx preserves raw error payload before decoding");
+    const std::vector<std::string> items{"x/y", "?#%", ",", "{labels}", "\xC3\xA9"};
+    const std::vector<std::int32_t> labels{0, 2};
+    const std::vector<Petstore::OrderStatus> modes{Petstore::OrderStatus::Placed, Petstore::OrderStatus::Approved};
+    const auto wirePath = VALIO_CALL(CheckPath, "id/", "%2E", items, labels, modes);
+    Check(wirePath && *wirePath, "path arrays preserve item bytes and structural delimiters on the wire");
+    const auto refusedPath = VALIO_CALL(CheckPath, ".", ".", items, labels, modes);
+    Check(!refusedPath && refusedPath.error().What == ValIO::Error::Code::Serialization && pathCalls.load() == 1,
+        "an assembled dot segment is rejected before the second HTTP request");
+    const auto invalidNull = VALIO_CALL(ReadRequiredBoolean, 1);
+    Check(!invalidNull && invalidNull.error().What == ValIO::Error::Code::Parse && invalidNull.error().Body == "null",
+        "declaring a bodyless status does not make the 200 payload nullable");
+    const auto presentNull = VALIO_CALL(ReadNullableBoolean, 1);
+    Check(presentNull && presentNull->has_value() && !(**presentNull).has_value(), "JSON null is a present nullable response");
+    const auto noPayload = VALIO_CALL(ReadNullableBoolean, 0);
+    Check(noPayload && !noPayload->has_value(), "204 is an absent outer optional even for nullable payloads");
     const auto exactOverride = VALIO_CALL(GetRangeOverride, 200);
     const auto emptyRange = VALIO_CALL(GetRangeOverride, 299);
     Check(exactOverride.has_value() && exactOverride->has_value() && **exactOverride,

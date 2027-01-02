@@ -204,6 +204,18 @@ targets when the parent project already defines them; otherwise they discover in
 
 ## Contract semantics and validation
 
+Generated standalone methods encode each path value before joining flat arrays.
+Simple, label and matrix routes keep structural delimiters separate from data,
+including commas, semicolons, percent escapes and repeated placeholders.
+Generated routes with parameters use `ValIO::PathSyntax::OpenApi`. A manually
+constructed `ValIO::Request` defaults to `PathSyntax::Literal` and keeps the
+original escaping behavior. Set `Syntax` to `OpenApi` only for an already expanded path.
+
+When a success alternative has no payload, the outer `std::optional` represents
+body presence. A declared `204` yields `std::nullopt`. A `200` carrying JSON `null`
+must pass the payload schema: a required integer fails decoding, while a nullable
+integer yields a present outer value with an empty inner optional.
+
 Required nullable properties retain their required JSON key. Optional nullable properties use
 `std::optional<std::optional<T>>` to distinguish a missing key, explicit null, and a value.
 Deserialization resets absent optional fields when reading into an existing object. Empty models

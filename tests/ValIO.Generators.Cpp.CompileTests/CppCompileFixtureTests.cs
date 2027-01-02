@@ -276,6 +276,33 @@ public class CppCompileFixtureTests
                                 new IrResponse { StatusCode = "200", Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Boolean } }],
                         },
                         Operation("HEAD", "/store/order/{orderId}", "HeadOrder"),
+                        new IrOperation
+                        {
+                            MethodName = "CheckPath", HttpMethod = "GET",
+                            Path = "/store/wire/{part}{suffix}/{items}/{labels}/{modes}/{items}",
+                            PathParameters =
+                            [
+                                new IrParameter { Name = "Part", OriginalName = "part", IsRequired = true, Type = stringType },
+                                new IrParameter { Name = "Suffix", OriginalName = "suffix", IsRequired = true, Type = stringType },
+                                new IrParameter { Name = "Items", OriginalName = "items", IsRequired = true,
+                                    Type = new IrArrayType { ElementType = stringType }, Style = IrParameterStyle.Simple },
+                                new IrParameter { Name = "Labels", OriginalName = "labels", IsRequired = true,
+                                    Type = integerArray, Style = IrParameterStyle.Label, Explode = true },
+                                new IrParameter { Name = "Modes", OriginalName = "modes", IsRequired = true,
+                                    Type = statusArray, Style = IrParameterStyle.Matrix, Explode = true },
+                            ],
+                            QueryParameters = [], HeaderParameters = [],
+                            Responses = [new IrResponse { StatusCode = "200", Type = booleanType }],
+                        },
+                        new IrOperation(Operation("GET", "/store/null/{orderId}", "ReadRequiredBoolean"))
+                        {
+                            Responses = [new IrResponse { StatusCode = "200", Type = booleanType }, new IrResponse { StatusCode = "204" }],
+                        },
+                        new IrOperation(Operation("GET", "/store/null/{orderId}", "ReadNullableBoolean"))
+                        {
+                            Responses = [new IrResponse { StatusCode = "200", Type = new IrNullableType { InnerType = booleanType } },
+                                new IrResponse { StatusCode = "204" }],
+                        },
                         scalar,
                         browse,
                         UploadOperation("POST"), UploadOperation("PUT"), UploadOperation("PATCH"),

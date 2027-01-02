@@ -188,6 +188,27 @@ bool HasLineBreakOrNull(const std::string& value) {
     return value.find_first_of("\r\n") != std::string::npos || value.find('\0') != std::string::npos;
 }
 
+// Leaf values and request targets have different escaping boundaries. The target
+// already contains encoded leaves, route separators and potentially a query prefix.
+std::string EncodeBytes(const std::string_view value, const std::string_view delimiters) {
+    static const char* const HexDigits = "0123456789ABCDEF";
+    std::string encoded;
+    encoded.reserve(value.size() * 3);
+    for (const char character : value) {
+        const auto byte = static_cast<unsigned char>(character);
+        const bool unreserved = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9')
+            || byte == '-' || byte == '_' || byte == '.' || byte == '~';
+        if (unreserved || delimiters.find(character) != std::string_view::npos) {
+            encoded += character;
+        } else {
+            encoded += '%';
+            encoded += HexDigits[byte >> 4];
+            encoded += HexDigits[byte & 0x0F];
+        }
+    }
+    return encoded;
+}
+
 std::string AppendQuery(const std::string& path, const std::vector<QueryParameter>& query) {
     std::string target = path;
     bool hasQuery = target.find('?') != std::string::npos;
@@ -484,7 +505,12 @@ struct HttpClient::Impl {
 #if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
             if (diagnostics) diagnostics->Serializing();
 #endif
-            wire.path = AppendQuery(httplib::detail::encode_url(path), request.Query);
+            // Escaping the entire route as a single value would turn array commas and matrix
+            // semicolons into data. Preserve their structural form and existing percent escapes.
+            const auto target = request.Syntax == PathSyntax::OpenApi
+                ? httplib::detail::encode_url(BasePath) + EncodeBytes(request.Path, "/%:;,@!=&$()*?[]")
+                : httplib::detail::encode_url(path);
+            wire.path = AppendQuery(target, request.Query);
             wire.body = request.Body;
             std::string contentType = request.ContentType;
             const bool multipart = request.ContentType == "multipart/form-data" || !request.FileParts.empty();
@@ -654,22 +680,26 @@ void Request::AddFilePart(std::string fieldName, std::string fileName, const std
 }
 
 std::string UrlEncode(const std::string& value) {
-    static const char* const HexDigits = "0123456789ABCDEF";
-    std::string encoded;
-    encoded.reserve(value.size() * 3);
-    for (const char character : value) {
-        const auto byte = static_cast<unsigned char>(character);
-        const bool unreserved = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9')
-            || byte == '-' || byte == '_' || byte == '.' || byte == '~';
-        if (unreserved) {
-            encoded += character;
-        } else {
-            encoded += '%';
-            encoded += HexDigits[byte >> 4];
-            encoded += HexDigits[byte & 0x0F];
+    return EncodeBytes(value, {});
+}
+
+void CheckPathSegments(std::string_view path) {
+    // Check fully assembled segments, including adjacent substitutions. A dot within
+    // a name or an encoded slash is data. User-supplied percent signs are already encoded.
+    while (!path.empty()) {
+        const auto end = path.find('/');
+        auto segment = path.substr(0, end);
+        unsigned dots = 0;
+        while (!segment.empty() && dots < 2) {
+            if (segment.front() == '.') segment.remove_prefix(1);
+            else if (segment.substr(0, 3) == "%2e" || segment.substr(0, 3) == "%2E") segment.remove_prefix(3);
+            else break;
+            ++dots;
         }
+        if (dots != 0 && segment.empty()) throw std::invalid_argument("A route cannot contain a dot segment");
+        if (end == std::string_view::npos) break;
+        path.remove_prefix(end + 1);
     }
-    return encoded;
 }
 
 void ReplacePathParameter(std::string& path, const std::string_view placeholder, const std::string& encodedValue) {

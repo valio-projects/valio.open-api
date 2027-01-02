@@ -26,6 +26,19 @@ enum class HttpVerb {
     Options, ///< Retrieves communication options.
 };
 
+/// @brief Distinguishes caller-owned paths from expanded OpenAPI routes.
+enum class PathSyntax {
+    Literal, ///< Preserve raw Request behavior, including escaping commas and semicolons.
+    OpenApi, ///< Keep separators between already encoded values on generated routes.
+};
+
+/// @brief Separators used by OpenAPI scalar and flat-array route parameters.
+enum class PathStyle {
+    Simple, ///< No prefix. Elements are comma separated.
+    Label,  ///< Dot prefix. Exploded elements use dots.
+    Matrix, ///< Semicolon and name prefix. Exploded elements repeat that prefix.
+};
+
 /// @brief Supported encodings for a flat HTTP parameter collection.
 enum class CollectionEncoding {
     Repeated,       ///< Repeats the parameter name once per element, matching form/explode query defaults.
@@ -59,6 +72,7 @@ struct Request {
     std::string ContentType; ///< Request body media type.
     std::vector<FilePart> FileParts; ///< Owned multipart file parts.
     std::vector<std::pair<std::string, std::string>> FormFields; ///< Unencoded form field names and values.
+    PathSyntax Syntax = PathSyntax::Literal; ///< Interpretation of path delimiters during dispatch.
 
     /// @brief Appends an owned textual parameter value.
     /// @param name Original wire name.
@@ -283,6 +297,11 @@ struct HttpConfig {
 /// @param value Unencoded bytes.
 /// @return Percent-encoded bytes suitable for insertion into a URL.
 std::string UrlEncode(const std::string& value);
+
+/// @brief Rejects a route whose final substitutions produced a relative dot segment.
+/// @param path Encoded path after every parameter has been substituted.
+/// @throws std::invalid_argument If the route would change under dot-segment normalization.
+void CheckPathSegments(std::string_view path);
 
 /// @brief Replaces every occurrence of one validated route placeholder.
 /// @param path The route being expanded.

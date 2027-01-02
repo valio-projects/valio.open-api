@@ -133,9 +133,40 @@ public sealed class StdContractRegressionTests
         };
 
         var source = RenderClient(operation, CppApiStyle.Sync).Source;
-        source.Should().Contain("ValIO::ReplacePathParameter(path, \"{second-wire}\", ValIO::UrlEncode(std::to_string(Second)));");
-        source.Should().Contain("ValIO::ReplacePathParameter(path, \"{first-wire}\", ValIO::UrlEncode(std::to_string(First)));");
+        source.Should().Contain("ValIO::ReplacePathParameter(path, \"{second-wire}\", ValIO::EncodePathParameter(\"second-wire\", Second, ValIO::PathStyle::Simple, false));");
+        source.Should().Contain("ValIO::ReplacePathParameter(path, \"{first-wire}\", ValIO::EncodePathParameter(\"first-wire\", First, ValIO::PathStyle::Simple, false));");
         source.Split("ReplacePathParameter(path, \"{second-wire}\"", StringSplitOptions.None).Should().HaveCount(2);
+    }
+
+    /// <summary>Ensures malformed path contracts do not produce invalid or silently flattened C++.</summary>
+    /// <param name="scenario">The unsupported encoding in a single otherwise valid operation.</param>
+    [TestCase("object")]
+    [TestCase("nested")]
+    [TestCase("style")]
+    [TestCase("optional")]
+    public void PathRejectsUnsupportedEncodings(string scenario)
+    {
+        var text = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
+        IrType type = scenario switch
+        {
+            "object" => new IrModelReference { ModelName = "Filter" },
+            "nested" => new IrArrayType { ElementType = new IrArrayType { ElementType = text } },
+            _ => text,
+        };
+        var operation = new IrOperation
+        {
+            MethodName = "Visit", HttpMethod = "GET", Path = "/{parts}",
+            PathParameters =
+            [
+                new IrParameter { Name = "Parts", OriginalName = "parts", Type = type, IsRequired = scenario != "optional",
+                    Style = scenario == "style" ? IrParameterStyle.DeepObject : IrParameterStyle.Simple },
+            ],
+            QueryParameters = [], HeaderParameters = [], Responses = [],
+        };
+
+        var generate = () => RenderClient(operation, CppApiStyle.Sync);
+
+        generate.Should().Throw<NotSupportedException>().WithMessage("*path parameter 'parts'*");
     }
 
     /// <summary>Checks async-only clients retain a private implementation and own async transport state.</summary>
@@ -235,7 +266,7 @@ public sealed class StdContractRegressionTests
         var result = RenderClient(operation, CppApiStyle.Both);
         result.Header.Should().Contain("ValIO::Expected<std::optional<Value>, ValIO::Error>");
         result.Source.Should().Contain("return std::optional<Value>();");
-        result.Source.Should().Contain("return ValIO::Parse<std::optional<Value>>(response.Body, ValIO::JsonStringFormat::Plain);");
+        result.Source.Should().Contain("return ValIO::ParsePresent<std::optional<Value>>(response.Body, ValIO::JsonStringFormat::Plain);");
         result.Source.Should().Contain("response.StatusCode < 200 || response.StatusCode >= 300");
     }
 
@@ -260,7 +291,7 @@ public sealed class StdContractRegressionTests
         var result = RenderClient(operation, CppApiStyle.Sync);
         result.Header.Should().Contain("ValIO::Expected<std::optional<bool>, ValIO::Error>");
         result.Source.Should().Contain("response.StatusCode != 200");
-        result.Source.Should().Contain("return ValIO::Parse<std::optional<bool>>(response.Body, ValIO::JsonStringFormat::Plain);");
+        result.Source.Should().Contain("return ValIO::ParsePresent<std::optional<bool>>(response.Body, ValIO::JsonStringFormat::Plain);");
     }
 
     /// <summary>Checks unsupported heterogeneous successes cannot silently adopt the first declared schema.</summary>

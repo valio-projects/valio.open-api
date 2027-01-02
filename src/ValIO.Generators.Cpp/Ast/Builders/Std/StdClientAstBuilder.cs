@@ -503,7 +503,7 @@ public sealed class StdClientAstBuilder : AstBuilderBase
     {
         var statements = new List<StatementNode>();
 
-        // 1. path — литерал + UrlEncode(path-параметры)
+        // Expand the literal route once per distinct wire parameter before attempting transport.
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("path"),
             new SimpleTypeNode(new IdentifierNode("std::string")),
@@ -529,7 +529,14 @@ public sealed class StdClientAstBuilder : AstBuilderBase
             StdExpressions.Ident("path"),
             isAssignment: true)));
 
-        // 5. query/header параметры (wire-имена — OriginalName)
+        if (operation.PathParameters.Count != 0)
+            statements.Add(new ExpressionStatementNode(new BinaryExpressionNode(
+                new MemberAccessExpressionNode(StdExpressions.Ident("httpRequest"), new IdentifierNode("Syntax")),
+                BinaryOperator.Assign,
+                StdExpressions.Scope("ValIO", "PathSyntax", "OpenApi"),
+                isAssignment: true)));
+
+        // Preserve the wire names of query parameters and headers.
         foreach (var parameter in operation.QueryParameters)
             AppendParameterCall(statements, parameter, "AddQuery");
         foreach (var parameter in operation.HeaderParameters)
@@ -613,7 +620,7 @@ public sealed class StdClientAstBuilder : AstBuilderBase
         statements.Add(responsePlan.ResultType is null
             ? new ReturnStatementNode(new CppListInitializationNode([]))
             : new ReturnStatementNode(new CallExpressionNode(
-                StdExpressions.Scope("ValIO", diagnostics ? "ParseWithDiagnostics" : "Parse"),
+                StdExpressions.Scope("ValIO", responsePlan.AllowsNoContent ? "ParsePresent" : diagnostics ? "ParseWithDiagnostics" : "Parse"),
                 [new MemberAccessExpressionNode(StdExpressions.Ident("response"), new IdentifierNode("Body")),
                  StdJsonWireFormat.BuildArgument(responsePlan.PayloadType!), .. DiagnosticArgument(diagnostics)],
                 genericTypeArgument: valueType)));
@@ -625,6 +632,7 @@ public sealed class StdClientAstBuilder : AstBuilderBase
     /// <param name="statements">The operation statements being constructed.</param>
     /// <param name="operation">The operation containing the path template.</param>
     /// <exception cref="InvalidOperationException">A placeholder is malformed or has no declared parameter.</exception>
+    /// <exception cref="NotSupportedException">The parameter shape has no supported path representation.</exception>
     private void AppendPathParameters(List<StatementNode> statements, IrOperation operation)
     {
         var template = operation.Path;
@@ -642,12 +650,52 @@ public sealed class StdClientAstBuilder : AstBuilderBase
             template = template[(placeholderEnd + 1)..];
             if (!substituted.Add(placeholder))
                 continue;
-            var encoded = new CallExpressionNode(
-                StdExpressions.Scope("ValIO", "UrlEncode"),
-                [_typeMapper.BuildParameterText(parameter.Type, StdExpressions.Ident(_naming.PropertyName(parameter.Name)))]);
             statements.Add(new ExpressionStatementNode(new CallExpressionNode(StdExpressions.Scope("ValIO", "ReplacePathParameter"),
-                [StdExpressions.Ident("path"), new LiteralExpressionNode("{" + placeholder + "}", LiteralKind.String), encoded])));
+                [StdExpressions.Ident("path"), new LiteralExpressionNode("{" + placeholder + "}", LiteralKind.String),
+                 BuildPathValue(parameter)])));
         }
+
+        if (substituted.Count > 0)
+            statements.Add(new ExpressionStatementNode(new CallExpressionNode(StdExpressions.Scope("ValIO", "CheckPathSegments"),
+                [StdExpressions.Ident("path")])));
+    }
+
+    /// <summary>Builds a typed formatter call for a scalar or flat collection at a route placeholder.</summary>
+    /// <param name="parameter">The path parameter with its original wire name, style and explode flag.</param>
+    /// <returns>A call that percent-encodes each leaf before inserting structural separators.</returns>
+    /// <exception cref="NotSupportedException">The route uses an optional argument, object, nested list or incompatible style.</exception>
+    private ExpressionNode BuildPathValue(IrParameter parameter)
+    {
+        if (!parameter.IsRequired)
+            throw new NotSupportedException($"C++ path parameter '{parameter.OriginalName}' must be required.");
+
+        var style = parameter.Style ?? IrParameterStyle.Simple;
+        if (style is not (IrParameterStyle.Simple or IrParameterStyle.Label or IrParameterStyle.Matrix))
+            throw new NotSupportedException($"C++ path parameter '{parameter.OriginalName}' has unsupported style '{style}'.");
+
+        var type = IrTypeQueries.UnwrapNullableOptional(parameter.Type);
+        var leaf = type is IrArrayType array ? IrTypeQueries.UnwrapNullableOptional(array.ElementType) : type;
+        var supported = leaf switch
+        {
+            IrPrimitiveType primitive => primitive.PrimitiveKind is IrPrimitiveKind.String or IrPrimitiveKind.Integer
+                or IrPrimitiveKind.Long or IrPrimitiveKind.Number or IrPrimitiveKind.Boolean or IrPrimitiveKind.Date
+                or IrPrimitiveKind.DateTime or IrPrimitiveKind.Time or IrPrimitiveKind.Uuid,
+            IrModelReference reference => EnumNames.Contains(reference.ModelName),
+            _ => false,
+        };
+        if (!supported)
+            throw new NotSupportedException($"C++ path parameter '{parameter.OriginalName}' requires a scalar, enum or flat array of such values.");
+
+        var arguments = new List<ExpressionNode>
+        {
+            new LiteralExpressionNode(parameter.OriginalName, LiteralKind.String),
+            StdExpressions.Ident(_naming.PropertyName(parameter.Name)),
+            StdExpressions.Scope("ValIO", "PathStyle", style.ToString()),
+            new LiteralExpressionNode(parameter.Explode == true ? "true" : "false", LiteralKind.Boolean),
+        };
+        if (BuildParameterFormatter(leaf) is { } formatter)
+            arguments.Add(formatter);
+        return new CallExpressionNode(StdExpressions.Scope("ValIO", "EncodePathParameter"), arguments);
     }
 
     /// <summary>Builds no-content status dispatch with exact response declarations taking precedence over ranges.</summary>

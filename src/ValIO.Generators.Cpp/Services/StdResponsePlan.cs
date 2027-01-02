@@ -49,7 +49,7 @@ internal sealed class StdResponsePlan : IEquatable<StdResponsePlan>
         {
             PayloadType = payload,
             AllowsNoContent = payload is not null && responses.Any(response => IsBodyless(response)
-                || string.Equals(response.StatusCode, "2XX", StringComparison.Ordinal)),
+                || response.StatusCode is "2XX" or "default"),
             Responses = responses,
         };
     }
