@@ -194,9 +194,12 @@ export class ValioSignalRDiagnostics {
                 await runInOperation(event, () => handler.apply(connection, args));
                 this.observer.end(event, "event_handled");
             } catch (cause) {
-                const error = cause instanceof ValioSignalRInvalidEventError
-                    ? this.observer.error({ ...event, stage: "event-validation" }, "invalid_event", cause)
-                    : this.observer.error(event, "handler_failed", cause);
+                // Decoders can reject after the event span has started. Keep its original stage and
+                // link to the precise validation failure without reporting the same rejection twice.
+                const failure = cause instanceof ValioSignalRInvalidEventError
+                    ? this.observer.error(this.observer.begin("event-validation", member), "invalid_event", cause)
+                    : cause;
+                const error = this.observer.error(event, "handler_failed", failure);
                 if (this.options.eventFailure !== "report") throw error;
             }
         };
@@ -224,6 +227,13 @@ export class ValioSignalRDiagnostics {
                 throw this.observer.error(removal, "unsubscription_failed", cause, patch);
             }
         };
+        // A custom subscriber may deliver a cached value synchronously before returning its disposer.
+        // Disposal during that callback cannot see this registration in the set yet.
+        if (this.disposing) {
+            try { unsubscribe(); }
+            finally { this.observer.end(timing, "cancelled", {}, { cause: undefined }); }
+            return unsubscribe;
+        }
         this.subscriptions.add(unsubscribe);
         this.observer.end(timing, "subscribed", { subscriptions: this.subscriptions.size });
         return unsubscribe;

@@ -79,7 +79,8 @@ public sealed class SignalRTelemetryRuntimeTests
               startSpan(name, options) {
                 const id = spans.length + 1;
                 const span = {
-                  name, options, ended: 0,
+                  name, options, ended: 0, events: [],
+                  addEvent(name, labels) { this.events.push({ name, labels }); },
                   spanContext: () => ({ traceId: "a".repeat(32), spanId: String(id).repeat(16), traceFlags: id === 1 ? 3 : 0 }),
                   setAttributes(labels) { this.labels = labels; },
                   setStatus(status) { this.status = status; },
@@ -147,6 +148,28 @@ public sealed class SignalRTelemetryRuntimeTests
               assert.deepEqual(logs.map(e => e.sequence), [1, 2, 3, 4, 5]);
               assert.equal(logs[2].operationSequence, 1);
               assert.equal(logs[2].status, 503);
+
+              const { ValioSignalRDiagnostics } = require(path.join(root, "runtime/signalr-diagnostics.js"));
+              let interrupt, restore;
+              const lifecycle = new ValioSignalRDiagnostics("Support", { telemetry });
+              lifecycle.bind({ state: "Connected", onreconnecting(fn) { interrupt = fn; }, onreconnected(fn) { restore = fn; } });
+              interrupt(Object.assign(new Error(secret), { statusCode: 503 }));
+              restore(secret);
+              const recovered = spans.at(-1);
+              assert.equal(recovered.name, "signalr.connection");
+              assert.equal(recovered.events.length, 1);
+              assert.equal(recovered.events[0].name, "reconnecting");
+              assert.equal(recovered.events[0].labels["http.response.status_code"], 503);
+              assert.equal(recovered.events[0].labels["valio.signalr.cause.code"], "connection_lost");
+              assert.equal(recovered.labels["valio.signalr.code"], "reconnected");
+              assert.equal(recovered.labels["http.response.status_code"], undefined);
+              assert.equal(recovered.status, undefined);
+              assert.equal(recovered.ended, 1);
+              assert.equal(lifecycle.getSnapshot().failures, 0);
+              assert.equal(logs.at(-2).status, 503);
+              assert.equal(logs.at(-1).operationSequence, logs.at(-2).operationSequence);
+              assert.doesNotMatch(JSON.stringify([counts, durations]), /attempt|sequence|status/i);
+              lifecycle.dispose();
               assert.ok(!JSON.stringify([spans, counts, durations, logs]).includes(secret));
               console.log("trace and metrics passed");
             })().catch(error => { console.error(error); process.exitCode = 1; });

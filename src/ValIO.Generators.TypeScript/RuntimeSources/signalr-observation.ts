@@ -55,6 +55,8 @@ interface ValioSignalRPosition {
 export interface ValioSignalRSpan {
     run<T>(action: () => T): T;
     traceparent?(): string | undefined;
+    /** Records a nonterminal milestone, such as a transport interruption followed by successful recovery. */
+    addEvent?(event: ValioSignalRDiagnostic): void;
     end(event: ValioSignalRDiagnostic): void;
 }
 
@@ -244,6 +246,7 @@ export class ValioSignalRObserver {
             status: origin?.status ?? reason?.status,
         }) : undefined;
         const span = this.current.state === "disposed" ? undefined : safelyObserve(() => this.telemetry?.start(operation));
+        if (start && interruption) safelyObserve(() => span?.addEvent?.(start));
         return { ...operation, startedAt, ...(start ? { operationSequence: start.sequence } : {}), ...(span ? { span } : {}) };
     }
 

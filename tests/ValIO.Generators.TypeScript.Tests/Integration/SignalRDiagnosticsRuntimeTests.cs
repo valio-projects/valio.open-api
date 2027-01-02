@@ -257,6 +257,79 @@ public sealed class SignalRDiagnosticsRuntimeTests
             """);
     }
 
+    /// <summary>Releases a custom subscription even if its first synchronous event disposes the client during registration.</summary>
+    /// <returns>Assertions after registration, a late delivery and repeated cleanup.</returns>
+    [Test]
+    public async Task ReentrantDisposeBeforeSubscriptionReturnsReleasesItsHandler()
+    {
+        await Exercise("""
+            let detachments = 0, deliveries = 0, replay;
+            const events = [], ended = [];
+            const client = createSupportSignalRClient(hub(), (_member, listener) => {
+              replay = listener;
+              void listener();
+              return () => { detachments++; };
+            }, {
+              onValioDiagnostic(event) { events.push(event); },
+              telemetry: {
+                observe() {},
+                start() { return { run: action => action(), end: event => ended.push(event) }; }
+              }
+            });
+            const off = client.events.WalletChanged(() => { deliveries++; client.diagnostics.dispose(); });
+            await replay();
+            off(); off(); client.diagnostics.dispose();
+            assert.equal(deliveries, 1);
+            assert.equal(detachments, 1);
+            assert.equal(client.diagnostics.getSnapshot().subscriptions, 0);
+            assert.equal(client.diagnostics.getSnapshot().state, "disposed");
+            assert.equal(events.at(-1).code, "disposed");
+            assert.ok(!events.some(event => event.code === "subscribed"));
+            assert.deepEqual(ended.filter(e => e.stage === "subscription").map(e => e.outcome), ["cancelled"]);
+
+            const broken = createSupportSignalRClient(hub(), (_member, listener) => {
+              void listener();
+              return () => { throw new Error("private-disposer"); };
+            });
+            assert.throws(() => broken.events.WalletChanged(() => broken.diagnostics.dispose()),
+              typed("unsubscription_failed", "unsubscription"));
+            assert.equal(broken.diagnostics.getSnapshot().state, "disposed");
+            """);
+    }
+
+    /// <summary>Keeps the stage of each opened span and reports an invalid decoded notification only once.</summary>
+    /// <returns>Assertions over the root cause and the linked terminal handler event.</returns>
+    [Test]
+    public async Task InvalidDecodedEventPreservesTheOuterSpanAndCountsOnlyOneFailure()
+    {
+        await Exercise("""
+            const connection = hub();
+            const failures = [], terminal = [];
+            const client = createSupportSignalRClient(connection, undefined, {
+              onFailure(e) { failures.push(e); },
+              telemetry: {
+                observe() {},
+                start(operation) {
+                  return { run: action => action(), end: event => terminal.push([operation.stage, event]) };
+                }
+              }
+            });
+            client.events.WalletChanged(() => { throw new ValioSignalRInvalidEventError(); });
+            await assert.rejects(connection.named("WalletChanged")[0](), typed("invalid_event", "event-validation"));
+            assert.equal(failures.length, 1);
+            assert.equal(client.diagnostics.getSnapshot().failures, 1);
+            assert.equal(client.diagnostics.getSnapshot().lastFailure, failures[0]);
+            assert.equal(failures[0].code, "invalid_event");
+            for (const [stage, event] of terminal) assert.equal(event.stage, stage);
+            const handler = terminal.find(([stage]) => stage === "event")[1];
+            assert.equal(handler.code, "handler_failed");
+            assert.equal(handler.causeCode, failures[0].code);
+            assert.equal(handler.causeStage, failures[0].stage);
+            assert.equal(handler.causeSequence, failures[0].sequence);
+            client.diagnostics.dispose();
+            """);
+    }
+
     /// <summary>Distinguishes command writes, RPC results, local validation and concurrent remote failures.</summary>
     /// <returns>Completion after accounting and observer isolation assertions run in Node.</returns>
     [Test]

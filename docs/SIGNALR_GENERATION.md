@@ -230,7 +230,8 @@ and `operationSequence` identify the trigger and the subsequent `reconnected` or
 survive later messages. A deliberate stop and restart does not replace them. The trigger alone does not count
 as a failed invocation or a terminal failure. A native close that exhausts retries has its own diagnostic.
 When an HTTP status is available, the optional OpenTelemetry bridge records `http.response.status_code`
-on spans and preserves it in the local log. Metric labels contain the bounded cause code and no HTTP status. It never uses the transport error message as a label.
+on the interrupting span event and preserves it in the local log. If recovery succeeds, the span ends
+as `reconnected` without copying the failed poll's HTTP status to the successful result. Metric labels contain the bounded cause code and no HTTP status. It never uses the transport error message as a label.
 
 ### Framework bindings
 

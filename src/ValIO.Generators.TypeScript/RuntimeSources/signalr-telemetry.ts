@@ -39,6 +39,14 @@ function outcome(event: ValioSignalRDiagnostic): Record<string, string> {
     };
 }
 
+/** Status belongs to traces and local diagnostics, never to the label set of metrics. */
+function traceAttributes(event: ValioSignalRDiagnostic): Record<string, string | number> {
+    return {
+        ...outcome(event),
+        ...(event.status === undefined ? {} : { "http.response.status_code": event.status }),
+    };
+}
+
 /** Use the application's instruments or the API defaults, which also work without a registered SDK. */
 export function createValioSignalRTelemetry(options: {
     readonly tracer?: Tracer;
@@ -73,14 +81,13 @@ export function createValioSignalRTelemetry(options: {
                     const flags = traceFlags & TraceFlags.SAMPLED ? "01" : "00";
                     return "00-" + traceId.toLowerCase() + "-" + spanId.toLowerCase() + "-" + flags;
                 }),
+                addEvent(event) {
+                    if (!ended) safely(() => span.addEvent(event.code, traceAttributes(event)));
+                },
                 end(event) {
                     if (ended) return;
                     ended = true;
-                    // Keep the numeric transport status on the trace and local log, outside metric dimensions.
-                    safely(() => span.setAttributes({
-                        ...outcome(event),
-                        ...(event.status === undefined ? {} : { "http.response.status_code": event.status }),
-                    }));
+                    safely(() => span.setAttributes(traceAttributes(event)));
                     if (event.outcome === "failed") safely(() => span.setStatus({ code: SpanStatusCode.ERROR }));
                     safely(() => span.end());
                 },
