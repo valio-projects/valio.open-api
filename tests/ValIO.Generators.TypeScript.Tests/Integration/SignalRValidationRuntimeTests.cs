@@ -108,6 +108,8 @@ public sealed class SignalRValidationRuntimeTests
                 const options = { onFailure: event => failures.push(event) };
                 const store = createSupportSignalRDiagnostics(options);
                 const client = createSupportSignalRClient(connection, undefined, store);
+                // Argument validation can report synchronously before the promise is returned.
+                // Invoke through a thunk only after recording the starting observation count.
                 const reject = async (operation, stage, code, member, index, path) => {
                     const count = failures.length;
                     await assert.rejects(operation, error => {
@@ -126,7 +128,7 @@ public sealed class SignalRValidationRuntimeTests
                 };
                 const method = "SubscribeTicket", event = "SupportChanged";
                 const ticket = "fb45bf78-64ea-40d1-b229-3d198de05dda";
-                await reject(client.methods.SubscribeTicket("private-value"), "argument-validation",
+                await reject(() => client.methods.SubscribeTicket("private-value"), "argument-validation",
                     "invalid_arguments", method, 0, []);
                 await assert.rejects(store.send("Heartbeat", "private-value"), error => {
                     assert.equal(error.code, "invalid_arguments");
@@ -139,7 +141,7 @@ public sealed class SignalRValidationRuntimeTests
                 assert.equal(await client.methods.SubscribeTicket(ticket), result);
                 assert.deepEqual(calls, [[method, ticket]]);
                 result = { succeeded: "private-value" };
-                await reject(client.methods.SubscribeTicket(ticket), "result-validation",
+                await reject(() => client.methods.SubscribeTicket(ticket), "result-validation",
                     "invalid_result", method, undefined, ["succeeded"]);
                 assert.equal(store.getSnapshot().inFlight, 0);
                 await client.methods.Heartbeat();
@@ -153,9 +155,9 @@ public sealed class SignalRValidationRuntimeTests
                 await notify(message, 1);
                 assert.equal(delivered[0][0], message);
                 assert.deepEqual(delivered, [[message, null], [message, 1]]);
-                await reject(notify({ visibleSequence: 4 }, 0), "event-validation",
+                await reject(() => notify({ visibleSequence: 4 }, 0), "event-validation",
                     "invalid_event", event, 0, ["visibleSequence"]);
-                await reject(notify(message, 0.5), "event-validation", "invalid_event", event, 1, []);
+                await reject(() => notify(message, 0.5), "event-validation", "invalid_event", event, 1, []);
                 await assert.rejects(notify(message), error => {
                     assert.equal(error.code, "invalid_event");
                     assert.equal(error.diagnostic.expectedArity, 2);
