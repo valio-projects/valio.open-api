@@ -100,15 +100,15 @@ export function observeValioSignalRProtocol(
                 frames = inner.parseMessages(input, logger);
             } catch (cause) {
                 // Parsing failed before the frame type was known. No raw target or input is recorded.
-                throw observer.error(observer.begin("deserialization", undefined, undefined, {}, startedAt), "deserialization_failed", cause);
+                throw observer.error(observer.begin("deserialization", undefined, { startedAt }), "deserialization_failed", cause);
             }
             if (frames.some(isData)) {
-                const timing = observer.begin("deserialization", undefined, undefined, {}, startedAt);
+                const timing = observer.begin("deserialization", undefined, { startedAt });
                 observer.end(timing, "message_deserialized");
                 for (const frame of frames) {
                     if (!isData(frame)) continue;
                     const call = wire.received(frame);
-                    observer.note("receive", "message_received", {}, call?.member, "observed", call?.operationSequence);
+                    observer.note("receive", "message_received", {}, call);
                 }
             }
             return frames;

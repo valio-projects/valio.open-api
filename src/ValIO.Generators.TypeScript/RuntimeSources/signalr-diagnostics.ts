@@ -130,8 +130,9 @@ export class ValioSignalRDiagnostics {
         this.requireReady(connection, method, "invocation");
         contract.arguments(method, args);
         const snapshot = this.getSnapshot();
-        const call = this.observer.begin("invocation", method, "invocation_started",
-            { inFlight: snapshot.inFlight + 1, invocations: snapshot.invocations + 1 });
+        const call = this.observer.begin("invocation", method, {
+            code: "invocation_started", patch: { inFlight: snapshot.inFlight + 1, invocations: snapshot.invocations + 1 },
+        });
         try {
             const result = await this.dispatch(call, () => connection.invoke<T>(method, ...args));
             contract.result(method, result);
@@ -152,7 +153,9 @@ export class ValioSignalRDiagnostics {
         const send = connection.send?.bind(connection);
         if (!send) throw this.refusal("send", "send_failed", method);
         contract.arguments(method, args);
-        const call = this.observer.begin("send", method, "send_started", { inFlight: this.getSnapshot().inFlight + 1 });
+        const call = this.observer.begin("send", method, {
+            code: "send_started", patch: { inFlight: this.getSnapshot().inFlight + 1 },
+        });
         try {
             await this.dispatch(call, () => send(method, ...args));
             this.observer.end(call, "message_sent", this.completed());
@@ -184,8 +187,9 @@ export class ValioSignalRDiagnostics {
                 if (this.options.eventFailure !== "report") throw error;
                 return;
             }
-            const event = this.observer.begin("event", member, "event_received",
-                { notifications: this.getSnapshot().notifications + 1 });
+            const event = this.observer.begin("event", member, {
+                code: "event_received", patch: { notifications: this.getSnapshot().notifications + 1 },
+            });
             try {
                 await runInOperation(event, () => handler.apply(connection, args));
                 this.observer.end(event, "event_handled");

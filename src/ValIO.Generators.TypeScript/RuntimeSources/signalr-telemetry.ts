@@ -35,6 +35,7 @@ function outcome(event: ValioSignalRDiagnostic): Record<string, string> {
         "valio.signalr.outcome": event.outcome,
         ...(event.outcome === "failed" ? { "error.type": event.causeCode ?? event.code } : {}),
         ...(event.causeStage ? { "valio.signalr.cause.stage": event.causeStage } : {}),
+        ...(event.causeCode ? { "valio.signalr.cause.code": event.causeCode } : {}),
     };
 }
 
@@ -75,7 +76,11 @@ export function createValioSignalRTelemetry(options: {
                 end(event) {
                     if (ended) return;
                     ended = true;
-                    safely(() => span.setAttributes(outcome(event)));
+                    // Keep the numeric transport status on the trace and local log, outside metric dimensions.
+                    safely(() => span.setAttributes({
+                        ...outcome(event),
+                        ...(event.status === undefined ? {} : { "http.response.status_code": event.status }),
+                    }));
                     if (event.outcome === "failed") safely(() => span.setStatus({ code: SpanStatusCode.ERROR }));
                     safely(() => span.end());
                 },

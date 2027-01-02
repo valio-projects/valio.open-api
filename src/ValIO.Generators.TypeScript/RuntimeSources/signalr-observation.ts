@@ -68,7 +68,8 @@ export interface ValioSignalRTelemetry {
 export interface ValioSignalROptions {
     readonly onValioDiagnostic?: (event: ValioSignalRDiagnostic) => void;
     readonly onFailure?: (event: ValioSignalRDiagnostic) => void;
-    readonly onStateChange?: (state: ValioSignalRState, previous: ValioSignalRState) => void;
+    /** The exact triggering event is stable even if a different listener immediately changes the connection. */
+    readonly onStateChange?: (state: ValioSignalRState, previous: ValioSignalRState, event: ValioSignalRDiagnostic) => void;
     readonly validateArguments?: (method: string, values: readonly unknown[]) => boolean;
     readonly validateResult?: (method: string, value: unknown) => boolean;
     readonly validateEvent?: (event: string, values: readonly unknown[]) => boolean;
@@ -90,6 +91,8 @@ export interface ValioSignalRSnapshot {
     readonly subscriptions: number;
     readonly lastEvent?: ValioSignalRDiagnostic;
     readonly lastFailure?: ValioSignalRDiagnostic;
+    /** Native reconnect trigger, retained across recovery and later traffic. Manual restarts never replace it. */
+    readonly lastInterruption?: ValioSignalRDiagnostic;
 }
 
 /** A consumer can reject a wire payload while decoding it once inside its registered handler. */
@@ -120,6 +123,24 @@ export class ValioSignalRError extends Error {
 type Listener = (event: ValioSignalRDiagnostic) => void;
 type Change = () => void;
 type Outcome = ValioSignalRDiagnostic["outcome"];
+type SnapshotPatch = Partial<Pick<ValioSignalRSnapshot,
+    "state" | "attempt" | "connections" | "inFlight" | "invocations" | "notifications" | "subscriptions">>;
+interface BeginOptions {
+    readonly code?: ValioSignalRCode;
+    readonly patch?: SnapshotPatch;
+    readonly startedAt?: number;
+    /** A native reconnect notification can omit the underlying transport error. */
+    readonly interruption?: { readonly cause?: unknown };
+}
+interface EventDetails {
+    readonly durationMs?: number;
+    readonly operationSequence?: number;
+    readonly status?: number | undefined;
+    readonly origin?: ValioSignalRDiagnostic | undefined;
+    readonly position?: ValioSignalRPosition | undefined;
+    readonly interruption?: ValioSignalRCode | undefined;
+}
+
 export interface ValioSignalRTiming extends ValioSignalROperation {
     readonly startedAt: number;
     readonly operationSequence?: number;
@@ -211,36 +232,45 @@ export class ValioSignalRObserver {
     }
 
     /** The caller supplies only known contract member names, never the incoming target string. */
-    begin(stage: ValioSignalRStage, member?: string, code?: ValioSignalRCode,
-          patch: Partial<ValioSignalRSnapshot> = {}, startedAt = signalRNow()): ValioSignalRTiming {
+    begin(stage: ValioSignalRStage, member?: string, options: BeginOptions = {}): ValioSignalRTiming {
+        const { code, patch = {}, startedAt = signalRNow(), interruption } = options;
         const operation: ValioSignalROperation = Object.freeze({
             hub: this.hub, stage, attempt: patch.attempt ?? this.current.attempt, ...(member ? { member } : {})
         });
-        const start = code ? this.publish(operation, code, "started", patch, 0, this.sequence + 1) : undefined;
+        const origin = this.original(interruption?.cause)?.diagnostic;
+        const reason = interruption ? failureCode("connection_lost", interruption.cause) : undefined;
+        const start = code ? this.publish(operation, code, "started", patch, {
+            operationSequence: this.sequence + 1, interruption: reason?.code, origin,
+            status: origin?.status ?? reason?.status,
+        }) : undefined;
         const span = this.current.state === "disposed" ? undefined : safelyObserve(() => this.telemetry?.start(operation));
         return { ...operation, startedAt, ...(start ? { operationSequence: start.sequence } : {}), ...(span ? { span } : {}) };
     }
 
-    end(timing: ValioSignalRTiming, code: ValioSignalRCode, patch: Partial<ValioSignalRSnapshot> = {},
+    end(timing: ValioSignalRTiming, code: ValioSignalRCode, patch: SnapshotPatch = {},
         failure?: { cause: unknown }, position?: ValioSignalRPosition): ValioSignalRDiagnostic {
         const origin = this.original(failure?.cause)?.diagnostic;
         const classified = failure ? failureCode(code, failure.cause) : { code };
         const outcome: Outcome = !failure ? "succeeded" :
             classified.code === "cancelled" || origin?.outcome === "cancelled" ? "cancelled" : "failed";
-        const event = this.publish(timing, classified.code, outcome, patch, Math.max(0, signalRNow() - timing.startedAt),
-            timing.operationSequence ?? this.sequence + 1, classified.status ?? origin?.status, origin, position);
+        const event = this.publish(timing, classified.code, outcome, patch, {
+            durationMs: Math.max(0, signalRNow() - timing.startedAt),
+            operationSequence: timing.operationSequence ?? this.sequence + 1,
+            status: classified.status ?? origin?.status, origin, position,
+        });
         safelyObserve(() => timing.span?.end(event));
         return event;
     }
 
-    note(stage: ValioSignalRStage, code: ValioSignalRCode, patch: Partial<ValioSignalRSnapshot> = {},
-         member?: string, outcome: Outcome = "observed", operationSequence?: number): ValioSignalRDiagnostic {
-        return this.publish({ hub: this.hub, stage, attempt: patch.attempt ?? this.current.attempt, ...(member ? { member } : {}) },
-            code, outcome, patch, 0, operationSequence);
+    note(stage: ValioSignalRStage, code: ValioSignalRCode, patch: SnapshotPatch = {},
+         call?: ValioSignalRTiming): ValioSignalRDiagnostic {
+        return this.publish({ hub: this.hub, stage, attempt: patch.attempt ?? this.current.attempt,
+            ...(call?.member ? { member: call.member } : {}) }, code, "observed", patch,
+            call?.operationSequence === undefined ? {} : { operationSequence: call.operationSequence });
     }
 
     error(timing: ValioSignalRTiming, code: ValioSignalRCode, cause: unknown,
-          patch: Partial<ValioSignalRSnapshot> = {}, position?: ValioSignalRPosition): ValioSignalRError {
+          patch: SnapshotPatch = {}, position?: ValioSignalRPosition): ValioSignalRError {
         const diagnostic = this.end(timing, code, patch, { cause }, position);
         const original = this.original(cause);
         if (original) return original;
@@ -262,8 +292,8 @@ export class ValioSignalRObserver {
     }
 
     private publish(op: ValioSignalROperation, code: ValioSignalRCode, outcome: Outcome,
-                    patch: Partial<ValioSignalRSnapshot>, durationMs: number, operationSequence?: number,
-                    status?: number, origin?: ValioSignalRDiagnostic, position?: ValioSignalRPosition): ValioSignalRDiagnostic {
+                    patch: SnapshotPatch, details: EventDetails): ValioSignalRDiagnostic {
+        const { durationMs = 0, operationSequence, status, origin, position, interruption } = details;
         const previous = this.current;
         const state = patch.state ?? previous.state;
         const event: ValioSignalRDiagnostic = Object.freeze({
@@ -273,13 +303,15 @@ export class ValioSignalRObserver {
             ...(position?.argumentIndex === undefined ? {} : { argumentIndex: position.argumentIndex }),
             ...(position?.expectedArity === undefined ? {} : { expectedArity: position.expectedArity }),
             ...(position?.receivedArity === undefined ? {} : { receivedArity: position.receivedArity }),
-            ...(origin ? { causeSequence: origin.sequence, causeCode: origin.code, causeStage: origin.stage } : {}),
+            ...(origin ? { causeSequence: origin.sequence, causeCode: origin.code, causeStage: origin.stage }
+                : interruption ? { causeCode: interruption, causeStage: op.stage } : {}),
             ...(status === undefined ? {} : { status })
         });
         if (previous.state === "disposed") return event;
         const firstFailure = outcome === "failed" && !origin;
         this.current = Object.freeze({
             ...previous, ...patch, lastEvent: event,
+            ...(interruption ? { lastInterruption: event } : {}),
             ...(firstFailure ? { failures: previous.failures + 1, lastFailure: event } : {})
         });
         const listeners = [...this.listeners];
@@ -287,7 +319,7 @@ export class ValioSignalRObserver {
         // Reentrant callbacks (for example stopping during onStateChange) must not reorder a subscriber's stream.
         this.enqueue(() => {
             if (previous.state !== state)
-                safelyObserve(() => this.options.onStateChange?.(state, previous.state));
+                safelyObserve(() => this.options.onStateChange?.(state, previous.state, event));
             safelyObserve(() => this.telemetry?.observe(event));
             safelyObserve(() => this.options.onValioDiagnostic?.(event));
             if (firstFailure) safelyObserve(() => this.options.onFailure?.(event));

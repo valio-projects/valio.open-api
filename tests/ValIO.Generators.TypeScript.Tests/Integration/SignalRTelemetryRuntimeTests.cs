@@ -123,6 +123,7 @@ public sealed class SignalRTelemetryRuntimeTests
               assert.equal(spans[0].status, undefined);
               assert.equal(spans[1].status.code, api.SpanStatusCode.ERROR);
               assert.equal(spans[1].labels["error.type"], "invocation_failed");
+              assert.equal(spans[1].labels["http.response.status_code"], 503);
               const cancelled = { ...event, stage: "event", code: "cancelled", sequence: 4, outcome: "cancelled" };
               const handler = telemetry.start(cancelled);
               assert.equal(handler.traceparent(), undefined);

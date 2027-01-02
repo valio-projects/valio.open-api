@@ -21,7 +21,7 @@ public sealed class SignalRDiagnosticsRuntimeTests
             const connection = hub();
             const states = [], events = [], failures = [], store = [];
             const observer = createSupportSignalRDiagnostics({
-              onStateChange(state, previous) { states.push([previous, state]); },
+              onStateChange(state, previous, event) { states.push([previous, state, event]); },
               onFailure: event => failures.push(event),
               onValioDiagnostic(event) { events.push(event); throw new Error("broken analytics"); },
             });
@@ -71,12 +71,24 @@ public sealed class SignalRDiagnosticsRuntimeTests
             assert.equal(observer.getServerSnapshot(), initial);
             assert.equal(other.diagnostics.getSnapshot().connections, 0);
 
-            connection.callbacks.reconnecting(new Error("private-url"));
+            connection.callbacks.reconnecting(Object.assign(new Error("private-url"), { statusCode: 503 }));
+            const interruption = observer.getSnapshot().lastInterruption;
+            assert.equal(interruption, observer.getSnapshot().lastEvent);
+            assert.equal(states.at(-1)[2], interruption);
+            assert.equal(interruption.code, "reconnecting");
+            assert.equal(interruption.status, 503);
+            assert.equal(interruption.causeStage, "connection");
+            assert.equal(interruption.causeCode, "connection_lost");
+            assert.equal(interruption.outcome, "started");
+            assert.equal(observer.getSnapshot().failures, 3);
             connection.callbacks.reconnecting(new Error("duplicate"));
+            assert.equal(observer.getSnapshot().lastInterruption, interruption);
             assert.equal(observer.getSnapshot().attempt, 3);
             connection.callbacks.reconnected("private-connection-id");
             assert.equal(observer.getSnapshot().connections, 2);
             assert.equal(observer.getSnapshot().lastEvent.code, "reconnected");
+            assert.equal(observer.getSnapshot().lastEvent.operationSequence, interruption.operationSequence);
+            assert.equal(observer.getSnapshot().lastInterruption, interruption);
             assert.equal(other.diagnostics.getSnapshot().connections, 1);
             assert.ok(!JSON.stringify(events).includes("private-"));
             const old = observer.getSnapshot();
@@ -87,10 +99,13 @@ public sealed class SignalRDiagnosticsRuntimeTests
             broken(); stopStore(); stopStore();
 
             other.diagnostics.dispose();
-            connection.callbacks.close(new Error("private-url"));
+            connection.callbacks.close(Object.assign(new Error("private-url"), { statusCode: 502 }));
             assert.equal(other.diagnostics.getSnapshot().state, "disposed");
             assert.equal(observer.getSnapshot().state, "disconnected");
             assert.equal(observer.getSnapshot().lastFailure.code, "connection_lost");
+            assert.equal(observer.getSnapshot().lastFailure.status, 502);
+            assert.equal(states.at(-1)[2], observer.getSnapshot().lastFailure);
+            assert.equal(observer.getSnapshot().lastInterruption, interruption);
             assert.equal(store.length, beforeStore);
             assert.equal(old.state, "connected");
             await observer.start(async () => {});
@@ -101,6 +116,7 @@ public sealed class SignalRDiagnosticsRuntimeTests
             const final = observer.getSnapshot();
             assert.equal(final.state, "disposed");
             assert.equal(final.failures, 4);
+            assert.equal(final.lastInterruption, interruption);
             assert.equal(final.lastEvent.code, "disposed");
             assert.deepEqual(states.map(s => s[1]), [
               "connecting", "disconnected", "connecting", "connected", "reconnecting", "connected",

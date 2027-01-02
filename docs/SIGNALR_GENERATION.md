@@ -221,6 +221,17 @@ Each start and finish shares an `operationSequence`. Overlapping calls can finis
 
 The protocol decorator observes serialization and parsing, skips keep-alives and links a completion frame to the pending invocation while it is in flight. A completion carrying an error can be classified as `hub_error` without inspecting its text. Unmatched frames never contribute an arbitrary member name. A new W3C `traceparent` is injected only into the corresponding invocation and preserves an existing parent. No token, connection ID, arguments, result or error text is stored in a snapshot.
 
+The `onStateChange(state, previous, event)` callback receives the exact transition event even if another
+listener starts a new operation before the first notification has drained. Dispatching a SignalR completion
+does not wait for independent event listeners. Await the application's delivery condition separately.
+
+A native automatic reconnect records a frozen `lastInterruption` snapshot. Its `causeCode`, optional HTTP `status`
+and `operationSequence` identify the trigger and the subsequent `reconnected` or terminal event. These metadata
+survive later messages. A deliberate stop and restart does not replace them. The trigger alone does not count
+as a failed invocation or a terminal failure. A native close that exhausts retries has its own diagnostic.
+When an HTTP status is available, the optional OpenTelemetry bridge records `http.response.status_code`
+on spans and preserves it in the local log. Metric labels contain the bounded cause code and no HTTP status. It never uses the transport error message as a label.
+
 ### Framework bindings
 
 | Framework | Binding | Lifetime |

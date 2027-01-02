@@ -60,17 +60,21 @@ export class ValioSignalRLifecycle {
             this.reconnect = undefined;
             if (timing) {
                 this.observer.end(timing, "connection_lost", { state: "disconnected" }, { cause: error });
+            } else if (error) {
+                this.observer.end(this.observer.begin("connection"), "connection_lost",
+                    { state: "disconnected" }, { cause: error });
             } else {
-                this.observer.note("connection", error ? "connection_lost" : "closed",
-                    { state: "disconnected" }, undefined, error ? "failed" : "observed");
+                this.observer.note("connection", "closed", { state: "disconnected" });
             }
             return;
         }
         if (transition === "reconnecting") {
             if (this.reconnect) return;
             const generation = ++this.generation;
-            const timing = this.observer.begin("connection", undefined, "reconnecting",
-                { state: "reconnecting", attempt: snapshot.attempt + 1 });
+            const timing = this.observer.begin("connection", undefined, {
+                code: "reconnecting", patch: { state: "reconnecting", attempt: snapshot.attempt + 1 },
+                interruption: { cause: error },
+            });
             if (generation === this.generation) this.reconnect = timing;
             else this.observer.end(timing, "cancelled", {}, { cause: undefined });
             return;
@@ -85,8 +89,10 @@ export class ValioSignalRLifecycle {
         const previous = this.observer.getSnapshot();
         const generation = ++this.generation;
         const reconnecting = previous.connections > 0;
-        const timing = this.observer.begin("connection", undefined, reconnecting ? "reconnecting" : "connecting",
-            { state: reconnecting ? "reconnecting" : "connecting", attempt: previous.attempt + 1 });
+        const code = reconnecting ? "reconnecting" : "connecting";
+        const timing = this.observer.begin("connection", undefined, {
+            code, patch: { state: code, attempt: previous.attempt + 1 },
+        });
         if (generation !== this.generation) {
             this.observer.end(timing, "cancelled", {}, { cause: undefined });
             return;
@@ -110,7 +116,9 @@ export class ValioSignalRLifecycle {
         this.generation++;
         this.cancelReconnect();
         const previous = this.observer.getSnapshot().state;
-        const timing = this.observer.begin("connection", undefined, "stopping", { state: "disconnecting" });
+        const timing = this.observer.begin("connection", undefined, {
+            code: "stopping", patch: { state: "disconnecting" },
+        });
         try {
             await runInOperation(timing, close);
         } catch (cause) {
