@@ -152,6 +152,8 @@ func _dispatch(message: Codec.Message, http: HTTPRequest) -> void:
 		if call.response != null:
 			return
 	var result := http.request_raw(message.url, message.headers, call.request.method, message.body)
+	if call.operation != null:
+		call.operation.dispatched(message.headers, result == OK)
 	if result != OK:
 		var reply := Response.new("NETWORK", "transport.connection", "START_FAILED")
 		if result == ERR_INVALID_PARAMETER:
@@ -181,7 +183,7 @@ func _on_completed(result: int, status: int, response_headers: PackedStringArray
 	if call == null:
 		return
 	call.stage = FailureStage.HTTP_RECEIVE
-	var reply := Codec.decode(result, status, response_headers, body)
+	var reply := Codec.decode(result, status, response_headers, body, call.request.method == HTTPClient.METHOD_HEAD)
 	reply.body_size_limit = call.body_size_limit
 	reply.web_https_to_http = call.web_https_to_http
 	if OS.has_feature("web") and status == 0 and result == HTTPRequest.RESULT_CONNECTION_ERROR:

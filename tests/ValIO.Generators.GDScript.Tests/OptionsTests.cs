@@ -21,6 +21,7 @@ public sealed class OptionsTests
             ["transportPath"] = JsonSerializer.SerializeToElement("res://Network/Adapter.gd"),
             ["validationPath"] = JsonSerializer.SerializeToElement("res://Network/Validation.gd"),
             ["generateContracts"] = JsonSerializer.SerializeToElement(false),
+            ["TransportDiagnostics"] = JsonSerializer.SerializeToElement(true),
         }, out var errors);
 
         errors.Should().BeEmpty();
@@ -29,7 +30,9 @@ public sealed class OptionsTests
         parsed.TransportPath.Should().Be("res://Network/Adapter.gd");
         parsed.ValidationPath.Should().Be("res://Network/Validation.gd");
         parsed.GenerateContracts.Should().BeFalse();
+        parsed.TransportDiagnostics.Should().BeTrue();
         new GDScriptGenerationOptions().GenerateContracts.Should().BeTrue();
+        new GDScriptGenerationOptions().TransportDiagnostics.Should().BeFalse();
     }
 
     /// <summary>Rejects ambiguous option names and malformed JSON values instead of silently choosing defaults.</summary>
@@ -44,9 +47,12 @@ public sealed class OptionsTests
             ["transport"] = JsonSerializer.SerializeToElement(false),
             ["unexpected"] = JsonSerializer.SerializeToElement("value"),
             ["generateContracts"] = JsonSerializer.SerializeToElement("false"),
+            ["transportDiagnostics"] = JsonSerializer.SerializeToElement(true),
+            ["TransportDiagnostics"] = JsonSerializer.SerializeToElement(false),
+            ["TRANSPORTDIAGNOSTICS"] = JsonSerializer.SerializeToElement("true"),
         }, out var errors);
 
-        errors.Should().HaveCount(4);
+        errors.Should().HaveCount(6);
     }
 
     /// <summary>Rejects preloads that do not refer to a script inside the Godot project.</summary>

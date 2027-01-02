@@ -35,6 +35,27 @@ enum OperationPhase {
 	VALIDATION, SERIALIZATION, REQUEST, JOIN, HTTP_SEND, HTTP_RECEIVE, DESERIALIZATION, FAILED,
 }
 
+## Typed equivalents of the lowercase transport event codes.
+enum DiagnosticCode {
+	NONE, REQUEST_SENT, RESPONSE_RECEIVED, REQUEST_VALIDATION_FAILED, REQUEST_SERIALIZATION_FAILED,
+	REQUEST_INTERCEPTOR_FAILED, TRANSPORT_FAILED, TIMEOUT, CANCELLED, RESPONSE_RECEIVE_FAILED,
+	RESPONSE_INTERCEPTOR_FAILED, HTTP_ERROR, INVALID_JSON, RESPONSE_VALIDATION_FAILED, RESPONSE_PROCESSING_FAILED,
+}
+
+## Local failure details. Only diagnostic is safe to send to telemetry.
+class CallFailure extends RefCounted:
+	## Stable classification of the final failure.
+	var code: DiagnosticCode
+	## Detached read-only metadata without the native payload or exception text.
+	var diagnostic: Dictionary
+	## Original response, including the native result, validation and raw contents.
+	var cause: Response
+
+	func _init(source: Response) -> void:
+		code = source._diagnostic_code
+		diagnostic = source._diagnostic
+		cause = source
+
 ## Detached snapshot. No request values, response content or user-supplied error text.
 class OperationEvent extends RefCounted:
 	var operation: String
@@ -89,6 +110,7 @@ class OperationCall extends RefCounted:
 	var _timings: Dictionary[OperationPhase, int] = {}
 	var _phases: Signal
 	var _stage := FailureStage.APPLICATION
+	var _diagnostics: _CallDiagnostics
 
 	func _init(name: String, phases: Signal) -> void:
 		_next_id += 1
@@ -96,11 +118,23 @@ class OperationCall extends RefCounted:
 		operation = name if OperationDiagnostic.is_valid_operation(name) else ""
 		_phases = phases
 
+	## Attach the generated method and path template once, before either entry point checks its inputs.
+	func observe_transport(method: String, path: String, observer: Signal) -> OperationCall:
+		_diagnostics = _CallDiagnostics.new(operation, method, path, observer)
+		return self
+
+	## Only the HTTP adapter sees the final headers after middleware and credential injection.
+	func dispatched(headers: PackedStringArray, accepted: bool) -> void:
+		if _diagnostics != null:
+			_diagnostics.dispatched(headers, accepted)
+
 	## Drop the preceding exchange even if new middleware rejects the request before HTTP_SEND.
 	func reset_exchange() -> void:
 		_timings.erase(OperationPhase.HTTP_RECEIVE)
 		_timings.erase(OperationPhase.HTTP_SEND)
 		_stage = FailureStage.APPLICATION
+		if _diagnostics != null:
+			_diagnostics.reset_exchange()
 
 	## Allocate a snapshot only when observed. An observer cannot mutate the live reply.
 	func enter(stage: OperationPhase, reply: Response = null) -> void:
@@ -122,11 +156,20 @@ class OperationCall extends RefCounted:
 		if stage == OperationPhase.DESERIALIZATION:
 			_stage = FailureStage.DESERIALIZATION
 		_timings[stage] = elapsed
+		if _diagnostics != null and reply != null:
+			if stage == OperationPhase.HTTP_RECEIVE:
+				_diagnostics.received(reply)
+			elif stage == OperationPhase.FAILED:
+				_diagnostics.failed(reply)
 		if not _phases.is_null() and _phases.has_connections():
 			_phases.emit(OperationEvent.new(self, stage, elapsed, reply))
 
 	## Attach this caller's own timing data after model decoding, including shared reads.
 	func finish(reply: Response) -> void:
+		# A custom adapter may reuse a response object across different operations.
+		if reply._diagnostic_code != DiagnosticCode.NONE:
+			reply._diagnostic_code = DiagnosticCode.NONE
+			reply._diagnostic = {}
 		if reply.ok:
 			reply.failed_stage = FailureStage.NONE
 		else:
@@ -135,6 +178,176 @@ class OperationCall extends RefCounted:
 		reply.attempt = attempt
 		reply.elapsed_ms = Time.get_ticks_msec() - _started_ms
 		reply.phase_timings = _timings.duplicate()
+
+
+## Per-invocation allowlist. Retain only detached scalar metadata for the active attempt.
+class _CallDiagnostics extends RefCounted:
+	const MONTHS := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+	const WEEKDAYS := ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+	const MAX_SAFE_INTEGER := 9007199254740991
+	static var _uuid := RegEx.create_from_string(r"(?i)^(?!00000000-0000-0000-0000-000000000000)[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\z")
+	static var _trace := RegEx.create_from_string(r"(?i)^(?!0{32})[a-f0-9]{32}\z")
+	static var _parent := RegEx.create_from_string(r"(?i)^(?!ff)[a-f0-9]{2}-([a-f0-9]{32})-(?!0{16})[a-f0-9]{16}-[a-f0-9]{2}\z")
+	static var _seconds := RegEx.create_from_string(r"^[0-9]+\z")
+	static var _http_date := RegEx.create_from_string(
+			r"^([A-Z][a-z]{2}), ([0-9]{2}) ([A-Z][a-z]{2}) ([0-9]{4}) ([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9]) GMT\z")
+	var _observer: Signal
+	var _contract: Dictionary
+	var _exchange := {}
+
+	func _init(operation: String, method: String, path: String, observer: Signal) -> void:
+		_observer = observer
+		_contract = {"operationId": operation, "method": method, "path": path}
+
+	func reset_exchange() -> void:
+		_exchange.clear()
+
+	func dispatched(headers: PackedStringArray, accepted: bool) -> void:
+		_headers(headers, false)
+		if accepted:
+			_report("transport", DiagnosticCode.REQUEST_SENT)
+
+	func received(reply: Response) -> void:
+		_response(reply)
+		if reply.metric_status() != 0 and reply.engine_result == HTTPRequest.RESULT_SUCCESS:
+			_report("response-receive", DiagnosticCode.RESPONSE_RECEIVED)
+
+	## Read only top-level fields on dictionaries that accept string keys, including custom adapters.
+	func _response(reply: Response) -> void:
+		if reply.metric_status() != 0:
+			_exchange["status"] = reply.metric_status()
+		_headers(reply.headers, true)
+		if reply.data is Dictionary and reply.data.get_typed_key_builtin() in [TYPE_NIL, TYPE_STRING, TYPE_STRING_NAME]:
+			for key: String in ["requestId", "responseId", "traceId"]:
+				if not _exchange.has(key):
+					_id(key, reply.data.get(key))
+
+	func _headers(headers: PackedStringArray, response: bool) -> void:
+		var parent := ""
+		var direct_trace := ""
+		var after := ""
+		var after_count := 0
+		var date := ""
+		for header: String in headers:
+			var separator := header.find(":")
+			if separator < 1:
+				continue
+			match header.left(separator).strip_edges().to_lower():
+				"x-request-id": _id("requestId", header.substr(separator + 1).strip_edges())
+				"x-response-id" when response: _id("responseId", header.substr(separator + 1).strip_edges())
+				"x-trace-id": direct_trace = header.substr(separator + 1).strip_edges()
+				"traceparent": parent = header.substr(separator + 1).strip_edges()
+				"retry-after" when response:
+					after_count += 1
+					after = header.substr(separator + 1).strip_edges()
+				"date" when response: date = header.substr(separator + 1).strip_edges()
+		if not direct_trace.is_empty():
+			_id("traceId", direct_trace)
+		elif parent.length() == 55:
+			var parsed := _parent.search(parent)
+			if parsed != null:
+				_id("traceId", parsed.get_string(1))
+		if response:
+			_exchange.erase("retryAfterSeconds")
+			if after_count == 1:
+				var seconds := _retry_seconds(after, date)
+				if seconds >= 0:
+					_exchange["retryAfterSeconds"] = seconds
+
+	## Project Retry-After to whole seconds without scheduling retries or keeping the header text.
+	static func _retry_seconds(after: String, date: String) -> int:
+		if _seconds.search(after) != null:
+			var digits := after.lstrip("0")
+			if digits.length() > 16:
+				return -1
+			var seconds := 0 if digits.is_empty() else int(digits)
+			return seconds if seconds <= MAX_SAFE_INTEGER else -1
+		var target := _timestamp(after)
+		if not is_finite(target):
+			return -1
+		var source := _timestamp(date)
+		if not is_finite(source):
+			source = Time.get_unix_time_from_system()
+		return maxi(0, ceili(target - source))
+
+	## Construct a valid first of the month, then verify the day and weekday without engine errors.
+	static func _timestamp(text: String) -> float:
+		if text.length() != 29:
+			return NAN
+		var fields := _http_date.search(text)
+		if fields == null:
+			return NAN
+		var month := MONTHS.find(fields.get_string(3)) + 1
+		var day := int(fields.get_string(2))
+		if month == 0 or day < 1 or day > 31:
+			return NAN
+		var stamp := Time.get_unix_time_from_datetime_dict({
+			"year": int(fields.get_string(4)), "month": month, "day": 1,
+			"hour": int(fields.get_string(5)), "minute": int(fields.get_string(6)), "second": int(fields.get_string(7))
+		}) + (day - 1) * 86400
+		var actual := Time.get_datetime_dict_from_unix_time(stamp)
+		if actual.day != day or WEEKDAYS[actual.weekday] != fields.get_string(1):
+			return NAN
+		return float(stamp)
+
+	func _id(key: String, value: Variant) -> void:
+		if value is String:
+			var pattern := _trace if key == "traceId" else _uuid
+			if value.length() <= 36 and pattern.search(value) != null:
+				_exchange[key] = value
+
+	## Keep protocol, codec and model failures distinct even when Godot uses one legacy error string.
+	func failed(reply: Response) -> void:
+		_response(reply)
+		if reply.error == "CANCELLED":
+			_report("transport", DiagnosticCode.CANCELLED, reply)
+		elif reply.error == "TIMEOUT" or reply.transport_failure == TransportFailure.TIMEOUT:
+			_report("transport", DiagnosticCode.TIMEOUT, reply)
+		elif reply.failed_stage == FailureStage.HTTP_SEND or reply.start_error != OK:
+			_report("transport", DiagnosticCode.TRANSPORT_FAILED, reply)
+		elif reply.error == "BODY_TOO_LARGE" or reply.transport_failure in [
+				TransportFailure.INCOMPLETE_BODY, TransportFailure.BODY_LIMIT, TransportFailure.DECOMPRESSION,
+				TransportFailure.FILE_ACCESS]:
+			_report("response-receive", DiagnosticCode.RESPONSE_RECEIVE_FAILED, reply)
+		elif reply.error == "NETWORK":
+			if reply.metric_status() != 0:
+				_report("response-receive", DiagnosticCode.RESPONSE_RECEIVE_FAILED, reply)
+			else:
+				_report("transport", DiagnosticCode.TRANSPORT_FAILED, reply)
+		elif reply.failed_stage == FailureStage.SERIALIZATION:
+			_report("request-serialization", DiagnosticCode.REQUEST_SERIALIZATION_FAILED, reply)
+		elif reply.issue_code() == "INVALID_HANDLER":
+			if reply.error == "INVALID_REQUEST":
+				_report("request-interceptor", DiagnosticCode.REQUEST_INTERCEPTOR_FAILED, reply)
+			else:
+				_report("response-interceptor", DiagnosticCode.RESPONSE_INTERCEPTOR_FAILED, reply)
+		elif reply.error == "INVALID_REQUEST":
+			_report("request-validation", DiagnosticCode.REQUEST_VALIDATION_FAILED, reply)
+		else:
+			var http := reply.error == "HTTP_ERROR" or reply.metric_status() >= 300
+			if http:
+				_report("http", DiagnosticCode.HTTP_ERROR, reply)
+			match reply.data_failure():
+				DataFailure.INVALID_JSON, DataFailure.INVALID_UTF8:
+					_report("response-json", DiagnosticCode.INVALID_JSON, reply)
+				DataFailure.RESPONSE_SCHEMA, DataFailure.UNSUPPORTED_MEDIA_TYPE:
+					_report("response-validation", DiagnosticCode.RESPONSE_VALIDATION_FAILED, reply)
+				_ when not http:
+					_report("response-processing", DiagnosticCode.RESPONSE_PROCESSING_FAILED, reply)
+
+	func _report(stage: String, code: DiagnosticCode, failure: Response = null) -> void:
+		var observed := not _observer.is_null() and _observer.has_connections()
+		if not observed and failure == null:
+			return
+		var diagnostic := _contract.merged(_exchange)
+		diagnostic["stage"] = stage
+		diagnostic["code"] = str(DiagnosticCode.find_key(code)).to_lower()
+		diagnostic.make_read_only()
+		if failure != null:
+			failure._diagnostic_code = code
+			failure._diagnostic = diagnostic
+		if observed:
+			_observer.emit(diagnostic)
 
 
 ## A typed call. Middleware operates on a private copy for each send.
@@ -218,6 +431,12 @@ class Response extends RefCounted:
 	var raw := PackedByteArray()
 	## Response headers in wire order, preserving repeated names.
 	var headers := PackedStringArray()
+	var _diagnostic_code := DiagnosticCode.NONE
+	var _diagnostic: Dictionary
+
+	## Construct on demand so the original response never retains a reference cycle.
+	func call_failure() -> CallFailure:
+		return CallFailure.new(self) if _diagnostic_code != DiagnosticCode.NONE else null
 
 	func _init(code := "", path := "", reason := "", expected := "") -> void:
 		error = code
@@ -234,12 +453,25 @@ class Response extends RefCounted:
 
 	## First wire value for a case-insensitive header name, or empty when unavailable.
 	func header_value(name: String) -> String:
+		var value: Variant = _header(name)
+		return value if value != null else ""
+
+	## Check presence independently from the value. An empty field is still present.
+	func require_header(name: String) -> bool:
+		if _header(name) != null:
+			return true
+		ok = false
+		error = "INVALID_RESPONSE"
+		validation.add(Validation.field("response.headers", name), "REQUIRED", "HTTP header")
+		return false
+
+	func _header(name: String) -> Variant:
 		var normalized := name.to_lower()
 		for header: String in headers:
 			var separator := header.find(":")
 			if separator >= 0 and header.left(separator).strip_edges().to_lower() == normalized:
 				return header.substr(separator + 1).strip_edges()
-		return ""
+		return null
 
 	## Classifies the wire status independently of media type, HTTPRequest result and OpenAPI schema.
 	func http_failure() -> HttpFailure:

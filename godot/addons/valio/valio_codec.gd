@@ -89,7 +89,7 @@ static func encode(request: Request, base_url: String, defaults: Dictionary, tok
 
 ## Preserves headers, body and status when the server returned an HTTP error.
 static func decode(result: int, status: int, response_headers: PackedStringArray,
-		body: PackedByteArray) -> Response:
+		body: PackedByteArray, head := false) -> Response:
 	var response := Response.new()
 	response.engine_result = result
 	response.status = status
@@ -121,7 +121,8 @@ static func decode(result: int, status: int, response_headers: PackedStringArray
 				return response
 			if status < 200 or status >= 300:
 				response.error = "HTTP_ERROR"
-			_decode_body(response)
+			if not head and status not in [204, 205, 304]:
+				_decode_body(response)
 			if status >= 200 and status < 300 and response.error == "INVALID_RESPONSE":
 				response.failed_stage = Types.FailureStage.DESERIALIZATION
 		_:

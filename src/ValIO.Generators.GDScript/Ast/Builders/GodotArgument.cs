@@ -25,8 +25,10 @@ internal sealed record GodotArgument(
     /// <param name="operation">The source operation.</param>
     /// <param name="naming">The identifier conversion policy.</param>
     /// <param name="document">The declarations used to interpret defaults for enum and scalar aliases.</param>
+    /// <param name="transportDiagnostics">Whether the optional transport signal name is in scope.</param>
     /// <returns>The stable method order with all required arguments before defaults.</returns>
-    public static IReadOnlyList<GodotArgument> Bind(IrOperation operation, INamingConverter naming, IrDocumentContext document)
+    public static IReadOnlyList<GodotArgument> Bind(IrOperation operation, INamingConverter naming, IrDocumentContext document,
+        bool transportDiagnostics)
     {
         var names = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -34,6 +36,8 @@ internal sealed record GodotArgument(
             GodotClientValidationAstBuilder.StartedSignalName, GodotClientValidationAstBuilder.PhaseSignalName,
             GodotClientValidationAstBuilder.CompletedSignalName, GodotClientValidationAstBuilder.DiagnosedSignalName
         };
+        if (transportDiagnostics)
+            names.Add(GodotClientValidationAstBuilder.TransportSignalName);
         if (operation.RequestBody is not null)
             names.Add("body");
         var result = new List<GodotArgument>();

@@ -28,4 +28,8 @@ public sealed class GDScriptGenerationOptions
     /// <summary>Gets whether to emit operation-specific request and response types alongside direct methods.</summary>
     /// <value>True by default. False keeps only the compact direct API.</value>
     public bool GenerateContracts { get; init; } = true;
+
+    /// <summary>Gets whether generated operations publish safe per-attempt transport diagnostics.</summary>
+    /// <value>False by default to preserve the client surface and existing transport contract.</value>
+    public bool TransportDiagnostics { get; init; }
 }

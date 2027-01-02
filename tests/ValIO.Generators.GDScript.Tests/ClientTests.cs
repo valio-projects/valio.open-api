@@ -154,6 +154,46 @@ public sealed class ClientTests
             .And.NotContain("if body == null");
     }
 
+    /// <summary>Preserves the public method while distinguishing explicit JSON null on a grouped request.</summary>
+    /// <returns>A task completed after checking the shared implementation and both entry points.</returns>
+    [Test]
+    public async Task OptionalNullableBodyUsesItsAssignmentFlagForGroupedCalls()
+    {
+        var operation = new IrOperation(Operation())
+        {
+            RequestBody = new() { Type = new IrNullableType { InnerType = Entry }, IsRequired = false }
+        };
+        var code = await GenerateAsync(Context(operation));
+        code.Should().Contain("func update_entry(body: ModelEntry = null)")
+            .And.Contain("self._execute_update_entry(_operation, body != null, body)")
+            .And.Contain("self._execute_update_entry(_operation, request.has_value(\"body\"), _arg_body)")
+            .And.Contain("_body_present: bool")
+            .And.Contain("if _body_present:")
+            .And.Contain("payload = \"null\".to_utf8_buffer()")
+            .And.Contain("if payload != null:");
+    }
+
+    /// <summary>Checks mandatory headers for an exact match and skips protocol bodyless cases before fallback decoding.</summary>
+    /// <returns>A task completing once the generated guards have been inspected.</returns>
+    [Test]
+    public async Task HeaderChecksAndBodylessStatusesPrecedeFallbackReaders()
+    {
+        var operation = new IrOperation(Operation())
+        {
+            Responses = [
+                new() { StatusCode = "201", Headers = [new() { Name = "X-Receipt", IsRequired = true }] },
+                new() { StatusCode = "default", Type = Entry }
+            ]
+        };
+        var code = await GenerateAsync(Context(operation));
+        code.Should().Contain("if not response.require_header(\"X-Receipt\"):")
+            .And.Contain("if response.status == 204:").And.Contain("if response.status == 205:")
+            .And.Contain("if response.status == 304:");
+        var head = new IrOperation(operation) { HttpMethod = "HEAD", RequestBody = null };
+        var headers = await GenerateAsync(Context(head));
+        headers.Should().Contain("response.require_header(\"X-Receipt\")").And.NotContain("ResponseDecoder.");
+    }
+
     /// <summary>Ensures request validation is shared even when only the direct API is requested.</summary>
     /// <returns>A task that completes once the outgoing payload has been checked in the generated script.</returns>
     [Test]

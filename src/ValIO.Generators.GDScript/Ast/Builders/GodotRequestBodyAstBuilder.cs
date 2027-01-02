@@ -24,8 +24,9 @@ internal sealed class GodotRequestBodyAstBuilder(
     /// <summary>Encodes a body once and rejects invalid model fields or collection elements before dispatch.</summary>
     /// <param name="request">The representation to send, if present.</param>
     /// <param name="statements">The statements preceding the transport call.</param>
+    /// <param name="trackPresence">Whether the grouped request can distinguish omitted and explicitly null JSON.</param>
     /// <returns>The transport payload, preserving absence separately from a required JSON null.</returns>
-    public ExpressionNode Build(IrRequestBody? request, List<StatementNode> statements)
+    public ExpressionNode Build(IrRequestBody? request, List<StatementNode> statements, bool trackPresence)
     {
         if (request is null)
             return Null();
@@ -81,8 +82,14 @@ internal sealed class GodotRequestBodyAstBuilder(
         else
         {
             // A nullable JSON body can be mandatory even when its value is null.
-            var explicitNull = request.IsRequired && !GDScriptFormAstBuilder.IsForm(request)
-                ? new BlockNode([Assign(payload, Invoke(Str("null"), "to_utf8_buffer"))]) : null;
+            BlockNode? explicitNull = null;
+            if (request.IsRequired && !GDScriptFormAstBuilder.IsForm(request) || trackPresence)
+            {
+                var sendNull = new BlockNode([Assign(payload, Invoke(Str("null"), "to_utf8_buffer"))]);
+                explicitNull = trackPresence
+                    ? new BlockNode([new IfStatementNode(Id("_body_present"), sendNull)])
+                    : sendNull;
+            }
             statements.Add(new IfStatementNode(BodyPresent(), new BlockNode(prepare), explicitNull));
         }
         return payload;
@@ -103,6 +110,13 @@ internal sealed class GodotRequestBodyAstBuilder(
     /// <summary>Tests for a caller-provided value without treating zero or false as absent.</summary>
     /// <returns>The non-null check used by optional wire representations.</returns>
     public static BinaryExpressionNode BodyPresent() => new(Id("body"), BinaryOperator.NotEqual, Null());
+
+    /// <summary>Finds optional JSON bodies that can represent both omission and an explicit null value.</summary>
+    /// <param name="request">The selected request representation.</param>
+    /// <returns>Whether a grouped entry point must forward its body assignment flag.</returns>
+    public static bool TracksBodyPresence(IrRequestBody? request) =>
+        request is { IsRequired: false, IsJson: true, Type: IrNullableType or IrOptionalType { InnerType: IrNullableType } }
+        && !IsBinary(request);
 
     /// <summary>Distinguishes a mandatory non-null argument from an optional or nullable request.</summary>
     /// <param name="request">The declared body schema and presence flag.</param>

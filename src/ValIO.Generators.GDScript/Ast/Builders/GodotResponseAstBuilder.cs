@@ -75,7 +75,11 @@ internal sealed class GodotResponseAstBuilder(
             documentation: new CommentNode("True for a decoded HTTP error body, including a declared JSON null.")));
         members.Add(new PropertyDeclarationNode(new("error_data"), errorType,
             documentation: new CommentNode("Decoded HTTP error value. Check has_error_data before reading it.")));
-        if (errors.Any(HasBody))
+        var head = operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase);
+        if (!head)
+            foreach (var status in cases.Where(HasBody).SelectMany(GodotResponseSelection.BodylessMatches).Distinct())
+                body.Add(Guard(new BinaryExpressionNode(Id("status"), BinaryOperator.Equal, Num(status))));
+        if (!head && errors.Any(HasBody))
         {
             body.Add(Assign(Id("has_error_data"), Member(source, "has_error_data")));
             body.Add(new IfStatementNode(Id("has_error_data"), new BlockNode([
@@ -84,7 +88,7 @@ internal sealed class GodotResponseAstBuilder(
             ])));
         }
 
-        if (successes.Any(HasBody))
+        if (!head && successes.Any(HasBody))
         {
             body.Add(Guard(Not(Member(source, "ok"))));
             body.Add(Guard(new BinaryExpressionNode(Member(source, "data"), BinaryOperator.Equal, Null())));

@@ -52,14 +52,15 @@ internal sealed class GodotRequestAstBuilder(
     /// <param name="responseType">The response script alias.</param>
     /// <param name="operation">The source operation supplying editor documentation.</param>
     /// <param name="arguments">Bound arguments in public call order.</param>
+    /// <param name="transportDiagnostics">Whether to attach exchange metadata before validating the request object.</param>
     /// <returns>The coroutine accepting a request and returning its typed response.</returns>
     public static MethodDeclarationNode BuildMethod(string name, string wrapper, string requestType, string responseType,
-        IrOperation operation, IReadOnlyList<GodotArgument> arguments)
+        IrOperation operation, IReadOnlyList<GodotArgument> arguments, bool transportDiagnostics)
     {
         var request = Id("request");
         var statements = new List<StatementNode>
         {
-            GodotClientValidationAstBuilder.Operation(operation),
+            GodotClientValidationAstBuilder.Operation(operation, transportDiagnostics),
             NewValidation(),
             Guard(new BinaryExpressionNode(request, BinaryOperator.Equal, Null()), "request", "REQUIRED", requestType, responseType)
         };
@@ -70,6 +71,8 @@ internal sealed class GodotRequestAstBuilder(
         }
 
         var values = new List<ExpressionNode> { Id("_operation") };
+        if (GodotRequestBodyAstBuilder.TracksBodyPresence(operation.RequestBody))
+            values.Add(Invoke(request, "has_value", Str("body")));
         foreach (var argument in arguments)
         {
             ExpressionNode owner = argument.Parameter is null ? request : Member(request, argument.Group);

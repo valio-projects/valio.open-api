@@ -18,7 +18,8 @@ Copy that schema to `api.yaml` next to `valio.config.json`. Copy the whole [runt
         "transport": "httprequest",
         "transportPath": "res://addons/valio/valio_transport.gd",
         "validationPath": "res://addons/valio/valio_validation.gd",
-        "generateContracts": true
+        "generateContracts": true,
+        "transportDiagnostics": false
       }
     }
   }
@@ -56,7 +57,7 @@ func _ready() -> void:
         print(result.status, result.error)
 ```
 
-Each operation offers a direct method and an optional method ending in `_request`. Set `generateContracts` to false for direct methods only. Grouped requests expose separate path, query and header models when needed. The generated response contains the decoded success type, status, headers, error and raw bytes.
+Each operation offers a direct method and an optional method ending in `_request`. Set `generateContracts` to false for direct methods only. Grouped requests expose separate path, query and header models when needed. For an optional nullable JSON body, leave `request.body` unset to omit it or assign `null` to send the JSON literal. The direct method treats `null` as omission for optional bodies. The generated response contains the decoded success type, status, headers, error and raw bytes.
 
 Both entry points validate declared HTTP bodies before returning. Install the matching runtime with the client, including `request_validator.gd` and `response_decoder.gd` from the generated directory when present. The first file shares checks for parameter types and constraints. The second shares readers for equivalent response schemas. These checks also run with `generateContracts` disabled.
 
@@ -105,6 +106,28 @@ Each positional or typed call emits `client.operation_started(operation)` before
 Use `client.operation_phase(event: Api.Transport.OperationEvent)` to follow [execution stages](../../godot/README.md#opt-in-operation-diagnostics). The local `operation_id` distinguishes overlapping calls. Final responses and diagnostics provide `elapsed_ms` and per-stage entry times in `phase_timings`. Keep the transport contract and generated client in sync. Custom transports extending `valio_transport.gd` inherit the new types and the default `request_operation` implementation.
 
 For detailed diagnostics, connect `client.operation_diagnosed` to a method accepting `(diagnostic: Api.Transport.OperationDiagnostic)`. Both entry points share one snapshot per call, created only for connected observers after request validation or response decoding. It includes the final error, response size and transport failure details without headers, request values or response bodies. Update the [runtime](../../godot/README.md) alongside regenerated clients. Custom transports must expose `OperationDiagnostic` through the transport contract.
+
+Set `transportDiagnostics` to `true` and update the addon to expose an additional `client.transport_diagnostic` signal. Connect before starting either a direct or a grouped request.
+
+```gdscript
+api.transport_diagnostic.connect(func(event: Dictionary) -> void:
+    print(event.operationId, " ", event.method, " ", event.path, " ", event.stage, " ", event.code)
+)
+```
+
+The read-only dictionary contains the OpenAPI path template. It includes `status` when available and validated `requestId`, `responseId` and `traceId` values from recognized headers or top-level JSON fields. A valid `Retry-After` delay or IMF-fixdate adds `retryAfterSeconds` in whole seconds. A date is measured from the server's `Date` header or the system clock. Retry decisions remain with the caller.
+
+The HTTP adapter emits `request_sent` only after Godot accepts the request and `response_received` on receipt of a complete HTTP response. Each retry starts with fresh correlation data. Joined reads and custom transports that only implement `request` produce no synthetic network events. Failed calls report validation, serialization, middleware, transport, receive, HTTP, JSON, schema or processing errors and keep the original response. An HTTP error with a malformed payload can report both failures. The addon sends no telemetry automatically.
+
+With diagnostics enabled, a failed `Http.Response` also provides `call_failure()` without requiring a signal listener. The grouped wrapper exposes it through `result.response`. Only `failure.diagnostic` is suitable for telemetry. The typed `failure.code` identifies the final error. The local `failure.cause` points to the original response with its native result, schema issues and private payload.
+
+```gdscript
+var failure: Http.CallFailure = result.response.call_failure()
+if failure != null and failure.code == Http.DiagnosticCode.INVALID_JSON:
+    print(failure.diagnostic)
+```
+
+Declared required response headers are checked case-insensitively, including on empty responses. HEAD, 204, 205 and 304 skip payload decoding even when a range or default schema matches.
 
 ## Tests
 

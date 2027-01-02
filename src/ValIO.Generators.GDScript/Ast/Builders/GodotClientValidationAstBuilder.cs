@@ -27,6 +27,15 @@ internal static class GodotClientValidationAstBuilder
     /// <summary>Reserves the name of the optional per-operation diagnostic signal.</summary>
     internal const string DiagnosedSignalName = "operation_diagnosed";
 
+    /// <summary>Reserves the opt-in transport signal for clients that publish exchange metadata.</summary>
+    internal const string TransportSignalName = "transport_diagnostic";
+
+    /// <summary>Declares the optional signal for immutable transport events.</summary>
+    /// <returns>A signal carrying scalar metadata for a single call or attempt.</returns>
+    public static GDScriptSignalNode TransportDiagnostic() => new(new(TransportSignalName), [
+        new(new("diagnostic"), TypeOf("Dictionary"))
+    ], new CommentNode("Emits read-only call diagnostics without request values or response bodies."));
+
     /// <summary>Announces the static operation identifier before any preflight checks.</summary>
     /// <returns>The typed entry signal paired with the completion signal.</returns>
     public static GDScriptSignalNode Started() => new(new(StartedSignalName), [
@@ -68,9 +77,18 @@ internal static class GodotClientValidationAstBuilder
 
     /// <summary>Creates one local observation context for each public entry point.</summary>
     /// <param name="operation">The normalized operation before generator-specific naming.</param>
+    /// <param name="transportDiagnostics">Whether to attach the static contract metadata before checking arguments.</param>
     /// <returns>A local declaration shared by the method's early returns.</returns>
-    public static VariableDeclarationStatementNode Operation(IrOperation operation) =>
-        new(new("_operation"), TypeOf("Transport.OperationCall"), Call("_start", Str(operation.OriginalMethodName)));
+    public static VariableDeclarationStatementNode Operation(IrOperation operation, bool transportDiagnostics)
+    {
+        var start = Call("_start", Str(operation.OriginalMethodName));
+        if (transportDiagnostics)
+        {
+            var path = operation.Path.Split('?', '#')[0];
+            start = Invoke(start, "observe_transport", Str(operation.HttpMethod.ToUpperInvariant()), Str(path), Id(TransportSignalName));
+        }
+        return new(new("_operation"), TypeOf("Transport.OperationCall"), start);
+    }
 
     /// <summary>Pairs both public entry points with one start before validation.</summary>
     /// <returns>A method initializing the operation-local clock and phase signal.</returns>

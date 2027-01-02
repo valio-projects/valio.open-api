@@ -4,6 +4,33 @@ info:
   version: "1"
   description: Edit items and attach files.
 paths:
+  /note:
+    post:
+      operationId: setNote
+      requestBody:
+        content:
+          application/json:
+            schema: { type: string, nullable: true }
+      responses:
+        "204": { description: Acknowledged. }
+  /bodyless:
+    get:
+      operationId: readBodyless
+      responses:
+        "2XX":
+          description: A revision or an empty acknowledgement.
+          headers:
+            X-Receipt:
+              required: true
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemResult" }
+        default:
+          description: A conflict unless HTTP forbids a body.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EditConflict" }
   /items/{item-id}:
     post:
       operationId: changeItem

@@ -14,15 +14,13 @@ public sealed class GDScriptOptionsDescriptor : IGeneratorOptionsDescriptor
     {
         var issues = new List<string>();
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        bool? contracts = null;
+        var switches = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         foreach (var (key, value) in rawOptions)
         {
-            if (key.Equals("generateContracts", StringComparison.OrdinalIgnoreCase))
+            if (key.ToLowerInvariant() is "generatecontracts" or "transportdiagnostics")
             {
-                if (contracts.HasValue || value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                if (value.ValueKind is not (JsonValueKind.True or JsonValueKind.False) || !switches.TryAdd(key, value.GetBoolean()))
                     issues.Add($"Expected a single boolean for '{key}'.");
-                else
-                    contracts = value.GetBoolean();
             }
             else if (key.ToLowerInvariant() is not ("stack" or "transport" or "transportpath" or "validationpath"))
                 issues.Add($"Unsupported GDScript option '{key}'.");
@@ -36,7 +34,8 @@ public sealed class GDScriptOptionsDescriptor : IGeneratorOptionsDescriptor
             Transport = values.GetValueOrDefault("transport", "httprequest").ToLowerInvariant(),
             TransportPath = values.GetValueOrDefault("transportPath", GDScriptGenerationOptions.DefaultTransportPath),
             ValidationPath = values.GetValueOrDefault("validationPath", GDScriptGenerationOptions.DefaultValidationPath),
-            GenerateContracts = contracts ?? true
+            GenerateContracts = switches.GetValueOrDefault("generateContracts", true),
+            TransportDiagnostics = switches.GetValueOrDefault("transportDiagnostics")
         };
     }
 
@@ -73,6 +72,8 @@ public sealed class GDScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         new("validationPath", "Diagnostic result script shared by models and the HTTP transport.",
             GDScriptGenerationOptions.DefaultValidationPath, false, Group: "Client"),
         new("generateContracts", "Emit separate typed requests, parameters and responses for operations.",
-            "true", false, OptionKind.Bool, Group: "Client")
+            "true", false, OptionKind.Bool, Group: "Client"),
+        new("transportDiagnostics", "Emit safe transport events with the OpenAPI route template and validated correlation IDs.",
+            "false", false, OptionKind.Bool, Group: "Client")
     ];
 }

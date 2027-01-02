@@ -6,6 +6,22 @@ namespace ValIO.Generators.GDScript.Ast.Builders;
 /// <summary>Shares exact, wildcard and fallback precedence between decoding and typed response accessors.</summary>
 internal static class GodotResponseSelection
 {
+    /// <summary>HTTP statuses that do not carry a representation even when a fallback schema matches.</summary>
+    private static readonly int[] BodylessStatuses = [204, 205, 304];
+
+    /// <summary>Finds bodyless HTTP statuses that could match this declaration.</summary>
+    /// <param name="response">An exact status, wildcard or fallback response.</param>
+    /// <returns>Statuses requiring a bypass of schema decoding and typed payload assignment.</returns>
+    public static IEnumerable<int> BodylessMatches(IrResponse response)
+    {
+        var code = response.StatusCode;
+        foreach (var status in BodylessStatuses)
+            if (code.Equals("default", StringComparison.OrdinalIgnoreCase) ||
+                code.Equals($"{status / 100}XX", StringComparison.OrdinalIgnoreCase) ||
+                int.TryParse(code, out var exact) && exact == status)
+                yield return status;
+    }
+
     /// <summary>Identifies JSON media types, including vendor types and charset parameters.</summary>
     /// <param name="media">The original media type.</param>
     /// <returns>Whether the transport parses this representation as JSON.</returns>

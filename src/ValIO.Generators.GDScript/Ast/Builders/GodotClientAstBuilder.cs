@@ -48,6 +48,8 @@ internal sealed class GodotClientAstBuilder(
             GodotClientValidationAstBuilder.DiagnosedSignalName, GodotClientValidationAstBuilder.StartedSignalName,
             GodotClientValidationAstBuilder.PhaseSignalName, "_start"
         };
+        if (options.TransportDiagnostics)
+            names.Add(GodotClientValidationAstBuilder.TransportSignalName);
         var contracts = new List<(string Name, string Target, IrOperation Operation, IReadOnlyList<GodotArgument> Arguments)>();
         var needsRequestError = false;
         var validators = new GodotParameterValidationAstBuilder(naming, document);
@@ -62,9 +64,10 @@ internal sealed class GodotClientAstBuilder(
             }
 
             var name = GDScriptNames.Unique(GDScriptNames.Identifier(naming, operation.MethodName), names);
-            var arguments = GodotArgument.Bind(operation, naming, document);
+            var arguments = GodotArgument.Bind(operation, naming, document, options.TransportDiagnostics);
             var target = options.GenerateContracts ? GDScriptNames.Unique("_execute_" + name, names) : name;
-            var checksRequest = BuildMethod(methods, name, target, operation, arguments, validators, bodies, decoder);
+            var checksRequest = BuildMethod(methods, name, target, operation, arguments, validators, bodies, decoder,
+                options.TransportDiagnostics);
             needsRequestError |= options.GenerateContracts || checksRequest;
             if (options.GenerateContracts)
                 contracts.Add((name, target, operation, arguments));
@@ -90,7 +93,8 @@ internal sealed class GodotClientAstBuilder(
             files.Add(folder + "response.gd", responses.BuildFile(operation, options.TransportPath));
 
             var wrapper = GDScriptNames.Unique(name + "_request", names);
-            methods.Add(GodotRequestAstBuilder.BuildMethod(target, wrapper, request, response, operation, arguments));
+            methods.Add(GodotRequestAstBuilder.BuildMethod(target, wrapper, request, response, operation, arguments,
+                options.TransportDiagnostics));
         }
 
         if (needsRequestError)
@@ -117,6 +121,7 @@ internal sealed class GodotClientAstBuilder(
             GodotClientValidationAstBuilder.Phase(),
             GodotClientValidationAstBuilder.Completed(),
             GodotClientValidationAstBuilder.Diagnosed(),
+            .. options.TransportDiagnostics ? new[] { GodotClientValidationAstBuilder.TransportDiagnostic() } : Array.Empty<GDScriptSignalNode>(),
             new PropertyDeclarationNode(new("_transport"), TypeOf("Transport")),
             new MethodDeclarationNode(new("_init"), TypeOf("void"),
                 [new ParameterDeclarationNode(new("transport"), TypeOf("Transport"))],
@@ -136,10 +141,11 @@ internal sealed class GodotClientAstBuilder(
     /// <param name="validators">Shared parameter checks for paths, queries and headers.</param>
     /// <param name="decoder">The status dispatcher and shared payload readers.</param>
     /// <param name="bodies">The outgoing payload preparation and validation rules.</param>
+    /// <param name="transportDiagnostics">Whether to attach exchange metadata at the positional entry point.</param>
     /// <returns>Whether the operation requires a local validation result.</returns>
     private bool BuildMethod(List<MethodDeclarationNode> methods, string name, string target,
         IrOperation operation, IReadOnlyList<GodotArgument> arguments, GodotParameterValidationAstBuilder validators,
-        GodotRequestBodyAstBuilder bodies, GodotResponseDecoderAstBuilder decoder)
+        GodotRequestBodyAstBuilder bodies, GodotResponseDecoderAstBuilder decoder, bool transportDiagnostics)
     {
         var parameters = new List<ParameterDeclarationNode>();
         foreach (var argument in arguments)
@@ -154,22 +160,29 @@ internal sealed class GodotClientAstBuilder(
         var statements = new List<StatementNode>();
         validators.Validate(arguments, statements);
         var serializationIndex = statements.Count;
-        var body = bodies.Build(operation.RequestBody, statements);
+        var trackPresence = target != name && TracksBodyPresence(operation.RequestBody);
+        var body = bodies.Build(operation.RequestBody, statements, trackPresence);
         var requestChecks = statements.Count > 0;
         statements.Insert(serializationIndex, GodotClientValidationAstBuilder.Enter("SERIALIZATION"));
         if (requestChecks)
             statements.Insert(0, GodotRequestAstBuilder.NewValidation());
-        var entry = GodotClientValidationAstBuilder.Operation(operation);
+        var entry = GodotClientValidationAstBuilder.Operation(operation, transportDiagnostics);
         var documentation = GodotOperationDocumentation.Method(operation, arguments, grouped: false);
         if (target == name)
             statements.Insert(0, entry);
         else
         {
-            var execute = Invoke(Id("self"), target, [Id("_operation"), .. arguments.Select(a => Id(a.Name))]);
+            var values = new List<ExpressionNode> { Id("_operation") };
+            if (trackPresence)
+                values.Add(BodyPresent());
+            values.AddRange(arguments.Select(a => Id(a.Name)));
+            var execute = Invoke(Id("self"), target, [.. values]);
             methods.Add(new MethodDeclarationNode(new(name), TypeOf("Transport.Response"), parameters,
                 new BlockNode([entry, new ReturnStatementNode(new AwaitExpressionNode(execute))]),
                 isAsync: true, documentation: documentation));
             parameters = [new(new("_operation"), TypeOf("Transport.OperationCall")), .. parameters];
+            if (trackPresence)
+                parameters.Insert(1, new(new("_body_present"), TypeOf("bool")));
             documentation = new CommentNode("Executes an operation that has already started.");
         }
         var paths = arguments.Where(argument => argument.Group == "path")
@@ -177,7 +190,7 @@ internal sealed class GodotClientAstBuilder(
         var pathExpression = OpenApiPathExpressionBuilder.Build(operation,
             parameter => Invoke(Id("Transport"), "encode_path_segment", Id(paths[parameter])));
         var query = WireValues(arguments, "query");
-        var headers = BuildHeaders(operation, arguments, statements);
+        var headers = BuildHeaders(operation, arguments, statements, body);
         var method = Member(Id("HTTPClient"), "METHOD_" + operation.HttpMethod.ToUpperInvariant());
         statements.Add(GodotClientValidationAstBuilder.Enter("REQUEST"));
         // A client retained across scene changes can outlive its transport node.
@@ -224,9 +237,10 @@ internal sealed class GodotClientAstBuilder(
     /// <param name="operation">The selected operation and its content type.</param>
     /// <param name="arguments">Bound header arguments.</param>
     /// <param name="statements">The statements before the transport call.</param>
+    /// <param name="payload">The prepared wire value, including explicitly serialized JSON null.</param>
     /// <returns>The wire header dictionary or a local initialized before the call.</returns>
     private static ExpressionNode BuildHeaders(IrOperation operation, IReadOnlyList<GodotArgument> arguments,
-        List<StatementNode> statements)
+        List<StatementNode> statements, ExpressionNode payload)
     {
         var headers = WireValues(arguments, "headers");
         if (operation.RequestBody is not { } body || GDScriptFormAstBuilder.IsForm(body) ||
@@ -244,7 +258,8 @@ internal sealed class GodotClientAstBuilder(
         var local = Id("_headers");
         statements.Add(new VariableDeclarationStatementNode(local.Identifier, TypeOf("Dictionary"),
             new GDScriptDictionaryExpressionNode(headers)));
-        statements.Add(new IfStatementNode(BodyPresent(), new BlockNode([Assign(Index(local, key), mime)])));
+        var present = new BinaryExpressionNode(payload, BinaryOperator.NotEqual, Null());
+        statements.Add(new IfStatementNode(present, new BlockNode([Assign(Index(local, key), mime)])));
         return local;
     }
 

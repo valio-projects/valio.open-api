@@ -54,6 +54,30 @@ public sealed class PipelineTests
             .Contain("func get_entry(").And.NotContain("operations/").And.NotContain("func get_entry_request(");
     }
 
+    /// <summary>Checks that enabling diagnostics binds the same static metadata to each public entry point.</summary>
+    /// <param name="contracts">Whether the generated client also accepts typed request objects.</param>
+    /// <returns>A task that completes after comparing the generated scripts with diagnostics off and on.</returns>
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task TransportDiagnosticsUseContractMetadataOnlyWhenEnabled(bool contracts)
+    {
+        var plain = await GenerateAsync(LoopbackContract, options: new GDScriptGenerationOptions { GenerateContracts = contracts });
+        var observed = await GenerateAsync(LoopbackContract, options: new GDScriptGenerationOptions
+        {
+            GenerateContracts = contracts,
+            TransportDiagnostics = true
+        });
+
+        plain.Single(file => file.RelativePath == "api_client.gd").Content.Should()
+            .NotContain("transport_diagnostic").And.NotContain("observe_transport");
+        observed.Single(file => file.RelativePath == "api_client.gd").Content.Should()
+            .Contain("signal transport_diagnostic(diagnostic: Dictionary)")
+            .And.Contain("_start(\"changeItem\").observe_transport(\"POST\", \"/items/{item-id}\", transport_diagnostic)",
+                Exactly.Times(contracts ? 2 : 1));
+        observed.Where(file => file.RelativePath != "api_client.gd")
+            .Should().Equal(plain.Where(file => file.RelativePath != "api_client.gd"));
+    }
+
     /// <summary>Checks editor documentation on the operation, each request location, response and JSON model.</summary>
     /// <returns>A task that completes after locating all OpenAPI descriptions in Godot documentation comments.</returns>
     [Test]
@@ -223,6 +247,44 @@ public sealed class PipelineTests
         upload.ToArray().Should().Equal(0, 255, 13, 10, 128, 0);
     }
 
+    /// <summary>Checks diagnostics against actual HTTPRequest dispatch, response bytes and schema decoding.</summary>
+    /// <returns>A task that completes after the native client has checked the HTTP and local failure cases.</returns>
+    /// <exception cref="IgnoreException">No Godot executable is configured or available on PATH.</exception>
+    /// <exception cref="IOException">The server cannot bind or a project resource cannot be copied.</exception>
+    [Test]
+    [Category("NativeIntegration")]
+    public async Task TransportDiagnosticsObserveRealExchangesWithoutChangingResults()
+    {
+        var godot = RequireGodot();
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(server => server.Listen(IPAddress.Loopback, 0));
+        await using var app = builder.Build();
+        app.MapPost("/items/{id}", async (HttpContext context, string id) =>
+        {
+            context.Response.Headers["X-Private"] = "private-header";
+            if (id == "pending")
+                await Task.Delay(TimeSpan.FromSeconds(1), context.RequestAborted);
+            if (id == "retry")
+                return Results.Json(new { revision = 2 });
+            context.Response.Headers["X-Response-ID"] = "fe87eb5f-67f3-484c-8091-511a854cacb8";
+            if (id == "malformed")
+                return Results.Text("{", "application/json");
+            if (id == "invalid")
+                return Results.Json(new { revision = "private-invalid" });
+            if (id == "conflict")
+            {
+                context.Response.Headers["Retry-After"] = "45";
+                return Results.Json(new { reason = "private-conflict" }, statusCode: 409);
+            }
+            return Results.Json(new { revision = 1 });
+        });
+        await app.StartAsync();
+        await RunProjectAsync(godot, "diagnostics_test.gd", "VALIO_DIAGNOSTICS_OK", [("client", LoopbackContract)],
+            app.Urls.Single(), options: new GDScriptGenerationOptions { TransportDiagnostics = true });
+        await app.StopAsync();
+    }
+
     /// <summary>Writes generated packages, the complete HTTP addon and one consumer into an isolated Godot project.</summary>
     /// <param name="godot">The Godot 4 executable.</param>
     /// <param name="script">The consumer script from the test runtime directory.</param>
@@ -230,10 +292,12 @@ public sealed class PipelineTests
     /// <param name="packages">Each target folder paired with the OpenAPI fixture used to generate it.</param>
     /// <param name="serverUrl">An optional loopback address passed to the consumer.</param>
     /// <param name="editor">Run the consumer as an EditorPlugin instead of a game script.</param>
+    /// <param name="options">Optional generator switches applied to each package for this consumer.</param>
     /// <returns>A task that completes after executing the generated scripts and removing the project.</returns>
     /// <exception cref="IOException">A test resource cannot be copied or removed.</exception>
     private static async Task RunProjectAsync(string godot, string script, string marker,
-        (string Folder, string Fixture)[] packages, string? serverUrl = null, bool editor = false)
+        (string Folder, string Fixture)[] packages, string? serverUrl = null, bool editor = false,
+        GDScriptGenerationOptions? options = null)
     {
         var project = Directory.CreateTempSubdirectory("valio-godot-");
         try
@@ -241,7 +305,7 @@ public sealed class PipelineTests
             foreach (var (folder, fixture) in packages)
             {
                 await using var sink = new DiskOutputSink(Path.Combine(project.FullName, folder));
-                await sink.WriteAsync(await GenerateAsync(fixture));
+                await sink.WriteAsync(await GenerateAsync(fixture, options: options));
             }
             await File.WriteAllTextAsync(Path.Combine(project.FullName, "project.godot"), "config_version=5\n");
             const string addon = "addons/valio";

@@ -58,10 +58,11 @@ internal sealed class GodotResponseDecoderAstBuilder(
             new BlockNode([Assign(Member(response, "error"), Str("HTTP_ERROR"))])));
         statements.Add(GodotClientValidationAstBuilder.Enter("DESERIALIZATION", response: true));
 
+        var head = operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase);
         foreach (var item in operation.Responses)
             if (int.TryParse(item.StatusCode, out var exact) && exact is >= 100 and < 600)
                 statements.Add(new IfStatementNode(new BinaryExpressionNode(status, BinaryOperator.Equal, Num(exact)),
-                    new BlockNode([Complete(item)])));
+                    Complete(item, head)));
 
         foreach (var item in operation.Responses)
         {
@@ -69,33 +70,52 @@ internal sealed class GodotResponseDecoderAstBuilder(
                 || item.StatusCode[0] is < '1' or > '5') continue;
             var first = (item.StatusCode[0] - '0') * 100;
             var upper = new IfStatementNode(new BinaryExpressionNode(status, BinaryOperator.LessThan, Num(first + 100)),
-                new BlockNode([Complete(item)]));
+                Complete(item, head));
             statements.Add(new IfStatementNode(new BinaryExpressionNode(status, BinaryOperator.GreaterThanOrEqual, Num(first)),
                 new BlockNode([upper])));
         }
 
         var fallback = operation.Responses.FirstOrDefault(r => r.StatusCode.Equals("default", StringComparison.OrdinalIgnoreCase));
-        statements.Add(fallback is null ? finish : Complete(fallback));
+        if (fallback is null)
+            statements.Add(finish);
+        else
+            statements.AddRange(Complete(fallback, head).Statements);
     }
 
     /// <summary>Selects a shared decoder, keeping explicitly empty statuses out of fallback processing.</summary>
     /// <param name="contract">The selected status and its available representations.</param>
-    /// <returns>One completion call with the original or validated transport response.</returns>
-    private ReturnStatementNode Complete(IrResponse contract)
+    /// <param name="head">Whether the operation only returns headers regardless of its declared representation.</param>
+    /// <returns>Required header guards followed by completion with the original or validated response.</returns>
+    private BlockNode Complete(IrResponse contract, bool head)
     {
         var response = Id("response");
+        var finish = GodotClientValidationAstBuilder.Report(response);
+        var statements = new List<StatementNode>();
+        foreach (var header in contract.Headers.Where(item => item.IsRequired))
+            statements.Add(new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot,
+                Invoke(response, "require_header", Str(header.Name))), new BlockNode([finish])));
+
         var media = GodotResponseSelection.MediaTypes(contract);
         var type = GodotResponseSelection.JsonType(contract);
         var json = media.Count == 0 || media.Any(GodotResponseSelection.IsJson);
         var bytes = media.Any(m => !GodotResponseSelection.IsJson(m));
         if (type is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Void }) type = null;
-        if (type == null && media.Count == 0)
-            return GodotClientValidationAstBuilder.Report(response);
+        if (head || type == null && media.Count == 0)
+            return new BlockNode([.. statements, finish]);
+        // A range or default schema must not impose a payload on a bodyless HTTP status.
+        foreach (var status in GodotResponseSelection.BodylessMatches(contract))
+        {
+            if (int.TryParse(contract.StatusCode, out _))
+                return new BlockNode([.. statements, finish]);
+            statements.Add(new IfStatementNode(new BinaryExpressionNode(Member(response, "status"), BinaryOperator.Equal,
+                Num(status)), new BlockNode([finish])));
+        }
         var method = contract.MediaTypes.Any(item => GodotResponseSelection.IsJson(item.Name) &&
             !IrTypeComparer.AreSemanticallyEqual(item.Type, type, ignorePresence: false))
             ? SelectMedia(contract, bytes)
             : ReaderMethod(type, json, bytes);
-        return GodotClientValidationAstBuilder.Report(Invoke(Id("ResponseDecoder"), method, response));
+        statements.Add(GodotClientValidationAstBuilder.Report(Invoke(Id("ResponseDecoder"), method, response)));
+        return new BlockNode(statements);
     }
 
     /// <summary>Chooses a schema by the HTTP Content-Type before decoding any fields.</summary>
