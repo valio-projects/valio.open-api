@@ -12,10 +12,28 @@ namespace ValIO.Generators.Ruby;
 /// Maps IR types to Ruby AST type nodes. Ruby is duck-typed, so the rendered
 /// type strings are mostly used for YARD-style documentation comments.
 /// </summary>
+/// <param name="options">The configuration to retain for document-specific type mappings.</param>
 public sealed class RubyIrTypeMapper(RubyGenerationOptions? options = null) : IIrTypeMapper
 {
+    /// <summary>Holds the generator configuration shared across invocations.</summary>
     private readonly RubyGenerationOptions _options = options ?? new RubyGenerationOptions();
 
+    /// <summary>Resolves named scalar and collection aliases for the current document.</summary>
+    /// <value>The local document index, or null for a standalone mapper.</value>
+    private IrDocumentContext? Context { get; init; }
+
+    /// <summary>Creates a document-scoped mapper without mutating the shared registration.</summary>
+    /// <param name="context">The declarations used by model and operation types.</param>
+    /// <returns>A mapper which expands named wire values rather than referring to empty classes.</returns>
+    internal RubyIrTypeMapper ForDocument(IrDocumentContext context) => new(_options) { Context = context };
+
+    /// <summary>Looks up the type represented by a named wire value.</summary>
+    /// <param name="reference">The nominal schema reference.</param>
+    /// <returns>The alias target, or null for an object, enum or unknown declaration.</returns>
+    internal IrType? ResolveAlias(IrModelReference reference) =>
+        Context?.ModelsByName.GetValueOrDefault(reference.ModelName)?.ScalarType;
+
+    /// <inheritdoc />
     public TypeNode MapType(IrType irType) => irType switch
     {
         IrPrimitiveType p     => MapPrimitive(p),
@@ -23,6 +41,7 @@ public sealed class RubyIrTypeMapper(RubyGenerationOptions? options = null) : II
         IrDictionaryType dict => new GenericTypeNode(new IdentifierNode("Hash"), [MapType(dict.KeyType), MapType(dict.ValueType)]),
         IrNullableType n      => new NullableTypeNode(MapType(n.InnerType)),
         IrOptionalType o      => MapType(o.InnerType),
+        IrModelReference r when ResolveAlias(r) is { } alias => MapType(alias),
         IrModelReference r    => new SimpleTypeNode(new IdentifierNode(r.ModelName)),
         // Ruby has no native union / intersection types — fall back to Object.
         IrUnionType        => AnyType(),
@@ -30,6 +49,9 @@ public sealed class RubyIrTypeMapper(RubyGenerationOptions? options = null) : II
         _                  => AnyType(),
     };
 
+    /// <summary>Maps a primitive value to its Ruby documentation type.</summary>
+    /// <param name="p">The primitive schema.</param>
+    /// <returns>The Ruby class or conventional YARD type name.</returns>
     private static SimpleTypeNode MapPrimitive(IrPrimitiveType p) => p.PrimitiveKind switch
     {
         IrPrimitiveKind.String    => new SimpleTypeNode(new IdentifierNode("String"),  isPrimitive: true),
@@ -51,9 +73,12 @@ public sealed class RubyIrTypeMapper(RubyGenerationOptions? options = null) : II
         _                         => AnyType(),
     };
 
+    /// <summary>Represents a value whose type cannot be narrowed.</summary>
+    /// <returns>The Ruby Object type.</returns>
     private static SimpleTypeNode AnyType() =>
         new SimpleTypeNode(new IdentifierNode("Object"), isPrimitive: true);
 
+    /// <inheritdoc />
     public bool IsOptionalInLanguage(IrProperty property) =>
         property.Type is IrOptionalType || !property.IsRequired;
 
@@ -61,8 +86,11 @@ public sealed class RubyIrTypeMapper(RubyGenerationOptions? options = null) : II
     /// Returns the model/enum name referenced by this IR type (for <c>require</c>
     /// collection), or null when no require is required.
     /// </summary>
+    /// <param name="irType">The value whose referenced declaration should be imported.</param>
+    /// <returns>The file's declaration name or null for built-in values.</returns>
     public string? GetImportTarget(IrType irType) => irType switch
     {
+        IrModelReference r when ResolveAlias(r) is { } alias => GetImportTarget(alias),
         IrModelReference r    => r.ModelName,
         IrArrayType arr       => GetImportTarget(arr.ElementType),
         IrDictionaryType dict => GetImportTarget(dict.ValueType) ?? GetImportTarget(dict.KeyType),

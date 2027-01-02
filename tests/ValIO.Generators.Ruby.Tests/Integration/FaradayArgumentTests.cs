@@ -30,7 +30,7 @@ public sealed class FaradayArgumentTests
                 if body.nil?
                   raise ArgumentError.new('Required request body is missing')
                 end
-                response = @conn.post("/items/#{item_id}") do |req|
+                response = @conn.post("/items/#{::URI.encode_www_form_component(item_id.to_s).gsub('+', '%20')}") do |req|
                   req.params['include.tags'] = include_tags
                   req.params['page'] = page unless page.nil?
             """.ReplaceLineEndings("\n"));
@@ -38,19 +38,24 @@ public sealed class FaradayArgumentTests
         source.Should().NotContain("if page.nil?");
     }
 
-    /// <summary>Ensures optional and nullable contracts retain the existing nil handling.</summary>
+    /// <summary>Distinguishes omission from an explicitly required JSON null.</summary>
     [Test]
-    public void OptionalAndNullableArgumentsKeepTheirNilHandling()
+    public void OptionalAndNullableBodiesDistinguishOmissionFromNull()
     {
         var text = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
         var nullable = new IrNullableType { InnerType = text };
         var union = new IrUnionType { Types = [text, new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Null }] };
 
-        foreach (var source in new[] { Render(text, false), Render(nullable, true), Render(union, true) })
+        var optional = Render(text, false);
+        optional.Should().Contain("def update(item_id, body = nil, include_tags: nil, page: nil)");
+        optional.Should().Contain("req.body = JSON.generate(body) unless body.nil?");
+        optional.Should().Contain("req.headers['Content-Type'] = 'application/json' unless body.nil?");
+
+        foreach (var source in new[] { Render(nullable, true), Render(union, true) })
         {
             source.Should().Contain("if item_id.nil?");
             source.Should().Contain("req.params['include.tags'] = include_tags unless include_tags.nil?");
-            source.Should().Contain("req.body = JSON.generate(body) unless body.nil?");
+            source.Should().Contain("req.body = JSON.generate(body)\n");
             source.Should().NotContain("if include_tags.nil?");
             source.Should().NotContain("if body.nil?");
         }

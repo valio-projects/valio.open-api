@@ -14,25 +14,38 @@ namespace ValIO.Generators.Ruby.Ast.Builders;
 /// <summary>
 /// Builds a Ruby <c>class</c> named <c>{Tag}Service</c> wrapping a Faraday
 /// connection for one <see cref="IrClient"/>. Each <see cref="IrOperation"/>
-/// becomes a <c>def</c> that issues a Faraday request and
-/// return the parsed response body.
+/// becomes a <c>def</c> that issues a Faraday request and returns its response body.
 /// </summary>
 /// <param name="namingConverter">The naming policy for Ruby declarations.</param>
-/// <param name="typeMapper">The mapper used by other Ruby artifacts.</param>
+/// <param name="typeMapper">The mapper resolving named aliases for request validation.</param>
 public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, RubyIrTypeMapper typeMapper)
 {
+    /// <summary>Names the shared runtime used by instrumented service files.</summary>
+    internal const string DiagnosticsModule = "valio_faraday_diagnostics";
 
-    public RubyFileNode BuildFile(IrClient client)
+    /// <summary>Distinguishes an omitted nullable JSON body from an explicitly supplied nil.</summary>
+    private const string MissingBody = "VALIO_UNSET_BODY";
+
+    /// <summary>Builds a service with the standard Faraday calling convention.</summary>
+    /// <param name="client">The source service and its operations.</param>
+    /// <returns>The Ruby service file.</returns>
+    public RubyFileNode BuildFile(IrClient client) => BuildFile(client, transportDiagnostics: false);
+
+    /// <summary>Builds the service and optionally instruments its Faraday calls.</summary>
+    /// <param name="client">The source service and its operations.</param>
+    /// <param name="transportDiagnostics">Whether to generate the diagnostic observer and call stages.</param>
+    /// <returns>The Ruby service file and its runtime requirements.</returns>
+    public RubyFileNode BuildFile(IrClient client, bool transportDiagnostics)
     {
         var className = ToServiceClassName(client.Name);
-        var members = new List<DeclarationNode>
-        {
-            BuildInitializer(),
-        };
+        var members = new List<DeclarationNode>();
+        if (client.Operations.Any(op => op.RequestBody is { } body && NeedsMissingBody(body)))
+            members.Add(new RubyConstantNode(new(MissingBody), Member(Member(Ref("Object"), "new"), "freeze")));
+        members.Add(BuildInitializer(transportDiagnostics));
 
         foreach (var op in client.Operations)
         {
-            members.Add(BuildOperationMethod(op));
+            members.Add(BuildOperationMethod(op, transportDiagnostics));
         }
 
         var classNode = new RubyClassNode(
@@ -42,40 +55,75 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
             documentation: new CommentNode($"Faraday-based HTTP service for {client.Name}.", CommentKind.MultiLine));
 
         var requires = new List<string> { "faraday", "json" };
-        return new RubyFileNode(classes: [classNode], requires: requires);
+        if (client.Operations.Any(operation => operation.PathParameters.Count > 0))
+            requires.Add("uri");
+        return new RubyFileNode(classes: [classNode], requires: requires,
+            relativeRequires: transportDiagnostics ? [DiagnosticsModule] : []);
     }
 
     /// <summary>Builds the constructor that stores the supplied Faraday connection.</summary>
+    /// <param name="transportDiagnostics">Whether to expose an optional diagnostic observer.</param>
     /// <returns>The connection initializer.</returns>
-    private static RubyMethodNode BuildInitializer() =>
-        new(new("initialize"), [new(new("conn"), type: null)], new BlockNode([Assign(Ref("@conn"), Ref("conn"))]));
+    private static RubyMethodNode BuildInitializer(bool transportDiagnostics)
+    {
+        var parameters = new List<ParameterDeclarationNode> { new(new("conn"), type: null) };
+        var statements = new List<StatementNode> { Assign(Ref("@conn"), Ref("conn")) };
+        if (transportDiagnostics)
+        {
+            parameters.Add(new(new("on_valio_diagnostic"), type: null, defaultValue: new LiteralExpressionNode(null, LiteralKind.Null)));
+            statements.Add(Assign(Ref("@valio_diagnostic_observer"), Ref("on_valio_diagnostic")));
+        }
+
+        return new RubyMethodNode(new("initialize"), parameters, new BlockNode(statements));
+    }
 
     /// <summary>Creates a Faraday service method for one HTTP operation.</summary>
     /// <param name="op">The source operation.</param>
+    /// <param name="transportDiagnostics">Whether to instrument the operation.</param>
     /// <returns>The method and its request statements.</returns>
-    private RubyMethodNode BuildOperationMethod(IrOperation op)
+    private RubyMethodNode BuildOperationMethod(IrOperation op, bool transportDiagnostics)
     {
         var methodName = namingConverter.ToSnakeCase(op.MethodName);
         var parameters = new List<ParameterDeclarationNode>();
+        var used = new HashSet<string>(StringComparer.Ordinal) { "req", "response" };
+        if (op.RequestBody is not null)
+            used.Add("body");
+        var names = new Dictionary<IrParameter, string>(ReferenceEqualityComparer.Instance);
+        foreach (var parameter in op.PathParameters.Concat(op.QueryParameters).Concat(op.HeaderParameters))
+            names[parameter] = RubyArgumentNames.Allocate(namingConverter.ToSnakeCase(parameter.Name), used);
 
         foreach (var p in op.PathParameters)
         {
-            parameters.Add(new(new(namingConverter.ToSnakeCase(p.Name)), type: null));
+            parameters.Add(new(new(names[p]), type: null));
         }
 
-        if (op.RequestBody != null)
+        if (op.RequestBody is { } requestBody)
         {
-            parameters.Add(new(new("body"), type: null));
+            if (requestBody.IsRequired)
+                parameters.Add(new(new("body"), type: null));
+            else
+                parameters.Add(new(new("body"), type: null, isRequired: false,
+                    defaultValue: NeedsMissingBody(requestBody) ? Ref(MissingBody) : new LiteralExpressionNode(null, LiteralKind.Null),
+                    metadata: new Dictionary<string, object> { [RubyMethodNode.PositionalDefault] = true }));
         }
 
-        foreach (var p in op.QueryParameters)
+        foreach (var p in op.QueryParameters.Concat(op.HeaderParameters))
         {
-            var snake = namingConverter.ToSnakeCase(p.Name);
-            // All query params get a `nil` default to keep the call site flexible.
-            parameters.Add(new(new(snake), type: null, defaultValue: new LiteralExpressionNode(null, LiteralKind.Null)));
+            parameters.Add(new(new(names[p]), type: null, defaultValue: new LiteralExpressionNode(null, LiteralKind.Null)));
         }
 
-        var body = BuildMethodBody(op);
+        var diagnosticName = "_valio_call";
+        while (transportDiagnostics && parameters.Any(parameter => parameter.Name.Name == diagnosticName))
+            diagnosticName += "_";
+
+        var body = BuildMethodBody(op, names, transportDiagnostics ? Ref(diagnosticName) : null);
+        if (transportDiagnostics)
+        {
+            var path = op.Path.Split('?', '#')[0];
+            var track = new CallExpressionNode(Member(Ref("::ValioFaradayCallDiagnostics"), "track"),
+                [Text(op.OriginalMethodName), Text(op.HttpMethod.ToUpperInvariant()), Text(path), Ref("@valio_diagnostic_observer")]);
+            body = new BlockNode([new ExpressionStatementNode(new RubyCallWithBlockNode(track, new(diagnosticName), body))]);
+        }
 
         return new RubyMethodNode(
             new IdentifierNode(methodName),
@@ -97,25 +145,26 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
 
     /// <summary>Builds the HTTP request block and the response body expression.</summary>
     /// <param name="op">The current HTTP operation.</param>
+    /// <param name="names">The local parameter names, independent of the wire keys.</param>
+    /// <param name="diagnostic">The per-call diagnostic state, when enabled.</param>
     /// <returns>The executable statements for the generated method.</returns>
-    private BlockNode BuildMethodBody(IrOperation op)
+    private BlockNode BuildMethodBody(IrOperation op, IReadOnlyDictionary<IrParameter, string> names, IdentifierExpressionNode? diagnostic)
     {
         var statements = new List<StatementNode>();
         foreach (var parameter in op.PathParameters)
         {
             if (parameter.IsRequired && !AllowsNil(parameter.Type))
-                statements.Add(RequireValue(Ref(namingConverter.ToSnakeCase(parameter.Name)), $"path parameter {parameter.OriginalName}"));
+                statements.Add(RequireValue(Ref(names[parameter]), $"path parameter {parameter.OriginalName}"));
         }
 
-        var path = OpenApiPathExpressionBuilder.Build(op, parameter => Ref(namingConverter.ToSnakeCase(parameter.Name)));
+        var path = OpenApiPathExpressionBuilder.Build(op, parameter => EncodeSegment(Ref(names[parameter])));
         var verb = op.HttpMethod.ToLowerInvariant();
         var call = new CallExpressionNode(Member(Ref("@conn"), verb), [path]);
         var request = Ref("req");
         var block = new List<StatementNode>();
-
         foreach (var parameter in op.QueryParameters)
         {
-            var value = Ref(namingConverter.ToSnakeCase(parameter.Name));
+            var value = Ref(names[parameter]);
             var slot = new IndexAccessExpressionNode(Member(request, "params"), Text(parameter.OriginalName));
             var required = parameter.IsRequired && !AllowsNil(parameter.Type);
             if (required)
@@ -124,36 +173,99 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
             block.Add(required ? write : UnlessNil(value, write));
         }
 
+        foreach (var parameter in op.HeaderParameters)
+        {
+            var value = Ref(names[parameter]);
+            var key = Text(parameter.OriginalName);
+            if (parameter.IsRequired && !AllowsNil(parameter.Type))
+            {
+                var configured = new IndexAccessExpressionNode(Member(Ref("@conn"), "headers"), key);
+                statements.Add(new IfStatementNode(Member(value, "nil?"), new BlockNode([
+                    RequireValue(configured, $"header parameter {parameter.OriginalName}")
+                ])));
+            }
+            var slot = new IndexAccessExpressionNode(Member(request, "headers"), key);
+            block.Add(UnlessNil(value, Assign(slot, Member(value, "to_s"))));
+        }
+        if (diagnostic is not null)
+            block.Add(DiagnosticCall(diagnostic, "request_headers", request));
+
         if (op.RequestBody is { } requestBody)
         {
             var body = Ref("body");
-            var required = requestBody.IsRequired && !AllowsNil(requestBody.Type);
-            if (required)
+            if (requestBody.IsRequired && !AllowsNil(requestBody.Type))
                 statements.Add(RequireValue(body, "request body"));
-            ExpressionNode encoded = body;
-            if (requestBody.IsJson)
-            {
-                var contentType = new IndexAccessExpressionNode(Member(request, "headers"), Text("Content-Type"));
-                block.Add(Assign(contentType, Text("application/json")));
-                encoded = new CallExpressionNode(Member(Ref("JSON"), "generate"), [body]);
-            }
-            var write = Assign(Member(request, "body"), encoded);
-            block.Add(required ? write : UnlessNil(body, write));
+            WriteBody(block, request, requestBody, body);
+        }
+
+        if (diagnostic is not null)
+        {
+            statements.Add(DiagnosticCall(diagnostic, "serializing"));
+            block.Add(DiagnosticCall(diagnostic, "sending"));
         }
 
         var send = new RubyCallWithBlockNode(call, new("req"), new BlockNode(block));
         statements.Add(new VariableDeclarationStatementNode(new("response"), initializer: send));
+        if (diagnostic is not null)
+            statements.Add(DiagnosticCall(diagnostic, "receive", Ref("response")));
         statements.Add(new ExpressionStatementNode(Member(Ref("response"), "body")));
         return new BlockNode(statements);
     }
 
+    /// <summary>Escapes a path substitution once, replacing form encoding's plus sign with a path-safe space.</summary>
+    /// <param name="value">The original segment, independent of the surrounding template.</param>
+    /// <returns>A URI component that cannot introduce a separator, query string or fragment.</returns>
+    private static ExpressionNode EncodeSegment(ExpressionNode value)
+    {
+        var encoded = new CallExpressionNode(Member(Ref("::URI"), "encode_www_form_component"), [Member(value, "to_s")]);
+        return new CallExpressionNode(Member(encoded, "gsub"), [Text("+"), Text("%20")]);
+    }
+
+    /// <summary>Builds a diagnostic checkpoint adjacent to its native request or response operation.</summary>
+    /// <param name="diagnostic">The per-call diagnostic state.</param>
+    /// <param name="method">The runtime checkpoint method.</param>
+    /// <param name="arguments">The native values needed to read metadata at the checkpoint.</param>
+    /// <returns>The invocation statement.</returns>
+    private static ExpressionStatementNode DiagnosticCall(ExpressionNode diagnostic, string method, params ExpressionNode[] arguments) =>
+        new(new CallExpressionNode(Member(diagnostic, method), arguments));
+
+    /// <summary>Writes only present body values, preserving the selected JSON, text or binary representation.</summary>
+    /// <param name="block">The Faraday request configuration statements.</param>
+    /// <param name="request">The Faraday request object.</param>
+    /// <param name="schema">The selected request representation and its presence contract.</param>
+    /// <param name="body">The caller's positional value.</param>
+    private void WriteBody(List<StatementNode> block, ExpressionNode request, IrRequestBody schema, ExpressionNode body)
+    {
+        var media = string.IsNullOrWhiteSpace(schema.ContentType) ? "application/json" : schema.ContentType.Trim();
+        var text = media.StartsWith("text/", StringComparison.OrdinalIgnoreCase);
+        ExpressionNode encoded = schema.IsJson ? new CallExpressionNode(Member(Ref("JSON"), "generate"), [body])
+            : text ? Member(body, "to_s") : body;
+        ExpressionNode? skip = schema.IsRequired ? null
+            : NeedsMissingBody(schema) ? new CallExpressionNode(Member(Ref(MissingBody), "equal?"), [body])
+            : Member(body, "nil?");
+        // Faraday's form middleware owns form encoding and multipart boundaries.
+        if (schema.IsJson || text || media.Split(';', 2)[0].Trim().Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase))
+        {
+            var header = Assign(new IndexAccessExpressionNode(Member(request, "headers"), Text("Content-Type")), Text(media));
+            block.Add(skip is null ? header : new RubyUnlessStatementNode(header, skip));
+        }
+        var write = Assign(Member(request, "body"), encoded);
+        block.Add(skip is null ? write : new RubyUnlessStatementNode(write, skip));
+    }
+
+    /// <summary>Checks whether the wire format distinguishes omission from a literal JSON null.</summary>
+    /// <param name="body">The input representation to inspect.</param>
+    /// <returns>True when a separate omission sentinel is necessary.</returns>
+    private bool NeedsMissingBody(IrRequestBody body) => !body.IsRequired && body.IsJson && AllowsNil(body.Type);
+
     /// <summary>Identifies schemas that permit a literal null independently of parameter presence.</summary>
     /// <param name="type">The input schema, including any composition alternatives.</param>
     /// <returns>True when a nil argument must bypass the missing-value guard.</returns>
-    private static bool AllowsNil(IrType type) => type switch
+    private bool AllowsNil(IrType type) => type switch
     {
         IrNullableType => true,
         IrOptionalType optional => AllowsNil(optional.InnerType),
+        IrModelReference reference when typeMapper.ResolveAlias(reference) is { } alias => AllowsNil(alias),
         IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Null or IrPrimitiveKind.Any } => true,
         IrUnionType union => union.Types.Any(AllowsNil),
         IrIntersectionType intersection => intersection.Types.All(AllowsNil),
@@ -200,6 +312,9 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
     /// <returns>A string literal.</returns>
     private static LiteralExpressionNode Text(string value) => new(value, LiteralKind.String);
 
+    /// <summary>Converts a client group into a Ruby service constant.</summary>
+    /// <param name="clientName">The client group name.</param>
+    /// <returns>The PascalCase name with a single service suffix.</returns>
     private string ToServiceClassName(string clientName)
     {
         var pascal = namingConverter.ToPascalCase(clientName);

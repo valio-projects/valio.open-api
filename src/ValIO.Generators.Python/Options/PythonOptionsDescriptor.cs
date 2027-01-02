@@ -3,20 +3,24 @@ using ValIO.Core.Plugins;
 
 namespace ValIO.Generators.Python.Options;
 
+/// <summary>Describes and validates the configuration accepted by the Python generator.</summary>
 public sealed class PythonOptionsDescriptor : IGeneratorOptionsDescriptor
 {
+    /// <summary>Lists the HTTPX client modes available to generated operations.</summary>
     private static readonly OptionChoice[] HttpxModeChoices =
     [
         new("async", "httpx.AsyncClient (async)", "python.httpxMode.async.desc"),
         new("sync",  "httpx.Client (sync)",       "python.httpxMode.sync.desc"),
     ];
 
+    /// <summary>Lists selectable validation libraries, including reserved backends.</summary>
     private static readonly OptionChoice[] ValidatorChoices =
     [
         new("pydantic", "Pydantic v2", "python.validator.pydantic.desc"),
         new("msgspec",  "msgspec",      "python.validator.msgspec.desc"),
     ];
 
+    /// <summary>Lists Python versions supported by the generated syntax.</summary>
     private static readonly OptionChoice[] PythonVersionChoices =
     [
         new("3.10", "Python 3.10", null),
@@ -25,6 +29,7 @@ public sealed class PythonOptionsDescriptor : IGeneratorOptionsDescriptor
         new("3.13", "Python 3.13", null),
     ];
 
+    /// <inheritdoc />
     public object? ParseOptions(Dictionary<string, JsonElement> rawOptions, out IReadOnlyList<string> errors)
     {
         var errorList = new List<string>();
@@ -42,6 +47,14 @@ public sealed class PythonOptionsDescriptor : IGeneratorOptionsDescriptor
             var normalized = NormalizeHttpxMode(mode.GetString(), errorList);
             if (normalized != null)
                 opts.HttpxMode = normalized;
+        }
+
+        if (rawOptions.TryGetValue("transportDiagnostics", out var diagnostics))
+        {
+            if (diagnostics.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                opts.TransportDiagnostics = diagnostics.GetBoolean();
+            else
+                errorList.Add("Option 'transportDiagnostics' must be a boolean");
         }
 
         if (rawOptions.TryGetValue("validator", out var validator) && validator.ValueKind == JsonValueKind.String)
@@ -62,6 +75,7 @@ public sealed class PythonOptionsDescriptor : IGeneratorOptionsDescriptor
         return opts;
     }
 
+    /// <inheritdoc />
     public IReadOnlyList<string> ValidateOptions(object options)
     {
         if (options is not PythonGenerationOptions opts)
@@ -85,6 +99,7 @@ public sealed class PythonOptionsDescriptor : IGeneratorOptionsDescriptor
         return errors.AsReadOnly();
     }
 
+    /// <inheritdoc />
     public IReadOnlyList<OptionDescription> GetOptionDescriptions() =>
     [
         new(
@@ -108,6 +123,14 @@ public sealed class PythonOptionsDescriptor : IGeneratorOptionsDescriptor
             Group:          "Clients"),
 
         new(
+            Name:           "transportDiagnostics",
+            Description:    "Emit an optional HTTPX observer for call stages and safe failure metadata.",
+            DefaultValue:   "false",
+            IsRequired:     false,
+            Kind:           OptionKind.Bool,
+            Group:          "Clients"),
+
+        new(
             Name:           "validator",
             Description:    "Model validator library (Pydantic v2 fully supported).",
             DefaultValue:   "pydantic",
@@ -127,6 +150,10 @@ public sealed class PythonOptionsDescriptor : IGeneratorOptionsDescriptor
             Group:          "Project"),
     ];
 
+    /// <summary>Normalizes an HTTPX mode while collecting configuration errors.</summary>
+    /// <param name="value">The supplied mode.</param>
+    /// <param name="errors">The error collection for the current parse.</param>
+    /// <returns>The canonical mode or null if invalid.</returns>
     private static string? NormalizeHttpxMode(string? value, List<string> errors)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -143,6 +170,10 @@ public sealed class PythonOptionsDescriptor : IGeneratorOptionsDescriptor
         };
     }
 
+    /// <summary>Resolves the configured validation library and its aliases.</summary>
+    /// <param name="value">The supplied library name.</param>
+    /// <param name="errors">The error collection for the current parse.</param>
+    /// <returns>The canonical library name or null if invalid.</returns>
     private static string? NormalizeValidator(string? value, List<string> errors)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -159,6 +190,10 @@ public sealed class PythonOptionsDescriptor : IGeneratorOptionsDescriptor
         };
     }
 
+    /// <summary>Records a parse failure and leaves the option at its default.</summary>
+    /// <param name="errors">The error collection for the current parse.</param>
+    /// <param name="message">The configuration error to report.</param>
+    /// <returns>Null to signal an invalid supplied value.</returns>
     private static string? AddError(List<string> errors, string message)
     {
         errors.Add(message);

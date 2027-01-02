@@ -44,7 +44,7 @@ public sealed class GuzzleParameterTests
                             throw new \InvalidArgumentException('find: header parameter \'X-Revision\' is below its minimum.');
                         }
                     }
-                    return $this->client->request(
+                    $valioOptions = array();
             """.ReplaceLineEndings("\n"));
     }
 

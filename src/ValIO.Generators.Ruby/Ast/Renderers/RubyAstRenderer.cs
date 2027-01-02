@@ -19,6 +19,7 @@ public sealed class RubyAstRenderer : RubyAstVisitorBase<string>, IRubyAstRender
 
     public string Render(RubyFileNode file) => VisitRubyFile(file);
 
+    /// <inheritdoc/>
     public override string VisitRubyFile(RubyFileNode node)
     {
         var sb = new StringBuilder();
@@ -31,7 +32,7 @@ public sealed class RubyAstRenderer : RubyAstVisitorBase<string>, IRubyAstRender
             sb.AppendLine();
         }
 
-        if (node.Requires.Count > 0)
+        if (node.Requires.Count > 0 || node.RelativeRequires.Count > 0)
         {
             var requires = node.Requires
                 .Distinct(StringComparer.Ordinal)
@@ -39,6 +40,8 @@ public sealed class RubyAstRenderer : RubyAstVisitorBase<string>, IRubyAstRender
                 .ToList();
             foreach (var r in requires)
                 sb.AppendLine($"require '{EscapeSingleQuoted(r)}'");
+            foreach (var r in node.RelativeRequires.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
+                sb.AppendLine($"require_relative '{EscapeSingleQuoted(r)}'");
             sb.AppendLine();
         }
 
@@ -359,8 +362,13 @@ public sealed class RubyAstRenderer : RubyAstVisitorBase<string>, IRubyAstRender
     public override string VisitPropertyDeclaration(PropertyDeclarationNode node) => VisitDefault(node);
     public override string VisitMethodDeclaration(MethodDeclarationNode node) => VisitDefault(node);
     /// <inheritdoc/>
-    public override string VisitParameterDeclaration(ParameterDeclarationNode node) =>
-        node.DefaultValue is { } fallback ? $"{node.Name.Name}: {Visit(fallback)}" : node.Name.Name;
+    public override string VisitParameterDeclaration(ParameterDeclarationNode node)
+    {
+        if (node.DefaultValue is not { } fallback)
+            return node.Name.Name;
+        var separator = node.Metadata.ContainsKey(RubyMethodNode.PositionalDefault) ? " = " : ": ";
+        return $"{node.Name.Name}{separator}{Visit(fallback)}";
+    }
     public override string VisitEnumMemberDeclaration(EnumMemberDeclarationNode node) => VisitDefault(node);
     public override string VisitEnumDeclaration(EnumDeclarationNode node) => VisitDefault(node);
     public override string VisitInterfaceDeclaration(InterfaceDeclarationNode node) => VisitDefault(node);

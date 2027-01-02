@@ -9,7 +9,7 @@ using ValIO.Generators.Ruby.Options;
 namespace ValIO.Generators.Ruby.Steps;
 
 /// <summary>
-/// Generates one Ruby file per IR model — a plain Ruby class with
+/// Generates one Ruby file per object model with
 /// <c>attr_accessor</c> declarations and a keyword-arg <c>initialize</c>.
 /// </summary>
 public sealed class RubyModelsStep : ICodeGenerationStep
@@ -62,10 +62,13 @@ public sealed class RubyModelsStep : ICodeGenerationStep
         var opts = context.PluginOptions as RubyGenerationOptions ?? new RubyGenerationOptions();
         var modelsDir = RubyStepHelper.ModelsDir(opts);
 
-        var builder = new RubyModelAstBuilder(_namingConverter, _typeMapper);
+        var builder = new RubyModelAstBuilder(_namingConverter, _typeMapper.ForDocument(context.DocumentContext));
         var modelLookup = context.DocumentContext.ModelsByName;
         foreach (var model in context.IrDocument.Models)
         {
+            if (model.ScalarType is not null)
+                continue;
+
             var effectiveModel = new IrModel(model) { Properties = IrInheritancePlan.FlattenProperties(model, modelLookup) };
             var file = builder.BuildFile(effectiveModel);
             var content = _renderer.Render(file);

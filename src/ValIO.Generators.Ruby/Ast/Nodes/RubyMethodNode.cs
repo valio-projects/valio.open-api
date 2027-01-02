@@ -8,6 +8,9 @@ namespace ValIO.Generators.Ruby.Ast.Nodes;
 /// <summary>Represents a Ruby method and its structured arguments and statements.</summary>
 public sealed class RubyMethodNode : DeclarationNode
 {
+    /// <summary>Marks an optional positional argument so its default does not turn it into a keyword argument.</summary>
+    internal const string PositionalDefault = "ruby.positionalDefault";
+
     /// <summary>Gets the ordered parameter declarations.</summary>
     /// <value>Positional and keyword parameters.</value>
     public IReadOnlyList<ParameterDeclarationNode> Parameters { get; }

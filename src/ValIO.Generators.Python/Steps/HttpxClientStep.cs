@@ -49,10 +49,18 @@ public sealed class HttpxClientStep : ICodeGenerationStep
     /// <param name="context">The request containing shared indexes, Python options, and generated output.</param>
     /// <param name="ct">The cancellation token supplied by the generation pipeline.</param>
     /// <returns>A completed task after client modules have been added to the output.</returns>
+    /// <exception cref="InvalidOperationException">The generator package is missing its diagnostics runtime.</exception>
+    /// <exception cref="NotSupportedException">The client contains incompatible successful response bodies.</exception>
     public Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
     {
         var opts = context.PluginOptions as PythonGenerationOptions ?? new PythonGenerationOptions();
         var builder = new HttpxClientAstBuilder(context.DocumentContext, _namingConverter, _typeMapper);
+
+        if (opts.TransportDiagnostics)
+        {
+            var runtime = SourceResource.Read(typeof(HttpxClientStep).Assembly, "ValIO.Python.transport_diagnostics.py");
+            context.GeneratedFiles.Add(new GeneratedFile("api/transport_diagnostics.py", runtime));
+        }
 
         foreach (var client in context.IrDocument.Clients)
         {

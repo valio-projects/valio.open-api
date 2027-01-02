@@ -47,6 +47,7 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
             var method = BuildOperationMethod(
                 op,
                 isAsync,
+                options.TransportDiagnostics,
                 modelImports,
                 datetimeImports,
                 ref uuidNeeded,
@@ -54,7 +55,7 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
             methods.Add(method);
         }
 
-        var ctor = BuildConstructor(isAsync);
+        var ctor = BuildConstructor(isAsync, options.TransportDiagnostics);
         methods.Insert(0, ctor);
 
         var imports = new List<PythonImportNode>();
@@ -72,9 +73,10 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
 
         imports.Add(new PythonImportNode("httpx", names: Array.Empty<string>()));
         imports.Add(new PythonImportNode("pydantic", new[] { "TypeAdapter" }));
-        if (client.Operations.Any(operation => operation.PathParameters.Any(
-                parameter => IrTypeQueries.UnwrapNullableOptional(parameter.Type) is not IrPrimitiveType
-                    { PrimitiveKind: IrPrimitiveKind.Integer or IrPrimitiveKind.Long or IrPrimitiveKind.Number })))
+        if (options.TransportDiagnostics)
+            imports.Add(new PythonImportNode(".", ["transport_diagnostics"], alias: "_valio_diagnostics"));
+        var hasPathParameters = client.Operations.Any(operation => operation.PathParameters.Count > 0);
+        if (hasPathParameters)
             imports.Add(new PythonImportNode("urllib.parse", new[] { "quote" }));
 
         foreach (var kvp in modelImports)
@@ -89,7 +91,7 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
             documentation: BuildClientDocstring(client));
 
         return new PythonModuleNode(
-            declarations: new DeclarationNode[] { classNode },
+            declarations: hasPathParameters ? [BuildPathSegment(), classNode] : [classNode],
             imports: imports,
             typeCheckingImports: typeCheckingImports,
             futureImports: new[] { new PythonImportNode("__future__", new[] { "annotations" }) });
@@ -103,29 +105,38 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
 
     /// <summary>Builds a constructor borrowing an existing HTTPX client without closing it.</summary>
     /// <param name="isAsync">Whether the facade uses an asynchronous HTTPX client.</param>
+    /// <param name="diagnostics">Whether the caller may register an observer.</param>
     /// <returns>The generated injected-client constructor.</returns>
-    private static PythonFunctionDeclarationNode BuildConstructor(bool isAsync)
+    private static PythonFunctionDeclarationNode BuildConstructor(bool isAsync, bool diagnostics)
     {
         var clientAnnotation = new SimpleTypeNode(
             new IdentifierNode(isAsync ? "httpx.AsyncClient" : "httpx.Client"),
             isPrimitive: true);
 
-        var parameters = new[]
+        var parameters = new List<PythonParameterNode>
         {
             new PythonParameterNode(new IdentifierNode("self")),
             new PythonParameterNode(new IdentifierNode("client"), clientAnnotation),
         };
+        var assignments = new List<StatementNode> { Assign(Member(Ref("self"), "_client"), Ref("client")) };
+        if (diagnostics)
+        {
+            var annotation = AddNone(new SimpleTypeNode(new("_valio_diagnostics.ValioObserver")));
+            parameters.Add(new PythonParameterNode(new("on_valio_diagnostic"), annotation, "None"));
+            assignments.Add(Assign(Member(Ref("self"), "_on_valio_diagnostic"), Ref("on_valio_diagnostic")));
+        }
 
         return new PythonFunctionDeclarationNode(
             new IdentifierNode("__init__"),
             parameters,
             returnType: new SimpleTypeNode(new IdentifierNode("None"), isPrimitive: true),
-            body: new BlockNode([Assign(Member(Ref("self"), "_client"), Ref("client"))]));
+            body: new BlockNode(assignments));
     }
 
     /// <summary>Builds a typed operation whose transport calls use the borrowed HTTPX pipeline.</summary>
     /// <param name="op">The operation to generate.</param>
     /// <param name="isAsync">Whether transport calls are awaited.</param>
+    /// <param name="diagnostics">Whether to generate the per-call observer context.</param>
     /// <param name="modelImports">The runtime declaration imports collected for the module.</param>
     /// <param name="datetimeImports">The required standard date and time imports.</param>
     /// <param name="uuidNeeded">Whether UUID annotations require an import.</param>
@@ -135,6 +146,7 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
     private PythonFunctionDeclarationNode BuildOperationMethod(
         IrOperation op,
         bool isAsync,
+        bool diagnostics,
         SortedDictionary<string, string> modelImports,
         SortedSet<string> datetimeImports,
         ref bool uuidNeeded,
@@ -160,7 +172,7 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
 
         if (op.RequestBody is { IsRequired: true })
         {
-            var annotation = typeMapper.MapType(op.RequestBody.Type);
+            var annotation = RequestBodyType(op.RequestBody);
             ScanForImports(op.RequestBody.Type, modelImports,
                 datetimeImports, ref uuidNeeded, ref anyNeeded);
             parameters.Add(new PythonParameterNode(
@@ -187,7 +199,7 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
 
         if (op.RequestBody is { IsRequired: false } optionalBody)
         {
-            var annotation = AddNone(typeMapper.MapType(optionalBody.Type));
+            var annotation = AddNone(RequestBodyType(optionalBody));
             ScanForImports(optionalBody.Type, modelImports,
                 datetimeImports, ref uuidNeeded, ref anyNeeded);
             parameters.Add(new PythonParameterNode(new IdentifierNode("body"), annotation, "None"));
@@ -202,7 +214,9 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
         string? responseModelName = null;
         if (successResponse?.Type != null)
         {
-            returnType = typeMapper.MapType(successResponse.Type);
+            returnType = IsOctetStream(successResponse.ContentTypes.FirstOrDefault())
+                ? new SimpleTypeNode(new("bytes"), isPrimitive: true)
+                : typeMapper.MapType(successResponse.Type);
             ScanForImports(successResponse.Type, modelImports,
                 datetimeImports, ref uuidNeeded, ref anyNeeded);
             var referencedName = TryGetSimpleModelName(successResponse.Type);
@@ -214,13 +228,13 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
             returnType = new SimpleTypeNode(new IdentifierNode("None"), isPrimitive: true);
         }
 
-        var body = BuildMethodBody(op, isAsync, responseModelName, successResponse?.Type, methodName);
+        var body = BuildMethodBody(op, isAsync, responseModelName, successResponse?.Type, methodName, diagnostics);
 
         return new PythonFunctionDeclarationNode(
             new IdentifierNode(methodName),
             parameters,
             returnType: returnType,
-            body: body,
+            body: diagnostics ? ObserveFailures(op, body) : body,
             isAsync: isAsync,
             documentation: BuildOperationDocstring(op));
     }
@@ -247,8 +261,9 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
     /// <param name="responseModelName">The direct Pydantic response model, if any.</param>
     /// <param name="responseType">The declared success payload.</param>
     /// <param name="methodName">The generated method whose annotations supply adapter types.</param>
+    /// <param name="diagnostics">Whether to track request and response stages around the native calls.</param>
     /// <returns>The function statements in execution order.</returns>
-    private BlockNode BuildMethodBody(IrOperation op, bool isAsync, string? responseModelName, IrType? responseType, string methodName)
+    private BlockNode BuildMethodBody(IrOperation op, bool isAsync, string? responseModelName, IrType? responseType, string methodName, bool diagnostics)
     {
         var statements = new List<StatementNode>();
         foreach (var (parameters, location) in new[] { (op.PathParameters, "path"), (op.QueryParameters, "query"), (op.HeaderParameters, "header") })
@@ -262,16 +277,31 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
         if (op.RequestBody is { IsRequired: true } requiredBody && !AllowsNull(requiredBody.Type))
             statements.Add(RequireValue("body", methodName, "request body"));
 
+        if (diagnostics)
+            statements.Add(Observe("serializing"));
+
         var path = OpenApiPathExpressionBuilder.Build(op, PathParameter);
-        var arguments = new List<ExpressionNode> { path };
+        if (diagnostics)
+            statements.Add(Local("_valio_path", path));
+        var arguments = new List<ExpressionNode> { diagnostics ? Ref("_valio_path") : path };
         if (op.QueryParameters.Count > 0)
         {
             statements.AddRange(WriteWireParameters("params", op.QueryParameters, toString: false));
             arguments.Add(Keyword("params", Ref("params")));
         }
-        if (op.HeaderParameters.Count > 0)
+        var explicitNull = op.RequestBody is { IsRequired: true, IsJson: true } nullable && AllowsNull(nullable.Type);
+        var rawBody = op.RequestBody is { IsForm: false, IsJson: false };
+        var hasHeaders = op.HeaderParameters.Count > 0 || rawBody || explicitNull;
+        if (hasHeaders)
         {
             statements.AddRange(WriteWireParameters("headers", op.HeaderParameters, toString: true));
+            if ((rawBody || explicitNull) && !op.HeaderParameters.Any(parameter =>
+                    parameter.OriginalName.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)))
+            {
+                var media = Assign(new IndexAccessExpressionNode(Ref("headers"), Text("Content-Type")),
+                    Text(op.RequestBody!.ContentType ?? "application/json"));
+                statements.Add(op.RequestBody.IsRequired ? media : new IfStatementNode(Present(Ref("body")), new BlockNode([media])));
+            }
             arguments.Add(Keyword("headers", Ref("headers")));
         }
 
@@ -283,14 +313,18 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
                 var adapter = TypeAdapter(methodName, "body");
                 var encoded = Call(Member(adapter, "dump_python"), body, Keyword("mode", Text("json")),
                     Keyword("by_alias", Boolean(true)), Keyword("exclude_unset", Boolean(true)));
-                if (requestBody.IsRequired)
+                if (requestBody.IsRequired && !explicitNull)
                 {
-                    arguments.Add(Keyword("json", encoded));
+                    if (diagnostics)
+                        statements.Add(Local("_valio_body", encoded));
+                    arguments.Add(Keyword("json", diagnostics ? Ref("_valio_body") : encoded));
                 }
                 else
                 {
+                    // HTTPX interprets json=None as no body, so send required JSON null explicitly.
                     var optional = new ConditionalExpressionNode(Present(body),
-                        new PythonDictionaryExpressionNode([(Text("json"), encoded)]), new PythonDictionaryExpressionNode([]));
+                        new PythonDictionaryExpressionNode([(Text("json"), encoded)]),
+                        new PythonDictionaryExpressionNode(explicitNull ? [(Text("content"), Text("null"))] : []));
                     statements.Add(Local("body_args", optional));
                     arguments.Add(new PythonKeywordUnpackNode(Ref("body_args")));
                 }
@@ -303,13 +337,25 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
         }
 
         var client = Member(Ref("self"), "_client");
-        var send = new CallExpressionNode(Member(client, op.HttpMethod.ToLowerInvariant()), arguments);
+        if (diagnostics)
+            statements.Add(Observe("sending", client, hasHeaders ? Ref("headers") : None()));
+        // Preserve the borrowed client's verb overrides, authentication, retries and event hooks.
+        var verb = op.HttpMethod.ToLowerInvariant();
+        if (verb is "trace" or "connect" || op.RequestBody != null && verb is "get" or "options" or "head" or "delete")
+        {
+            arguments.Insert(0, Text(op.HttpMethod.ToUpperInvariant()));
+            verb = "request";
+        }
+        var send = new CallExpressionNode(Member(client, verb), arguments);
         statements.Add(Local("response", isAsync ? new AwaitExpressionNode(send) : send));
         var response = Ref("response");
+        if (diagnostics)
+            statements.Add(Observe("received", response));
         statements.Add(new ExpressionStatementNode(Call(Member(response, "raise_for_status"))));
 
         var status = Member(response, "status_code");
         var request = Member(response, "request");
+        AddResponseGuards(op, statements, diagnostics);
         if (responseType is null or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Void or IrPrimitiveKind.Null })
         {
             statements.Add(new ReturnStatementNode(None()));
@@ -318,11 +364,31 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
         statements.Add(ReturnNoneIf(Equal(status, Number(204))));
         statements.Add(ReturnNoneIf(Equal(status, Number(205))));
         statements.Add(ReturnNoneIf(Equal(Member(request, "method"), Text("HEAD"))));
-        if (responseType is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File })
+        if (IrTypeQueries.UnwrapNullableOptional(responseType) is IrPrimitiveType
+            { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File })
         {
             statements.Add(new ReturnStatementNode(Member(response, "content")));
             return new BlockNode(statements);
         }
+
+        var representations = op.Responses.Where(item => item.StatusCode.StartsWith('2') && item.Type != null).ToList();
+        foreach (var item in representations)
+        {
+            var media = item.ContentTypes.FirstOrDefault();
+            var field = IsOctetStream(media) ? "content" :
+                media?.StartsWith("text/", StringComparison.OrdinalIgnoreCase) == true ? "text" : null;
+            if (field == null) continue;
+            var raw = new ReturnStatementNode(Member(response, field));
+            if (representations.Count == 1)
+            {
+                statements.Add(raw);
+                return new BlockNode(statements);
+            }
+            if (int.TryParse(item.StatusCode, out var code))
+                statements.Add(new IfStatementNode(Equal(status, Number(code)), new BlockNode([raw])));
+        }
+        if (diagnostics)
+            statements.Add(Observe("parsing"));
 
         // Python 3.10 lacks exception notes. Keep the original decoder exception type in both modes.
         var note = Call(Member(Ref("error"), "add_note"), Text($"{methodName}: expected a valid JSON response body."));
@@ -333,6 +399,8 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
             [new CatchClauseNode(new BlockNode([annotate, new ThrowStatementNode()]),
                 new SimpleTypeNode(new("ValueError")), new("error"))]));
         var payload = Ref("payload");
+        if (diagnostics)
+            statements.Add(Observe("validating", payload));
         if (responseModelName is not null && responseType is IrNullableType or IrOptionalType)
             statements.Add(ReturnNoneIf(new BinaryExpressionNode(payload, BinaryOperator.Is, None())));
         var validate = responseModelName is not null
@@ -341,6 +409,67 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
         statements.Add(new ReturnStatementNode(Call(validate, payload)));
         return new BlockNode(statements);
     }
+
+    /// <summary>Recognizes a raw binary representation, including optional media parameters.</summary>
+    /// <param name="media">The content type from the OpenAPI contract.</param>
+    /// <returns>Whether HTTPX should expose the original bytes.</returns>
+    private static bool IsOctetStream(string? media) =>
+        string.Equals(media?.Split(';', 2)[0].Trim(), "application/octet-stream", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Keeps raw octet streams binary even when their schema omits the binary format.</summary>
+    /// <param name="body">The selected request representation.</param>
+    /// <returns>The annotation accepted by the HTTPX content argument or the generated model serializer.</returns>
+    private TypeNode RequestBodyType(IrRequestBody body) => IsOctetStream(body.ContentType)
+        ? new SimpleTypeNode(new("bytes"), isPrimitive: true)
+        : typeMapper.MapType(body.Type);
+
+    /// <summary>Checks mandatory response headers before skipping explicitly bodyless success cases.</summary>
+    /// <param name="operation">The contract that owns the response declarations.</param>
+    /// <param name="statements">The operation body immediately after HTTP status handling.</param>
+    /// <param name="diagnostics">Whether to identify missing headers as contract failures.</param>
+    private static void AddResponseGuards(IrOperation operation, List<StatementNode> statements, bool diagnostics)
+    {
+        var response = Ref("response");
+        foreach (var item in operation.Responses)
+        {
+            if (!int.TryParse(item.StatusCode, out var code) || code is < 200 or >= 300) continue;
+            var guards = new List<StatementNode>();
+            foreach (var header in item.Headers.Where(header => header.IsRequired))
+            {
+                var value = Call(Member(Member(response, "headers"), "get"), Text(header.Name));
+                var failure = new ThrowStatementNode(Call(Ref("ValueError"), Text($"Required response header '{header.Name}' is missing.")));
+                guards.Add(new IfStatementNode(new BinaryExpressionNode(value, BinaryOperator.Is, None()),
+                    new BlockNode(diagnostics ? [Observe("validating", None()), failure] : [failure])));
+            }
+            if (item.Type is null && code is not (204 or 205) &&
+                operation.Responses.Any(other => other.StatusCode.StartsWith('2') && other.Type is not null))
+                guards.Add(new ReturnStatementNode(None()));
+            if (guards.Count > 0)
+                statements.Add(new IfStatementNode(Equal(Member(response, "status_code"), Number(code)), new BlockNode(guards)));
+        }
+    }
+
+    /// <summary>Tracks a single invocation and rethrows native errors, including asynchronous cancellation.</summary>
+    /// <param name="op">The source operation with its original identifier and unexpanded path.</param>
+    /// <param name="body">The generated operation including every early return.</param>
+    /// <returns>The local observer context and guarded operation.</returns>
+    private static BlockNode ObserveFailures(IrOperation op, BlockNode body)
+    {
+        var call = Member(Ref("_valio_diagnostics"), "ValioCall");
+        var context = Local("_valio_call", Call(call, Text(op.OriginalMethodName), Text(op.HttpMethod.ToUpperInvariant()),
+            Text(op.Path.Split('?', '#')[0]), Member(Ref("self"), "_on_valio_diagnostic")));
+        var handler = new CatchClauseNode(
+            new BlockNode([Observe("failure", Ref("_valio_error")), new ThrowStatementNode()]),
+            new SimpleTypeNode(new("BaseException")), new("_valio_error"));
+        return new BlockNode([context, new TryCatchStatementNode(body, [handler])]);
+    }
+
+    /// <summary>Marks an observed transition at its corresponding HTTPX or Pydantic call site.</summary>
+    /// <param name="method">The diagnostics runtime method.</param>
+    /// <param name="arguments">The values available at this stage.</param>
+    /// <returns>An invocation statement on the local call context.</returns>
+    private static ExpressionStatementNode Observe(string method, params ExpressionNode[] arguments) =>
+        new(Call(Member(Ref("_valio_call"), method), arguments));
 
     /// <summary>Recognizes explicit nullability independently from required argument presence.</summary>
     /// <param name="type">The declared parameter or body schema.</param>
@@ -382,20 +511,58 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
         {
             var argument = Ref(ParameterName(parameter));
             var target = new IndexAccessExpressionNode(Ref(dictionary), Text(parameter.OriginalName));
-            var assignment = Assign(target, toString ? Call(Ref("str"), argument) : argument);
+            ExpressionNode value = toString ? Call(Ref("str"), argument) : argument;
+            if (IrTypeQueries.UnwrapNullableOptional(parameter.Type) is IrArrayType array &&
+                (toString || parameter.Explode == false || parameter.Style is IrParameterStyle.SpaceDelimited or IrParameterStyle.PipeDelimited))
+            {
+                var separator = parameter.Style switch
+                {
+                    IrParameterStyle.SpaceDelimited => " ",
+                    IrParameterStyle.PipeDelimited => "|",
+                    _ => ","
+                };
+                var strings = Call(Ref("map"), Ref("str"), argument);
+                if (IrTypeQueries.UnwrapNullableOptional(array.ElementType) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Boolean })
+                    strings = Call(Ref("map"), Member(Ref("str"), "lower"), strings);
+                value = Call(Member(Text(separator), "join"), strings);
+            }
+            var assignment = Assign(target, value);
             yield return parameter.IsRequired ? assignment : new IfStatementNode(Present(argument), new BlockNode([assignment]));
         }
     }
 
-    /// <summary>Converts textual placeholders to path segments through percent encoding.</summary>
+    /// <summary>Encodes each scalar once and protects standalone dot segments from HTTPX path normalization.</summary>
+    /// <returns>The private helper shared by scalar and array substitutions in this module.</returns>
+    private static PythonFunctionDeclarationNode BuildPathSegment()
+    {
+        var value = Ref("value");
+        var encoded = Ref("encoded");
+        var dotSegment = new BinaryExpressionNode(Equal(encoded, Text(".")), BinaryOperator.LogicalOr, Equal(encoded, Text("..")));
+        return new PythonFunctionDeclarationNode(new("_valio_path_segment"),
+            [new PythonParameterNode(new("value"), new SimpleTypeNode(new("object"), isPrimitive: true))],
+            new SimpleTypeNode(new("str"), isPrimitive: true),
+            new BlockNode([
+                new IfStatementNode(Call(Ref("isinstance"), value, Ref("bool")), new BlockNode([
+                    new ReturnStatementNode(Call(Member(Call(Ref("str"), value), "lower")))
+                ])),
+                Local("encoded", Call(Ref("quote"), Call(Ref("str"), value), Keyword("safe", Text("")))),
+                new IfStatementNode(dotSegment, new BlockNode([
+                    new ReturnStatementNode(Call(Member(encoded, "replace"), Text("."), Text("%2E")))
+                ])),
+                new ReturnStatementNode(encoded)
+            ]));
+    }
+
+    /// <summary>Separates simple-style array delimiters from the escaped values within a route.</summary>
     /// <param name="parameter">The operation parameter referenced by the path.</param>
     /// <returns>The formatted argument expression.</returns>
     private ExpressionNode PathParameter(IrParameter parameter)
     {
         var value = Ref(ParameterName(parameter));
-        return IrTypeQueries.UnwrapNullableOptional(parameter.Type) is IrPrimitiveType
-            { PrimitiveKind: IrPrimitiveKind.Integer or IrPrimitiveKind.Long or IrPrimitiveKind.Number }
-            ? value : Call(Ref("quote"), Call(Ref("str"), value), Keyword("safe", Text("")));
+        var encode = Ref("_valio_path_segment");
+        return IrTypeQueries.UnwrapNullableOptional(parameter.Type) is IrArrayType
+            ? Call(Member(Text(","), "join"), Call(Ref("map"), encode, value))
+            : Call(encode, value);
     }
 
     /// <summary>Uses the operation annotation as the Pydantic adapter's exact expected type.</summary>

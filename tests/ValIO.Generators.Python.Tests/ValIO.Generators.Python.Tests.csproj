@@ -25,6 +25,8 @@
     <ItemGroup>
         <Compile Include="../Shared/AllOfModelsContractTests.cs" Link="Fixtures/AllOfModelsContractTests.cs" />
         <None Update="Runtime/client_validation.py" CopyToOutputDirectory="PreserveNewest" />
+        <None Update="Runtime/transport_diagnostics.py" CopyToOutputDirectory="PreserveNewest" />
+        <None Update="Runtime/wire_paths.json" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
 </Project>

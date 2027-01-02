@@ -1,19 +1,27 @@
 namespace ValIO.Generators.Python.Options;
 
 /// <summary>
-/// Опции генерации Python кода.
+/// Configures Python model and HTTPX client generation.
 /// </summary>
 public sealed class PythonGenerationOptions
 {
-    /// <summary>Целевая версия Python (3.11+).</summary>
+    /// <summary>Sets the target Python interpreter version.</summary>
+    /// <value>The supported major and minor version, defaulting to 3.11.</value>
     public string PythonVersion { get; set; } = "3.11";
 
-    /// <summary>Режим HTTPX клиента: "async" (default) или "sync".</summary>
+    /// <summary>Sets the HTTPX transport mode.</summary>
+    /// <value>Either async (default) or sync.</value>
     public string HttpxMode { get; set; } = PythonOptionIds.HttpxMode.Async;
 
-    /// <summary>Валидатор моделей: "pydantic" (default).</summary>
+    /// <summary>Enables a per-operation observer for HTTPX dispatch and response failures.</summary>
+    /// <value>False by default to retain the original constructor and transport calls.</value>
+    public bool TransportDiagnostics { get; set; }
+
+    /// <summary>Selects the model validator.</summary>
+    /// <value>The supported validator identifier, currently pydantic.</value>
     public string Validator { get; set; } = PythonOptionIds.Validator.Pydantic;
 
-    /// <summary>Корневой Python-модуль для пакета generated кода.</summary>
+    /// <summary>Names the generated Python package.</summary>
+    /// <value>The root module name, defaulting to generated.</value>
     public string RootModule { get; set; } = "generated";
 }

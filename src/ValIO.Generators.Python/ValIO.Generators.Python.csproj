@@ -13,6 +13,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="RuntimeSources/transport_diagnostics.py" LogicalName="ValIO.Python.transport_diagnostics.py" />
     <ProjectReference Include="..\ValIO.Core\ValIO.Core.csproj" />
   </ItemGroup>
 

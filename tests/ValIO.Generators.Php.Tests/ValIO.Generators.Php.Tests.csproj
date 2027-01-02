@@ -25,6 +25,9 @@
 
     <ItemGroup>
         <Compile Include="../Shared/AllOfModelsContractTests.cs" Link="Fixtures/AllOfModelsContractTests.cs" />
+        <None Update="Integration/GuzzleDiagnosticsRuntime.php" CopyToOutputDirectory="PreserveNewest" />
+        <None Update="Integration/GuzzleWireContract.json" CopyToOutputDirectory="PreserveNewest" />
+        <None Update="Integration/GuzzleWireContractRuntime.php" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
 </Project>

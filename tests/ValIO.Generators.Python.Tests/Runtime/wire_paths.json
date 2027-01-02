@@ -1,0 +1,51 @@
+{
+  "/text": {
+    "post": {
+      "tags": ["records"], "operationId": "plainText",
+      "requestBody": {"required": true, "content": {"text/plain": {"schema": {"type": "string"}}}},
+      "responses": {
+        "200": {"description": "Unquoted text", "content": {"text/plain": {"schema": {"type": "string"}}}},
+        "201": {"description": "Created without a response body"}
+      }
+    }
+  },
+  "/bytes": {
+    "post": {
+      "tags": ["records"], "operationId": "rawBytes",
+      "requestBody": {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+      "responses": {
+        "200": {"description": "Bytes", "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+        "204": {"description": "No bytes", "headers": {"X-Receipt": {"required": true, "schema": {"type": "string"}}}}
+      }
+    }
+  },
+  "/nullable": {
+    "post": {
+      "tags": ["records"], "operationId": "nullable",
+      "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": ["string", "null"]}}}},
+      "responses": {"204": {"description": "Acknowledged"}}
+    }
+  },
+  "/keys/{id}/{keys}": {
+    "get": {
+      "tags": ["records"], "operationId": "byKeys",
+      "parameters": [
+        {"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}},
+        {"name": "keys", "in": "path", "required": true, "style": "simple", "schema": {"type": "array", "items": {"type": "string"}}}
+      ],
+      "responses": {"204": {"description": "Acknowledged"}}
+    }
+  },
+  "/filters": {
+    "get": {
+      "tags": ["records"], "operationId": "filters",
+      "parameters": [
+        {"name": "ids", "in": "query", "style": "form", "explode": false, "schema": {"type": "array", "items": {"type": "integer"}}},
+        {"name": "tags", "in": "query", "style": "form", "explode": true, "schema": {"type": "array", "items": {"type": "string"}}},
+        {"name": "X-Flags", "in": "header", "schema": {"type": "array", "items": {"type": "boolean"}}},
+        {"name": "X-Value", "in": "header", "required": true, "schema": {"type": "integer"}}
+      ],
+      "responses": {"204": {"description": "Acknowledged"}}
+    }
+  }
+}

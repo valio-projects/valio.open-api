@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json.Nodes;
 using FluentAssertions;
 using Microsoft.OpenApi;
 using NUnit.Framework;
@@ -28,13 +29,27 @@ public sealed class PythonGeneratedRuntimeTests
     public async Task GeneratedPackage_ExecutesPydanticAndHttpxContracts(string mode)
     {
         var executable = GetPythonExecutable();
-        var document = await LoadFixtureAsync("Python/runtime-3.1.2.json");
+        var document = await LoadFixtureAsync("Python/runtime-3.1.2.json", extraPaths: "wire_paths.json");
         using var harness = new PythonPipelineTestHarness();
         var context = await harness.RunAsync(document, new PythonGenerationOptions { HttpxMode = mode });
         context.IrDocument.Clients.SelectMany(client => client.Operations)
             .Single(operation => operation.Path == "/optional-body").RequestBody!.IsRequired.Should().BeFalse(
                 "required fields constrain a present body and do not make the entire request body mandatory");
         await ExecutePythonAsync(executable, context, mode);
+    }
+
+    /// <summary>Exercises safe diagnostics alongside the existing HTTPX replay and validation contracts.</summary>
+    /// <param name="mode">The generated synchronous or asynchronous HTTPX mode.</param>
+    /// <returns>A task completing after the observer and native exception assertions pass.</returns>
+    [TestCase("sync")]
+    [TestCase("async")]
+    public async Task GeneratedPackage_ReportsHttpxDiagnostics(string mode)
+    {
+        var executable = GetPythonExecutable();
+        var document = await LoadFixtureAsync("Python/runtime-3.1.2.json", extraPaths: "wire_paths.json");
+        using var harness = new PythonPipelineTestHarness();
+        var context = await harness.RunAsync(document, new PythonGenerationOptions { HttpxMode = mode, TransportDiagnostics = true });
+        await ExecutePythonAsync(executable, context, mode, diagnostics: true);
     }
 
     /// <summary>Compiles model modules and validates inherited fields across each supported OpenAPI dialect.</summary>
@@ -66,10 +81,21 @@ public sealed class PythonGeneratedRuntimeTests
 
     /// <summary>Loads an explicit disk fixture through the actual OpenAPI reader.</summary>
     /// <param name="path">The fixture path relative to the shared OpenAPI fixture directory.</param>
+    /// <param name="extraPaths">Additional HTTPX operations for the generated runtime checks.</param>
     /// <returns>The parsed document without reader diagnostics.</returns>
-    private static async Task<OpenApiDocument> LoadFixtureAsync(string path)
+    /// <exception cref="IOException">A requested runtime fixture could not be read.</exception>
+    private static async Task<OpenApiDocument> LoadFixtureAsync(string path, string? extraPaths = null)
     {
-        await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(OpenApiFixture.Read(path)));
+        var json = OpenApiFixture.Read(path);
+        if (extraPaths != null)
+        {
+            var document = JsonNode.Parse(json)!;
+            var additions = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Runtime", extraPaths));
+            foreach (var (route, operation) in JsonNode.Parse(additions)!.AsObject())
+                document["paths"]!.AsObject().Add(route, operation!.DeepClone());
+            json = document.ToJsonString();
+        }
+        await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(json));
         var parsed = await OpenApiDocument.LoadAsync(stream, "json");
         (parsed.Diagnostic?.Errors.Select(error => error.Message) ?? []).Should().BeEmpty();
         parsed.Document.Should().NotBeNull();
@@ -80,8 +106,9 @@ public sealed class PythonGeneratedRuntimeTests
     /// <param name="executable">The explicitly configured Python executable.</param>
     /// <param name="context">The completed generation output to execute.</param>
     /// <param name="mode">The Python assertion mode selecting sync, async, or dialect import coverage.</param>
+    /// <param name="diagnostics">Whether to execute the optional observer assertions.</param>
     /// <returns>A task completing after the native process exits successfully.</returns>
-    private static async Task ExecutePythonAsync(string executable, GenerationContext context, string mode)
+    private static async Task ExecutePythonAsync(string executable, GenerationContext context, string mode, bool diagnostics = false)
     {
         var directory = Path.Combine(Path.GetTempPath(), "valio-python-runtime-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -99,6 +126,8 @@ public sealed class PythonGeneratedRuntimeTests
             var script = FixtureFile.Read("Runtime/Python/runtime_assertions.py");
             if (mode != "imports")
                 script += "\n" + await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Runtime", "client_validation.py"));
+            if (diagnostics)
+                script += "\n" + await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Runtime", "transport_diagnostics.py"));
             await File.WriteAllTextAsync(scriptPath, script, new UTF8Encoding(false));
 
             using var process = new Process

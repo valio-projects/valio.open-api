@@ -1,0 +1,92 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Guzzle Wire Contract", "version": "1.0" },
+  "paths": {
+    "/test/{selection-name}": {
+      "post": {
+        "tags": ["Wire"],
+        "operationId": "SendText",
+        "parameters": [
+          { "name": "selection-name", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Selection" } },
+          { "name": "filter.threshold", "in": "query", "schema": { "$ref": "#/components/schemas/Threshold" } },
+          { "name": "X-Mode", "in": "header", "schema": { "$ref": "#/components/schemas/Mode" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "text/plain; charset=utf-8": { "schema": { "$ref": "#/components/schemas/Enabled" } } }
+        },
+        "responses": { "200": { "description": "response", "content": { "text/plain": { "schema": { "type": "string" } } } } }
+      }
+    },
+    "/required": {
+      "post": {
+        "tags": ["Wire"],
+        "operationId": "SendRequiredJson",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/vnd.example+json": {
+              "schema": { "anyOf": [{ "type": "string" }, { "type": "integer" }, { "type": "null" }] }
+            }
+          }
+        },
+        "responses": { "204": { "description": "response" } }
+      }
+    },
+    "/optional": {
+      "post": {
+        "tags": ["Wire"],
+        "operationId": "SendOptionalJson",
+        "requestBody": { "content": { "application/json": { "schema": { "type": ["number", "null"] } } } },
+        "responses": { "204": { "description": "response" } }
+      }
+    },
+    "/structured": {
+      "post": {
+        "tags": ["Wire"],
+        "operationId": "SendStructured",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Settings" } } }
+        },
+        "responses": { "204": { "description": "response" } }
+      }
+    },
+    "/binary": {
+      "post": {
+        "tags": ["Wire"],
+        "operationId": "SendBinary",
+        "requestBody": { "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } } },
+        "responses": {
+          "200": {
+            "description": "response",
+            "content": {
+              "application/octet-stream": { "schema": { "type": "string", "format": "binary" } },
+              "application/json": { "schema": { "type": "number" } }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Selection": { "type": "string", "enum": ["on/off", "standby+%? #"] },
+      "Mode": { "type": "integer", "format": "int64", "enum": [0, 2147483648, -9223372036854775808] },
+      "Enabled": { "type": "boolean" },
+      "Threshold": { "type": "number", "minimum": 0.25 },
+      "Thresholds": { "type": "array", "items": { "$ref": "#/components/schemas/Threshold" } },
+      "Settings": {
+        "type": "object",
+        "required": ["selection", "nullable", "thresholds"],
+        "properties": {
+          "anything": {},
+          "selection": { "$ref": "#/components/schemas/Selection" },
+          "nullable": { "anyOf": [{ "type": "string" }, { "type": "integer" }, { "type": "null" }] },
+          "thresholds": { "$ref": "#/components/schemas/Thresholds" },
+          "trace-label": { "type": "string" }
+        }
+      }
+    }
+  }
+}

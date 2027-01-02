@@ -90,6 +90,8 @@ public class HttpxClientStepTests
         source.Should().Contain("except ValueError as error:\n            if hasattr(error, \"add_note\"):");
     }
 
+    /// <summary>Requires path interpolation to escape even numeric placeholders supplied dynamically.</summary>
+    /// <returns>A task completed after checking the generated route and its shared encoder.</returns>
     [Test]
     public async Task PathParamsRenderedAsFStrings()
     {
@@ -98,7 +100,8 @@ public class HttpxClientStepTests
 
         var clientFile = ctx.GeneratedFiles.First(f =>
             f.RelativePath.Replace('\\', '/').StartsWith("api/", StringComparison.Ordinal));
-        clientFile.Content.Should().Contain("f\"/users/{id}\"");
+        clientFile.Content.Should().Contain("f\"/users/{_valio_path_segment(id)}\"")
+            .And.Contain("encoded = quote(str(value), safe=\"\")");
     }
 
     [Test]

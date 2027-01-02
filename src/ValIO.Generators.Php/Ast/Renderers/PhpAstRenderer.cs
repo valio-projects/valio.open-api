@@ -12,12 +12,14 @@ using ValIO.Generators.Php.Ast.Visitors;
 namespace ValIO.Generators.Php.Ast.Renderers;
 
 /// <summary>
-/// Рендерер AST для генерации PHP-кода. PHP 8.2+: <c>final class</c>, <c>readonly</c>-промоция, backed enums.
+/// Renders the PHP AST using PHP 8.2 classes, promoted readonly properties, and backed enums.
 /// </summary>
 public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
 {
+    /// <summary>Defines one indentation level in generated source.</summary>
     private const string Indent = "    ";
 
+    /// <inheritdoc />
     public string Render(PhpSourceFileNode node)
     {
         var sb = new StringBuilder();
@@ -49,66 +51,114 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return sb.ToString();
     }
 
+    /// <inheritdoc />
     public override string VisitPhpSourceFile(PhpSourceFileNode node) => Render(node);
 
+    /// <inheritdoc />
     public override string VisitPhpUseStatement(PhpUseStatementNode node) => RenderUseLine(node);
 
+    /// <inheritdoc />
     public override string VisitPhpClassDeclaration(PhpClassDeclarationNode node) => RenderClass(node);
 
+    /// <inheritdoc />
     public override string VisitPhpConstructor(PhpConstructorDeclarationNode node) => RenderConstructor(node, 1);
 
+    /// <inheritdoc />
     public override string VisitEnumDeclaration(EnumDeclarationNode node) => RenderEnum(node);
 
+    /// <inheritdoc />
     public override string VisitInterfaceDeclaration(InterfaceDeclarationNode node) => RenderInterface(node);
 
+    /// <inheritdoc />
     public override string VisitMethodDeclaration(MethodDeclarationNode node) => RenderMethod(node, 1);
 
+    /// <inheritdoc />
     public override string VisitParameterDeclaration(ParameterDeclarationNode node) => RenderParameter(node);
 
+    /// <inheritdoc />
     public override string VisitPropertyDeclaration(PropertyDeclarationNode node) => RenderClassProperty(node, 1);
 
+    /// <inheritdoc />
     public override string VisitEnumMemberDeclaration(EnumMemberDeclarationNode node) => RenderEnumCase(node, 1);
 
+    /// <inheritdoc />
     public override string VisitTypeDeclaration(TypeDeclarationNode node) => VisitDefault(node);
 
+    /// <inheritdoc />
     public override string VisitIdentifier(IdentifierNode node) => node.Name;
 
+    /// <inheritdoc />
     public override string VisitAttribute(AttributeNode node) => $"#[{node.Name.Name}]";
 
+    /// <inheritdoc />
     public override string VisitComment(CommentNode node) => $"// {node.Text}";
 
+    /// <inheritdoc />
     public override string VisitImport(ImportNode node) => "";
+    /// <inheritdoc />
     public override string VisitExport(ExportNode node) => Visit(node.Declaration);
 
-    // Типы --------------------------------------------------------------------------
-
+    /// <inheritdoc />
     public override string VisitSimpleType(SimpleTypeNode node) => node.Name.Name;
 
+    /// <inheritdoc />
     public override string VisitGenericType(GenericTypeNode node)
     {
-        // PHP не имеет рантайм-generics, отдаём имя без аргументов; PHPDoc печатается отдельно.
+        // PHP type declarations carry only the type name. Type arguments belong in PHPDoc.
         return node.Name.Name;
     }
 
+    /// <inheritdoc />
     public override string VisitNullableType(NullableTypeNode node)
     {
         var inner = Visit(node.InnerType);
-        return inner.StartsWith('?') ? inner : $"?{inner}";
+        if (inner is "mixed" or "null" || inner.StartsWith('?'))
+            return inner;
+        if (node.InnerType is UnionTypeNode or IntersectionTypeNode)
+            return RenderUnion([node.InnerType, new SimpleTypeNode(new IdentifierNode("null"))]);
+        return $"?{inner}";
     }
 
+    /// <inheritdoc />
     public override string VisitOptionalType(OptionalTypeNode node) => Visit(node.InnerType);
 
+    /// <inheritdoc />
     public override string VisitArrayType(ArrayTypeNode node) => "array";
 
+    /// <inheritdoc />
     public override string VisitDictionaryType(DictionaryTypeNode node) => "array";
 
-    public override string VisitUnionType(UnionTypeNode node) =>
-        string.Join("|", node.Types.Select(Visit));
+    /// <inheritdoc />
+    public override string VisitUnionType(UnionTypeNode node) => RenderUnion(node.Types);
 
+    /// <inheritdoc />
     public override string VisitIntersectionType(IntersectionTypeNode node) =>
         string.Join("&", node.Types.Select(Visit));
 
-    // Выражения ---------------------------------------------------------------------
+    /// <summary>Renders a union using PHP's disjunctive normal form type syntax.</summary>
+    /// <param name="types">The union members, including optional and nullable wrappers.</param>
+    /// <returns>A legal PHP type declaration with duplicate alternatives removed.</returns>
+    private string RenderUnion(IEnumerable<TypeNode> types)
+    {
+        var alternatives = types.SelectMany(UnionAlternatives).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (alternatives.Length == 0 || alternatives.Contains("mixed", StringComparer.Ordinal))
+            return "mixed";
+        if (alternatives is [var only] && only.StartsWith('('))
+            return only[1..^1];
+        return string.Join("|", alternatives);
+    }
+
+    /// <summary>Flattens nested unions and gives intersection branches explicit parentheses.</summary>
+    /// <param name="type">One union alternative.</param>
+    /// <returns>The PHP type tokens contributed by the alternative.</returns>
+    private IEnumerable<string> UnionAlternatives(TypeNode type) => type switch
+    {
+        UnionTypeNode union => union.Types.SelectMany(UnionAlternatives),
+        IntersectionTypeNode intersection => [$"({Visit(intersection)})"],
+        NullableTypeNode nullable => [.. UnionAlternatives(nullable.InnerType), "null"],
+        OptionalTypeNode optional => UnionAlternatives(optional.InnerType),
+        _ => [Visit(type)]
+    };
 
     /// <inheritdoc/>
     public override string VisitLiteralExpression(LiteralExpressionNode node) => node.LiteralKind switch
@@ -138,8 +188,10 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return $"sprintf({formatLiteral}, {string.Join(", ", args)})";
     }
 
+    /// <inheritdoc />
     public override string VisitIdentifierExpression(IdentifierExpressionNode node) => node.Identifier.Name;
 
+    /// <inheritdoc />
     public override string VisitCallExpression(CallExpressionNode node)
     {
         var prefix = node.IsNewExpression ? "new " : "";
@@ -148,12 +200,18 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return $"{prefix}{target}({args})";
     }
 
+    /// <inheritdoc />
     public override string VisitMemberAccessExpression(MemberAccessExpressionNode node)
     {
         var target = Visit(node.Object);
         return $"{target}->{node.Member.Name}";
     }
 
+    /// <inheritdoc />
+    public override string VisitIndexAccessExpression(IndexAccessExpressionNode node) =>
+        $"{Visit(node.Object)}[{Visit(node.Index)}]";
+
+    /// <inheritdoc />
     public override string VisitBinaryExpression(BinaryExpressionNode node)
     {
         var op = node.Operator switch
@@ -178,19 +236,21 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return $"({Visit(node.Left)} {op} {Visit(node.Right)})";
     }
 
+    /// <inheritdoc />
     public override string VisitConditionalExpression(ConditionalExpressionNode node) =>
         $"({Visit(node.Condition)} ? {Visit(node.TrueExpression)} : {Visit(node.FalseExpression)})";
 
+    /// <inheritdoc />
     public override string VisitAwaitExpression(AwaitExpressionNode node) => Visit(node.Expression);
 
+    /// <inheritdoc />
     public override string VisitCastExpression(CastExpressionNode node)
     {
         var type = Visit(node.TargetType);
         return $"({type}) {Visit(node.Expression)}";
     }
 
-    // Statements --------------------------------------------------------------------
-
+    /// <inheritdoc />
     public override string VisitBlock(BlockNode node)
     {
         var sb = new StringBuilder();
@@ -205,9 +265,11 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return sb.ToString();
     }
 
+    /// <inheritdoc />
     public override string VisitReturnStatement(ReturnStatementNode node) =>
         node.Value == null ? "return;" : $"return {Visit(node.Value)};";
 
+    /// <inheritdoc />
     public override string VisitExpressionStatement(ExpressionStatementNode node) =>
         $"{Visit(node.Expression)};";
 
@@ -223,6 +285,7 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return sb.ToString();
     }
 
+    /// <inheritdoc />
     public override string VisitForEachStatement(ForEachStatementNode node)
     {
         var sb = new StringBuilder();
@@ -233,26 +296,30 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return sb.ToString();
     }
 
+    /// <inheritdoc />
     public override string VisitVariableDeclarationStatement(VariableDeclarationStatementNode node)
     {
         var init = node.Initializer != null ? $" = {Visit(node.Initializer)}" : "";
         return $"${node.Name.Name}{init};";
     }
 
+    /// <inheritdoc />
     public override string VisitThrowStatement(ThrowStatementNode node)
     {
         var expr = node.Expression != null ? Visit(node.Expression) : "";
         return $"throw {expr};";
     }
 
+    /// <inheritdoc />
     public override string VisitUsingStatement(UsingStatementNode node) => VisitDefault(node);
 
+    /// <inheritdoc />
     public override string VisitTryCatchStatement(TryCatchStatementNode node)
     {
         var sb = new StringBuilder();
         sb.Append("try {\n");
         foreach (var stmt in node.TryBlock.Statements)
-            sb.Append(Indent).Append(Visit(stmt)).Append('\n');
+            AppendStatement(sb, stmt, Indent);
         sb.Append("}");
         foreach (var c in node.CatchClauses)
             sb.Append(' ').Append(VisitCatchClause(c));
@@ -260,12 +327,13 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         {
             sb.Append(" finally {\n");
             foreach (var stmt in node.FinallyBlock.Statements)
-                sb.Append(Indent).Append(Visit(stmt)).Append('\n');
+                AppendStatement(sb, stmt, Indent);
             sb.Append("}");
         }
         return sb.ToString();
     }
 
+    /// <inheritdoc />
     public override string VisitCatchClause(CatchClauseNode node)
     {
         var typeStr = node.ExceptionType != null ? Visit(node.ExceptionType) : "\\Throwable";
@@ -273,19 +341,23 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         var sb = new StringBuilder();
         sb.Append($"catch ({typeStr}{varStr}) {{\n");
         foreach (var stmt in node.Body.Statements)
-            sb.Append(Indent).Append(Visit(stmt)).Append('\n');
+            AppendStatement(sb, stmt, Indent);
         sb.Append("}");
         return sb.ToString();
     }
 
-    // --- Внутренний рендеринг --------------------------------------------------------
-
+    /// <summary>Renders an import with its optional alias.</summary>
+    /// <param name="use">The namespace import.</param>
+    /// <returns>One complete PHP use statement.</returns>
     private string RenderUseLine(PhpUseStatementNode use)
     {
         var alias = string.IsNullOrEmpty(use.Alias) ? "" : $" as {use.Alias}";
         return $"use {use.FullyQualifiedName}{alias};\n";
     }
 
+    /// <summary>Selects the renderer for a top-level declaration.</summary>
+    /// <param name="decl">The top-level declaration.</param>
+    /// <returns>The PHP declaration text.</returns>
     private string RenderDeclaration(DeclarationNode decl) => decl switch
     {
         PhpClassDeclarationNode cls => RenderClass(cls),
@@ -294,6 +366,9 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         _                           => Visit(decl),
     };
 
+    /// <summary>Writes the class declaration, constructor and members.</summary>
+    /// <param name="node">The PHP class declaration.</param>
+    /// <returns>The complete PHP class text.</returns>
     private string RenderClass(PhpClassDeclarationNode node)
     {
         var sb = new StringBuilder();
@@ -335,6 +410,10 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return sb.ToString();
     }
 
+    /// <summary>Selects the renderer for a class or interface member.</summary>
+    /// <param name="member">The member declaration.</param>
+    /// <param name="indent">The enclosing declaration depth.</param>
+    /// <returns>The member's PHP source.</returns>
     private string RenderMember(DeclarationNode member, int indent) => member switch
     {
         PhpConstructorDeclarationNode ctor => RenderConstructor(ctor, indent),
@@ -343,6 +422,10 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         _                                  => Visit(member),
     };
 
+    /// <summary>Writes a PHP constructor, including promoted properties and their PHPDoc.</summary>
+    /// <param name="node">The constructor declaration.</param>
+    /// <param name="indent">The enclosing declaration depth.</param>
+    /// <returns>The generated constructor source.</returns>
     private string RenderConstructor(PhpConstructorDeclarationNode node, int indent)
     {
         var sb = new StringBuilder();
@@ -390,6 +473,9 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return sb.ToString();
     }
 
+    /// <summary>Writes a promoted parameter with its visibility, type and default.</summary>
+    /// <param name="p">The promoted constructor parameter.</param>
+    /// <returns>The parameter text for the constructor signature.</returns>
     private string RenderPromotedParameter(PhpPromotedParameter p)
     {
         var readonlyKw = p.IsReadonly ? "readonly " : "";
@@ -398,6 +484,10 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return $"{p.Visibility} {readonlyKw}{type}${p.Parameter.Name.Name}{def}";
     }
 
+    /// <summary>Writes a PHP property declaration and its documentation.</summary>
+    /// <param name="node">The property declaration.</param>
+    /// <param name="indent">The enclosing declaration depth.</param>
+    /// <returns>The property source.</returns>
     private string RenderClassProperty(PropertyDeclarationNode node, int indent)
     {
         var sb = new StringBuilder();
@@ -454,6 +544,9 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         output.Append(padding).Append(source).Append('\n');
     }
 
+    /// <summary>Writes an argument declaration with an optional type and default value.</summary>
+    /// <param name="node">The method parameter declaration.</param>
+    /// <returns>The PHP parameter text.</returns>
     private string RenderParameter(ParameterDeclarationNode node)
     {
         var type = node.Type != null ? Visit(node.Type) + " " : "";
@@ -461,6 +554,9 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return $"{type}${node.Name.Name}{def}";
     }
 
+    /// <summary>Writes a PHP interface and any interfaces it extends.</summary>
+    /// <param name="node">The interface declaration.</param>
+    /// <returns>The interface source.</returns>
     private string RenderInterface(InterfaceDeclarationNode node)
     {
         var sb = new StringBuilder();
@@ -478,6 +574,9 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return sb.ToString();
     }
 
+    /// <summary>Writes a backed or unbacked PHP enum declaration.</summary>
+    /// <param name="node">The enum declaration and its cases.</param>
+    /// <returns>The enum source.</returns>
     private string RenderEnum(EnumDeclarationNode node)
     {
         var sb = new StringBuilder();
@@ -492,6 +591,10 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return sb.ToString();
     }
 
+    /// <summary>Writes a PHP enum case with its optional backing value.</summary>
+    /// <param name="node">The case declaration.</param>
+    /// <param name="indent">The enclosing declaration depth.</param>
+    /// <returns>The enum case source.</returns>
     private string RenderEnumCase(EnumMemberDeclarationNode node, int indent)
     {
         var pad = Repeat(Indent, indent);
@@ -503,6 +606,10 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return sb.ToString();
     }
 
+    /// <summary>Formats a documentation string as a PHPDoc block.</summary>
+    /// <param name="text">The documentation, possibly spanning multiple lines.</param>
+    /// <param name="indent">The enclosing declaration depth.</param>
+    /// <returns>The indented PHPDoc block.</returns>
     private static string RenderDocBlock(string text, int indent)
     {
         var pad = Repeat(Indent, indent);
@@ -514,6 +621,10 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return sb.ToString();
     }
 
+    /// <summary>Formats prepared documentation lines as a PHPDoc block.</summary>
+    /// <param name="lines">The documentation lines.</param>
+    /// <param name="indent">The enclosing declaration depth.</param>
+    /// <returns>The indented PHPDoc block.</returns>
     private static string RenderDocBlock(IReadOnlyList<string> lines, int indent)
     {
         var pad = Repeat(Indent, indent);
@@ -525,9 +636,16 @@ public sealed class PhpAstRenderer : PhpAstVisitorBase<string>, IPhpAstRenderer
         return sb.ToString();
     }
 
+    /// <summary>Escapes characters with special meaning in single-quoted PHP strings.</summary>
+    /// <param name="value">The literal content.</param>
+    /// <returns>The escaped content without enclosing quotes.</returns>
     private static string EscapeSingleQuoted(string value) =>
         value.Replace("\\", "\\\\").Replace("'", "\\'");
 
+    /// <summary>Builds indentation from repetitions of the indentation unit.</summary>
+    /// <param name="s">The indentation unit.</param>
+    /// <param name="count">The number of enclosing levels.</param>
+    /// <returns>The text to prepend to each line at that depth.</returns>
     private static string Repeat(string s, int count)
     {
         if (count <= 0) return "";

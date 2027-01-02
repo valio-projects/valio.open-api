@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Resources/composer.json" LogicalName="ValIO.Resources.composer.json" />
+    <EmbeddedResource Include="Resources/guzzle-diagnostics.php" LogicalName="ValIO.Resources.guzzle-diagnostics.php" />
   </ItemGroup>
 
 </Project>

@@ -1,10 +1,16 @@
 # Executed after the shared HTTPX fixture has located the generated Client class.
+class CustomClient(httpx.AsyncClient if sys.argv[1] == "async" else httpx.Client):
+    def get(self, url, **kwargs):
+        kwargs.setdefault("headers", {})["X-Custom-Get"] = "active"
+        return super().get(url, **kwargs)
+
+
 async def check_validation():
     replies = []
     sent = []
 
     def reply(request):
-        sent.append(request.method)
+        sent.append(request)
         return replies.pop(0)
 
     async def invoke(method, *args, **kwargs):
@@ -12,8 +18,7 @@ async def check_validation():
         return await result if inspect.isawaitable(result) else result
 
     use_async = sys.argv[1] == "async"
-    transport_type = httpx.AsyncClient if use_async else httpx.Client
-    transport = transport_type(base_url="https://example.test", transport=httpx.MockTransport(reply))
+    transport = CustomClient(base_url="https://example.test", transport=httpx.MockTransport(reply))
     client = Client(transport)
     try:
         for operation, args, expected in (
@@ -50,6 +55,43 @@ async def check_validation():
 
         replies.append(httpx.Response(205, content=b"not JSON"))
         assert await invoke(client.list_records) is None
+        assert sent[-1].headers["X-Custom-Get"] == "active"
+        for value, expected in (("a/b +?#%2Fé", b"a%2Fb%20%2B%3F%23%252F%C3%A9"), ("..", b"%2E%2E"), (".", b"%2E")):
+            replies.append(httpx.Response(200, json=payload))
+            await invoke(client.get_record, value, "request")
+            assert sent[-1].url.raw_path == b"/records/" + expected
+        replies.append(httpx.Response(204))
+        await invoke(client.by_keys, "1/2", ["a,b", "c/d"])
+        assert sent[-1].url.raw_path == b"/keys/1%2F2/a%2Cb,c%2Fd"
+
+        replies.append(httpx.Response(200, text="unquoted café"))
+        assert await invoke(client.plain_text, "café") == "unquoted café"
+        assert sent[-1].content == "café".encode() and sent[-1].headers["Content-Type"] == "text/plain"
+        replies.append(httpx.Response(201))
+        assert await invoke(client.plain_text, "x") is None
+        replies.append(httpx.Response(200, content=b"\x00\xff"))
+        assert await invoke(client.raw_bytes, b"\xfe\x01") == b"\x00\xff"
+        assert sent[-1].content == b"\xfe\x01" and sent[-1].headers["Content-Type"] == "application/octet-stream"
+        replies.append(httpx.Response(204, headers={"X-Receipt": "ok"}))
+        assert await invoke(client.raw_bytes) is None
+        assert sent[-1].content == b"" and "Content-Type" not in sent[-1].headers
+        replies.append(httpx.Response(204))
+        try:
+            await invoke(client.raw_bytes)
+        except ValueError as error:
+            assert "X-Receipt" in str(error)
+        else:
+            raise AssertionError("A required response header was missing")
+        replies.append(httpx.Response(204))
+        assert await invoke(client.nullable, None) is None
+        assert sent[-1].content == b"null" and sent[-1].headers["Content-Type"] == "application/json"
+        replies.append(httpx.Response(204))
+        assert await invoke(client.filters, x_value=0, ids=[1, 2], tags=["a", "b"], x_flags=[True, False]) is None
+        assert sent[-1].headers["X-Flags"] == "true,false" and sent[-1].headers["X-Value"] == "0"
+        assert sent[-1].url.params.get_list("ids") == ["1,2"] and sent[-1].url.params.get_list("tags") == ["a", "b"]
+        replies.append(httpx.Response(204))
+        assert await invoke(client.filters, x_value=0) is None
+        assert "X-Flags" not in sent[-1].headers and not sent[-1].url.query
     finally:
         if use_async:
             await transport.aclose()

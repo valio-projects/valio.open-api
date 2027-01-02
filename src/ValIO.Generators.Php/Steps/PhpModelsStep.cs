@@ -56,10 +56,9 @@ public sealed class PhpModelsStep : ICodeGenerationStep
     public Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
     {
         var opts = context.PluginOptions as PhpGenerationOptions ?? new PhpGenerationOptions();
-        var builder = new PhpModelAstBuilder(_namingConverter, _typeMapper);
-
         var documentContext = context.DocumentContext;
-        foreach (var model in documentContext.ModelsInDependencyOrder)
+        var builder = new PhpModelAstBuilder(_namingConverter, _typeMapper.WithDocument(documentContext));
+        foreach (var model in documentContext.ModelsInDependencyOrder.Where(model => model.ScalarType is null))
             AddModelFile(context, builder, model, documentContext.ModelsByName, opts.Namespace);
 
         return Task.CompletedTask;
