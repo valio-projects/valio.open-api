@@ -88,10 +88,50 @@ public sealed class IrBuilderPrimitiveFormatTests
             .Should().BeOfType<IrPrimitiveType>().Which;
         numeric.PrimitiveKind.Should().Be(IrPrimitiveKind.Long);
         numeric.Format.Should().Be("int64");
+        numeric.AcceptsNumericString.Should().BeTrue();
         var union = properties["typedUnion"].Type.Should().BeOfType<IrNullableType>().Which.InnerType
             .Should().BeOfType<IrUnionType>().Which;
         union.Types.Cast<IrPrimitiveType>().Select(type => type.Format).Should().Equal("AcmeScalar", "AcmeScalar");
         union.Types.Cast<IrPrimitiveType>().Select(type => type.PrimitiveKind).Should().Equal(IrPrimitiveKind.Integer, IrPrimitiveKind.Boolean);
+    }
+
+    /// <summary>Preserves free text in mixed primitive types without relaxing explicit numeric-string formats.</summary>
+    /// <returns>The nullable, container and formatted scalar assertions.</returns>
+    [Test]
+    public async Task MixedTypeArraysKeepArbitraryStringAlternatives()
+    {
+        const string input = """
+            {
+              "openapi":"3.1.0", "info":{"title":"Mixed types","version":"1"}, "paths":{},
+              "components":{"schemas":{
+                "Payload":{"type":"object","required":["value"],"properties":{
+                  "value":{"type":["string","integer","null"]},
+                  "flags":{"type":"array","items":{"type":["boolean","string"]}},
+                  "multiple":{"type":["integer","string","boolean"],"format":"int64"},
+                  "price":{"type":["number","string"],"format":"decimal"}
+                }}
+              }}
+            }
+            """;
+
+        var ir = await IrTestHarness.BuildIrAsync(input);
+        var fields = ir.Models.Single().Properties.ToDictionary(property => property.OriginalName);
+        fields["value"].IsRequired.Should().BeTrue();
+        var value = fields["value"].Type.Should().BeOfType<IrNullableType>().Which.InnerType
+            .Should().BeOfType<IrUnionType>().Which;
+        value.Kind.Should().Be(IrUnionKind.AnyOf);
+        value.Types.Cast<IrPrimitiveType>().Select(type => type.PrimitiveKind)
+            .Should().BeEquivalentTo(IrPrimitiveKind.Integer, IrPrimitiveKind.String);
+        var flags = fields["flags"].Type.Should().BeOfType<IrArrayType>().Which.ElementType
+            .Should().BeOfType<IrUnionType>().Which;
+        flags.Types.Cast<IrPrimitiveType>().Select(type => type.PrimitiveKind)
+            .Should().BeEquivalentTo(IrPrimitiveKind.Boolean, IrPrimitiveKind.String);
+        var multiple = fields["multiple"].Type.Should().BeOfType<IrUnionType>().Which;
+        multiple.Types.Cast<IrPrimitiveType>().Select(type => type.PrimitiveKind)
+            .Should().BeEquivalentTo(IrPrimitiveKind.Long, IrPrimitiveKind.String, IrPrimitiveKind.Boolean);
+        var price = fields["price"].Type.Should().BeOfType<IrPrimitiveType>().Which;
+        price.PrimitiveKind.Should().Be(IrPrimitiveKind.Number);
+        price.AcceptsNumericString.Should().BeTrue();
     }
 
     /// <summary>Retains scalar declarations and honors an enclosing int64 format on its numeric alternative.</summary>

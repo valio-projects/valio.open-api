@@ -54,7 +54,11 @@ public sealed class IrInheritancePlan : IEquatable<IrInheritancePlan>
             modelLookup.TryGetValue(refBases[0].ModelName, out var baseModel))
         {
             var ownProperties = IrInheritanceResolver.ExcludeInheritedProperties(model, model.Properties, modelLookup);
-            return new IrInheritancePlan(baseModel.Name, ownProperties);
+            // A target class cannot enforce a stronger presence rule by inheriting an optional field.
+            if (ownProperties.Count == model.Properties.Count ||
+                !FlattenProperties(baseModel, modelLookup).Any(parent => !parent.IsRequired &&
+                    model.Properties.Any(field => field.OriginalName == parent.OriginalName && field.IsRequired)))
+                return new IrInheritancePlan(baseModel.Name, ownProperties);
         }
 
         return new IrInheritancePlan(null, order.Select(name => byName[name]).ToList());

@@ -78,16 +78,19 @@ internal static partial class OpenApiYamlInput
         }
     }
 
-    /// <summary>Preserves quoted text, block text and explicitly tagged strings without numeric or boolean coercion.</summary>
+    /// <summary>Applies explicit JSON scalar tags before using the quoting style for implicit YAML values.</summary>
     /// <param name="scalar">The original YAML scalar with its lexical style and tag.</param>
     /// <returns>A JSON scalar, retaining exact numeric digits and exponent notation, or a JSON null.</returns>
+    /// <exception cref="InvalidOperationException">An explicit scalar tag has no matching JSON value.</exception>
     private static JsonNode? ReadScalar(YamlScalarNode scalar)
     {
         var value = scalar.Value;
-        if (scalar.Style != ScalarStyle.Plain || (!scalar.Tag.IsEmpty && scalar.Tag.Value == "tag:yaml.org,2002:str"))
+        var tag = scalar.Tag.IsEmpty ? null : scalar.Tag.Value;
+        if (tag == "tag:yaml.org,2002:str" || scalar.Style != ScalarStyle.Plain &&
+            tag is not ("tag:yaml.org,2002:bool" or "tag:yaml.org,2002:int" or "tag:yaml.org,2002:float" or "tag:yaml.org,2002:null"))
             return JsonValue.Create(value ?? string.Empty);
 
-        return value switch
+        var result = value switch
         {
             null or "" or "~" or "null" or "Null" or "NULL" => null,
             "true" or "True" or "TRUE" => JsonValue.Create(true),
@@ -95,6 +98,17 @@ internal static partial class OpenApiYamlInput
             _ when NumberToken().IsMatch(value) => JsonNode.Parse(value),
             _ => JsonValue.Create(value)
         };
+        var matchesTag = tag switch
+        {
+            "tag:yaml.org,2002:bool" => result is JsonValue boolean && boolean.TryGetValue<bool>(out _),
+            "tag:yaml.org,2002:null" => result is null,
+            "tag:yaml.org,2002:int" => value is not null && NumberToken().IsMatch(value) && value.IndexOfAny(['.', 'e', 'E']) < 0,
+            "tag:yaml.org,2002:float" => value is not null && NumberToken().IsMatch(value),
+            _ => true
+        };
+        if (!matchesTag)
+            throw new InvalidOperationException($"Failed to parse OpenAPI document: invalid tagged scalar at line {scalar.Start.Line}, column {scalar.Start.Column}.");
+        return result;
     }
 
     /// <summary>Recognizes JSON numbers in unquoted YAML, including exponents.</summary>

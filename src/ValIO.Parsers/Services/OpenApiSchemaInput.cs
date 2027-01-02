@@ -118,7 +118,7 @@ internal static class OpenApiSchemaInput
             if (schema["$ref"] is JsonValue reference &&
                 schema.Any(pair => pair.Key is "minimum" or "maximum" or "exclusiveMinimum" or "exclusiveMaximum"
                     or "multipleOf" or "minLength" or "maxLength" or "pattern" or "minItems" or "maxItems"
-                    or "uniqueItems" or "minProperties" or "maxProperties" or "default"))
+                    or "uniqueItems" or "minProperties" or "maxProperties" or "required" or "default"))
             {
                 schema.Remove("$ref");
                 schema["allOf"] ??= new JsonArray();

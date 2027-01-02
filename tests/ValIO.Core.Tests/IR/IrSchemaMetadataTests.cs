@@ -13,6 +13,7 @@ using ValIO.Core.IR.Builders;
 using ValIO.Core.IR.Constraints;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
+using ValIO.Core.IR.Utilities;
 using ValIO.Core.Services;
 using ValIO.Parsers.Services;
 using ValIO.Tests.Fixtures;
@@ -23,6 +24,280 @@ namespace ValIO.Core.Tests.IR;
 [TestFixture]
 public sealed class IrSchemaMetadataTests
 {
+    /// <summary>Checks that explicit YAML kinds override quoting before enum inference and default extraction.</summary>
+    /// <returns>The production parser and IR assertions for the tagged values.</returns>
+    [Test]
+    public async Task YamlTagsPreserveDefaultAndEnumKinds()
+    {
+        const string input = """
+            openapi: 3.1.0
+            info: { title: Defaults, version: '1' }
+            paths: {}
+            components:
+              schemas:
+                Flag: { type: boolean, default: !!bool "false" }
+                Counter: { type: integer, default: !!int "9007199254740993" }
+                Rate: { type: number, default: !!float '0.01234567890123456789123456789' }
+                Note: { type: [string, 'null'], default: !!null 'null' }
+                Tokens: { enum: [!!str false, !!str 123] }
+                Codes: { type: integer, enum: [!!int "9", !!int "10"] }
+            """;
+
+        var ir = await ReadAsync("tagged.yaml", input: input);
+        var models = ir.Models.ToDictionary(model => model.Name);
+        DefaultJson(models["Flag"].Constraints!).Should().Be("false");
+        DefaultJson(models["Counter"].Constraints!).Should().Be("9007199254740993");
+        DefaultJson(models["Rate"].Constraints!).Should().Be("0.01234567890123456789123456789");
+        models["Note"].Constraints!.IsExplicitNullDefault.Should().BeTrue();
+        ir.Enums.Single(item => item.Name == "Tokens").Values.Select(item => JsonSerializer.Serialize(item.Value))
+            .Should().Equal("\"false\"", "\"123\"");
+        ir.Enums.Single(item => item.Name == "Codes").Values.Select(item => JsonSerializer.Serialize(item.Value))
+            .Should().Equal("9", "10");
+    }
+
+    /// <summary>Prevents a constrained value reference from becoming object inheritance after schema normalization.</summary>
+    /// <returns>The alias, dependency and initialization assertions after name affixing.</returns>
+    [Test]
+    public async Task ReferenceSiblingsPreserveNamedValueAliases()
+    {
+        const string input = """
+            {
+              "openapi":"3.1.0", "info":{"title":"Value aliases","version":"1"}, "paths":{},
+              "components":{"schemas":{
+                "Code":{"type":"string","maxLength":5,"default":"old"},
+                "ShortCode":{"$ref":"#/components/schemas/Code","minLength":1,"default":"new"},
+                "SelectedCode":{"$ref":"#/components/schemas/ShortCode","default":"OK"},
+                "Codes":{"type":["array","null"],"items":{"$ref":"#/components/schemas/Code"},"minItems":1},
+                "ShortList":{"$ref":"#/components/schemas/Codes","maxItems":4,"default":["new"]},
+                "Base":{"type":"object","properties":{"label":{"type":"string"}}},
+                "Derived":{"allOf":[{"$ref":"#/components/schemas/Base"}]}
+              }}
+            }
+            """;
+
+        var ir = await ReadAsync("aliases.json", new NameAffixOptions { ModelPrefix = "Api" }, input);
+        var models = ir.Models.ToDictionary(model => model.Name);
+        var code = models["ApiShortCode"];
+        code.Composition.Should().BeNull();
+        code.ScalarType.Should().BeOfType<IrModelReference>().Which.ModelName.Should().Be("ApiCode");
+        code.Constraints!.MinLength.Should().Be(1);
+        code.Constraints.MaxLength.Should().Be(5);
+        DefaultJson(code.Constraints).Should().Be("\"new\"");
+        DefaultJson(models["ApiCode"].Constraints!).Should().Be("\"old\"");
+        var selected = models["ApiSelectedCode"];
+        selected.Composition.Should().BeNull();
+        selected.ScalarType.Should().BeOfType<IrModelReference>().Which.ModelName.Should().Be("ApiShortCode");
+        selected.Constraints!.MinLength.Should().Be(1);
+        selected.Constraints.MaxLength.Should().Be(5);
+        DefaultJson(selected.Constraints).Should().Be("\"OK\"");
+        ir.TypeDependencies.Dependencies["ApiSelectedCode"].Should().Equal("ApiShortCode");
+        var list = models["ApiShortList"];
+        list.Composition.Should().BeNull();
+        list.ScalarType.Should().BeOfType<IrModelReference>().Which.ModelName.Should().Be("ApiCodes");
+        list.Constraints!.MinItems.Should().Be(1);
+        list.Constraints.MaxItems.Should().Be(4);
+        DefaultJson(list.Constraints).Should().Be("[\"new\"]");
+        ir.TypeDependencies.Dependencies["ApiShortList"].Should().Equal("ApiCodes");
+        models["ApiCodes"].ScalarType.Should().BeOfType<IrNullableType>();
+        models["ApiDerived"].ScalarType.Should().BeNull();
+        models["ApiDerived"].Composition!.Kind.Should().Be(IrCompositionKind.AllOf);
+    }
+
+    /// <summary>Combines required lists across inline allOf arms for both models and flattened multipart requests.</summary>
+    /// <returns>The required and nullable field assertions.</returns>
+    [Test]
+    public async Task RequiredNamesApplyToFieldsDeclaredByOtherAllOfMembers()
+    {
+        const string input = """
+            {
+              "openapi":"3.1.0", "info":{"title":"Presence","version":"1"},
+              "paths":{"/file":{"post":{
+                "operationId":"upload",
+                "requestBody":{"content":{"multipart/form-data":{"schema":{"$ref":"#/components/schemas/Form"}}}},
+                "responses":{"204":{"description":"Uploaded"}}
+              }}},
+              "components":{"schemas":{
+                "Form":{"type":"object","required":["upload-file"],"allOf":[
+                  {"type":"object","required":["note"],"properties":{
+                    "upload-file":{"type":"string","format":"binary"},
+                    "optional":{"type":"string"}
+                  }}
+                ],"properties":{"note":{"type":["string","null"],"default":null}}}
+              }}
+            }
+            """;
+
+        var ir = await ReadAsync("required.json", input: input);
+        var form = ir.Clients.Single().Operations.Single().RequestBody!.Type.Should().BeOfType<IrModelReference>().Which;
+        form.ModelName.Should().NotBe("Form");
+        foreach (var name in new[] { "Form", form.ModelName })
+        {
+            var fields = ir.Models.Single(model => model.Name == name).Properties.ToDictionary(field => field.OriginalName);
+            fields["upload-file"].IsRequired.Should().BeTrue();
+            fields["optional"].IsRequired.Should().BeFalse();
+            fields["note"].IsRequired.Should().BeTrue();
+            fields["note"].Type.Should().BeOfType<IrNullableType>();
+            fields["note"].Constraints!.IsExplicitNullDefault.Should().BeTrue();
+        }
+    }
+
+    /// <summary>Strengthens an inherited field without changing its type, metadata or the base model.</summary>
+    /// <returns>The forward-reference, derived declaration and flattened inheritance checks.</returns>
+    [Test]
+    public async Task RequiredNamesNarrowInheritedOptionalFields()
+    {
+        const string input = """
+            openapi: 3.1.0
+            info: { title: Inherited presence, version: '1' }
+            paths: {}
+            components:
+              schemas:
+                Derived:
+                  allOf: [{ $ref: '#/components/schemas/Base' }]
+                  required: [user-id]
+                Child:
+                  allOf: [{ $ref: '#/components/schemas/Intermediate' }, { required: [user-id] }]
+                Adjacent: { $ref: '#/components/schemas/Base', required: [user-id] }
+                Intermediate: { allOf: [{ $ref: '#/components/schemas/Base' }] }
+                Base:
+                  type: object
+                  properties:
+                    user-id: { type: [string, 'null'], minLength: 2, default: null }
+                    label: { type: string }
+            """;
+
+        var ir = await ReadAsync("inherited.yaml", new NameAffixOptions { ModelPrefix = "Api" }, input);
+        var models = ir.Models.ToDictionary(model => model.Name);
+        var parent = models["ApiBase"].Properties.First();
+        parent.IsRequired.Should().BeFalse();
+        IrInheritancePlan.Resolve(models["ApiIntermediate"], models).BaseModelName.Should().Be("ApiBase");
+        foreach (var name in new[] { "ApiDerived", "ApiChild", "ApiAdjacent" })
+        {
+            var model = models[name];
+            var field = model.Properties.Should().ContainSingle().Which;
+            field.OriginalName.Should().Be("user-id");
+            field.IsRequired.Should().BeTrue();
+            field.Type.Should().BeOfType<IrNullableType>();
+            field.Constraints!.MinLength.Should().Be(2);
+            field.Constraints.IsExplicitNullDefault.Should().BeTrue();
+            var plan = IrInheritancePlan.Resolve(model, models);
+            plan.UseInheritance.Should().BeFalse();
+            plan.EffectiveProperties.Select(item => item.IsRequired).Should().Equal(true, false);
+            IrInheritancePlan.FlattenProperties(model, models).Should().Equal(plan.EffectiveProperties);
+        }
+    }
+
+    /// <summary>Ensures use-site assertions on octet streams never select the string or JSON codec.</summary>
+    /// <returns>The request, response and alternative representation checks.</returns>
+    [Test]
+    public async Task OctetStreamsLowerConstrainedReferencesWithoutChangingJsonAliases()
+    {
+        const string input = """
+            openapi: 3.1.0
+            info: { title: Bytes, version: '1' }
+            paths:
+              /dump:
+                post:
+                  operationId: dumpData
+                  requestBody:
+                    required: true
+                    content:
+                      application/octet-stream:
+                        schema: { $ref: '#/components/schemas/Bytes', maxLength: 8 }
+                  responses:
+                    '201':
+                      description: Result
+                      content:
+                        application/octet-stream:
+                          schema: { $ref: '#/components/schemas/Bytes', maxLength: 8 }
+                        application/json:
+                          schema: { $ref: '#/components/schemas/Bytes', maxLength: 8 }
+                        application/octet-stream; version=2:
+                          schema: { $ref: '#/components/schemas/ShortBytes' }
+            components:
+              schemas:
+                Bytes: { type: string, minLength: 1 }
+                ShortBytes: { $ref: '#/components/schemas/Bytes', maxLength: 8 }
+            """;
+
+        var ir = await ReadAsync("bytes.yaml", input: input);
+        var operation = ir.Clients.Single().Operations.Single();
+        var response = operation.Responses.Single();
+        foreach (var type in new[] { operation.RequestBody!.Type, response.Type!, response.MediaTypes[2].Type! })
+        {
+            type.Should().BeOfType<IrPrimitiveType>().Which.PrimitiveKind.Should().Be(IrPrimitiveKind.Binary);
+            type.Constraints!.MinLength.Should().Be(1);
+            type.Constraints.MaxLength.Should().Be(8);
+        }
+        response.MediaTypes[1].Type.Should().BeOfType<IrModelReference>().Which.ModelName.Should().Be("Bytes");
+        ir.Models.Single(model => model.Name == "Bytes").ScalarType.Should().BeOfType<IrPrimitiveType>()
+            .Which.PrimitiveKind.Should().Be(IrPrimitiveKind.String);
+    }
+
+    /// <summary>Keeps JSON null out of enum declarations while preserving its effect on typed references.</summary>
+    /// <returns>The production reader, literal description and nested reference checks.</returns>
+    [Test]
+    public async Task NullableEnumReferencesPreserveNullAndDescriptionPositions()
+    {
+        const string input = """
+            {
+              "openapi":"3.1.0", "info":{"title":"Nullable enum","version":"1"}, "paths":{},
+              "components":{"schemas":{
+                "State":{"type":["string","null"],"enum":["off",null,"on"],
+                  "x-enum-descriptions":["Disabled","Missing","Enabled"]},
+                "Code":{"type":["integer","null"],"enum":[null,0,1]},
+                "Strict":{"type":["string","null"],"enum":["off","on"]},
+                "Record":{"type":"object","required":["state"],"properties":{
+                  "state":{"$ref":"#/components/schemas/State"},
+                  "codes":{"type":"array","items":{"$ref":"#/components/schemas/Code"}},
+                  "strict":{"$ref":"#/components/schemas/Strict"}
+                }}
+              }}
+            }
+            """;
+
+        var ir = await ReadAsync("enum.json", new NameAffixOptions { EnumPrefix = "Api" }, input);
+        var state = ir.Enums.Single(item => item.Name == "ApiState");
+        state.Values.Select(item => item.Value.ToString()).Should().Equal("off", "on");
+        state.Values.Select(item => item.Description).Should().Equal("Disabled", "Enabled");
+        var fields = ir.Models.Single().Properties.ToDictionary(item => item.OriginalName);
+        fields["state"].IsRequired.Should().BeTrue();
+        fields["state"].Type.Should().BeOfType<IrNullableType>().Which.InnerType.Should()
+            .BeOfType<IrModelReference>().Which.ModelName.Should().Be("ApiState");
+        fields["codes"].IsRequired.Should().BeFalse();
+        var element = fields["codes"].Type.Should().BeOfType<IrArrayType>().Which.ElementType;
+        element.Should().BeOfType<IrNullableType>().Which.InnerType.Should()
+            .BeOfType<IrModelReference>().Which.ModelName.Should().Be("ApiCode");
+        fields["strict"].Type.Should().BeOfType<IrModelReference>().Which.ModelName.Should().Be("ApiStrict");
+    }
+
+    /// <summary>Preserves signed numbers, whitespace and explicitly keyed descriptions across identifier collisions.</summary>
+    /// <returns>The wire literal and deterministic identifier assertions.</returns>
+    [Test]
+    public async Task CollidingEnumNamesKeepDistinctWireValuesAndReserveExistingNames()
+    {
+        const string input = """
+            {
+              "openapi":"3.1.0", "info":{"title":"Enum names","version":"1"}, "paths":{},
+              "components":{"schemas":{
+                "Direction":{"type":"integer","enum":[-1,1,0],"x-enum-descriptions":{"-1":"Down","1":"Up"}},
+                "Flags":{"enum":["test-test","test_test","test_test_2","test test"," test ","test"],
+                  "x-enum-descriptions":{"test-test":"Dash","test_test":"Underscore"," test ":"Padded","test":"Plain"}}
+              }}
+            }
+            """;
+
+        var ir = await ReadAsync("enum-names.json", input: input);
+        var directions = ir.Enums.Single(item => item.Name == "Direction").Values;
+        directions.Select(item => item.Name).Should().Equal("_1", "_1_2", "_0");
+        directions.Select(item => JsonSerializer.Serialize(item.Value)).Should().Equal("-1", "1", "0");
+        directions.Select(item => item.Description).Should().Equal("Down", "Up", null);
+        var flags = ir.Enums.Single(item => item.Name == "Flags").Values;
+        flags.Select(item => item.Name).Should().Equal("test_test", "test_test_3", "test_test_2", "test_test_4", "_test_", "test");
+        flags.Select(item => item.Value.ToString()).Should().Equal("test-test", "test_test", "test_test_2", "test test", " test ", "test");
+        flags.Select(item => item.Description).Should().Equal("Dash", "Underscore", null, null, "Padded", "Plain");
+    }
+
     /// <summary>Infers strings only from homogeneous scalar sets and preserves references and descriptions.</summary>
     /// <returns>The asynchronous document parsing and declaration assertions.</returns>
     [Test]

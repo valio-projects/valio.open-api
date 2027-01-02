@@ -85,7 +85,7 @@ public class IrBuilder
                 () => BuildType(schema, document)));
 
         // Inline models are declarations and participate in dependency ordering.
-        IReadOnlyList<IrModel> allModels = models.Concat(_inlineModels.Values).ToList();
+        IReadOnlyList<IrModel> allModels = CompleteInheritedRequirements(models.Concat(_inlineModels.Values).ToList());
         IReadOnlyList<IrEnum> allEnums = enums;
         IReadOnlyList<IrClient> allClients = clients;
 
@@ -230,12 +230,10 @@ public class IrBuilder
     {
         var resolvedSchema = _schemaResolver.ResolveSchema(schema);
         
-        // Для allOf берем только свойства из inline-схем (не из базового класса через $ref)
-        // Свойства базового класса наследуются через базовый класс в C#
+        // Referenced bases own their fields. Inline allOf arms contribute fields to this declaration.
         var properties = new List<IrProperty>();
         if (resolvedSchema.AllOf != null && resolvedSchema.AllOf.Count > 0)
         {
-            // Берем свойства только из inline-схем (без $ref), которые определяют собственные свойства дочернего класса
             foreach (var subSchema in resolvedSchema.AllOf)
             {
                 var referencedSchemaName = GetSchemaNameRaw(subSchema);
@@ -243,37 +241,36 @@ public class IrBuilder
 
                 if (!isBaseClass)
                 {
-                    // Это inline-схема с собственными свойствами дочернего класса
                     var resolvedSubSchema = _schemaResolver.ResolveSchema(subSchema);
                     var subProperties = ExtractProperties(resolvedSubSchema, document, parentModelName);
                     properties.AddRange(subProperties);
                 }
             }
 
-            // Также добавляем свойства, определенные напрямую в схеме после allOf
             if (resolvedSchema.Properties != null && resolvedSchema.Properties.Count > 0)
             {
                 var ownProperties = ExtractProperties(resolvedSchema, document, parentModelName);
                 properties.AddRange(ownProperties);
             }
+            ApplyRequiredNames(properties, resolvedSchema.AllOf.Append(resolvedSchema));
         }
         else
         {
-            // Обычная схема без allOf
             properties = ExtractProperties(resolvedSchema, document, parentModelName).ToList();
         }
         
-        var composition = ExtractComposition(schema, document, propertyContext);
-        var underlying = resolvedSchema.Type & ~JsonSchemaType.Null;
-        var isArray = underlying == JsonSchemaType.Array && resolvedSchema.Items is not null;
-        var isDictionary = (underlying is null or JsonSchemaType.Object) && resolvedSchema.AdditionalProperties is not null;
-        var isScalar = underlying.HasValue && (underlying & (JsonSchemaType.Object | JsonSchemaType.Array)) == 0;
+        // The parser wraps a reference with sibling assertions in allOf. A reference to a
+        // scalar or collection still denotes a value, never an object base class.
+        var wrapped = resolvedSchema.AllOf is [var member] && properties.Count == 0 &&
+            resolvedSchema.OneOf is not { Count: > 0 } && resolvedSchema.AnyOf is not { Count: > 0 } &&
+            IsValueSchema(ResolveValueShape(member));
+        var composition = wrapped ? null : ExtractComposition(schema, document, propertyContext);
         var valueType = properties.Count == 0 && composition is null && resolvedSchema.Enum is not { Count: > 0 }
-            && (isScalar || isArray || isDictionary)
+            && (wrapped || IsValueSchema(resolvedSchema))
             ? BuildType(resolvedSchema, document, propertyContext ?? new PropertyContext
             {
                 ParentModelName = name,
-                PropertyName = name + (isArray ? "Item" : "Value")
+                PropertyName = name + (resolvedSchema.Items is not null ? "Item" : "Value")
             })
             : null;
         
@@ -287,6 +284,91 @@ public class IrBuilder
             Constraints = ExtractConstraints(schema),
             OriginalSchema = schema
         };
+    }
+
+    /// <summary>Follows single-value allOf wrappers for shape decisions while retaining nominal references in the IR.</summary>
+    /// <param name="schema">The reference or wrapper to inspect.</param>
+    /// <returns>The underlying declaration, stopping at object fields, branching compositions and cycles.</returns>
+    /// <exception cref="InvalidOperationException">A referenced schema cannot be resolved.</exception>
+    private IOpenApiSchema ResolveValueShape(IOpenApiSchema schema)
+    {
+        var current = _schemaResolver.ResolveSchema(schema);
+        HashSet<IOpenApiSchema>? visited = null;
+        while (current.AllOf is [var member] && current.Properties is not { Count: > 0 } &&
+               current.OneOf is not { Count: > 0 } && current.AnyOf is not { Count: > 0 })
+        {
+            visited ??= new(ReferenceEqualityComparer.Instance);
+            if (!visited.Add(current))
+                break;
+            current = _schemaResolver.ResolveSchema(member);
+        }
+        return current;
+    }
+
+    /// <summary>Recognizes values whose shape is represented by an IR type instead of named object fields.</summary>
+    /// <param name="schema">The resolved component or the target of an allOf wrapper.</param>
+    /// <returns>True for primitive, array and pure dictionary declarations.</returns>
+    private static bool IsValueSchema(IOpenApiSchema schema)
+    {
+        if (schema.Properties is { Count: > 0 })
+            return false;
+        var underlying = schema.Type & ~JsonSchemaType.Null;
+        return underlying switch
+        {
+            JsonSchemaType.Array => schema.Items is not null,
+            null or JsonSchemaType.Object => schema.AdditionalProperties is not null,
+            _ => (underlying & (JsonSchemaType.Object | JsonSchemaType.Array)) == 0
+        };
+    }
+
+    /// <summary>Combines required lists across the declarations that describe one flattened object.</summary>
+    /// <param name="fields">The fields owned by this model or multipart declaration.</param>
+    /// <param name="declarations">The allOf members and their enclosing schema.</param>
+    private static void ApplyRequiredNames(IList<IrProperty> fields, IEnumerable<IOpenApiSchema> declarations)
+    {
+        var required = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var declaration in declarations)
+            if (declaration.Required is { } names)
+                required.UnionWith(names);
+        for (var index = 0; index < fields.Count; index++)
+        {
+            var field = fields[index];
+            if (!field.IsRequired && required.Contains(field.OriginalName))
+                fields[index] = new IrProperty(field) { IsRequired = true };
+        }
+    }
+
+    /// <summary>Retains a derived required assertion when only a referenced base declares the field.</summary>
+    /// <remarks>Wait for forward declarations so the override reuses the original field type and inline model identity.</remarks>
+    /// <param name="models">All declarations before name affixing and dependency extraction.</param>
+    /// <returns>The declarations with only the strengthened fields copied onto their derived model.</returns>
+    private static IReadOnlyList<IrModel> CompleteInheritedRequirements(List<IrModel> models)
+    {
+        Dictionary<string, IrModel>? lookup = null;
+        for (var index = 0; index < models.Count; index++)
+        {
+            var model = models[index];
+            if (model.Composition is not { Kind: IrCompositionKind.AllOf } ||
+                model.OriginalSchema is not { AllOf: { Count: > 0 } members } schema)
+                continue;
+
+            var required = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var declaration in members.Append(schema))
+                if (declaration is not OpenApiSchemaReference && declaration.Required is { } names)
+                    required.UnionWith(names);
+            required.ExceptWith(model.Properties.Select(field => field.OriginalName));
+            if (required.Count == 0)
+                continue;
+
+            lookup ??= models.ToDictionary(item => item.Name, StringComparer.Ordinal);
+            var overrides = IrInheritancePlan.FlattenProperties(model, lookup)
+                .Where(field => !field.IsRequired && required.Contains(field.OriginalName))
+                .Select(field => new IrProperty(field) { IsRequired = true }).ToArray();
+            if (overrides.Length == 0)
+                continue;
+            models[index] = new IrModel(model) { Properties = [.. model.Properties, .. overrides] };
+        }
+        return models;
     }
     
     /// <summary>Builds properties in schema order using the representation appropriate to their enclosing body.</summary>
@@ -726,7 +808,13 @@ public class IrBuilder
         var type = BuildTypeCore(schema, document, propertyContext);
         if (schema is IOpenApiReferenceHolder<OpenApiSchema, IOpenApiSchema, JsonSchemaReference> referenceHolder &&
             !string.IsNullOrEmpty(referenceHolder.Reference?.Id))
+        {
+            // Enum declarations only represent their non-null literals. The reference owns nullability.
+            if (SchemaAllowsJsonNull(schema) && (schema.Type & ~JsonSchemaType.Null) is JsonSchemaType.String or JsonSchemaType.Integer &&
+                EnumSourceWithNull(schema) is not null)
+                type = IrCompositionNormalizer.WrapNullable(type);
             return type.WithConstraints(ExtractConstraints(schema, includeDefault: false));
+        }
 
         var resolvedSchema = _schemaResolver.ResolveSchema(schema);
         if ((type is IrArrayType or IrDictionaryType or IrModelReference) && SchemaAllowsJsonNull(resolvedSchema))
@@ -980,20 +1068,22 @@ public class IrBuilder
             return new IrNullableType { InnerType = BuildPrimitiveType(flags[0], ResolveFormatForUnionMember(schema, flags[0])) };
         }
         
-        // string + другие примитивы: строка как сериализация (число, bool, дата…). Сначала format, затем нес-string типы.
-        if (IsStringCoercionPrimitiveUnion(flags))
+        // Numeric formats explicitly identify a quoted-number representation. Without that
+        // signal a JSON string can contain arbitrary text and must remain a separate union arm.
+        if (flags.Count == 2 && flags.Contains(JsonSchemaType.String) &&
+            TryMapSchemaFormatToPrimitiveKind(schema.Format, out var kind) &&
+            (kind is IrPrimitiveKind.Integer or IrPrimitiveKind.Long && flags.Contains(JsonSchemaType.Integer) ||
+             kind == IrPrimitiveKind.Number && flags.Contains(JsonSchemaType.Number)))
         {
-            var kind = ResolveStringCoercionUnionPrimitiveKind(schema, flags);
             IrType inner = new IrPrimitiveType
             {
                 PrimitiveKind = kind,
                 Format = NormalizePrimitiveFormat(schema.Format),
-                AcceptsNumericString = flags.Count == 2 &&
-                    kind is IrPrimitiveKind.Integer or IrPrimitiveKind.Long or IrPrimitiveKind.Number
+                AcceptsNumericString = true
             };
             return hasNull ? new IrNullableType { InnerType = inner } : inner;
         }
-        
+
         var unionMembers = new List<IrType>(flags.Count);
         foreach (var flag in flags)
         {
@@ -1005,36 +1095,6 @@ public class IrBuilder
             result = new IrNullableType { InnerType = result };
         
         return result;
-    }
-    
-    /// <summary>
-    /// Union из string и одного или нескольких JSON-примитивов (integer, number, boolean) — string как fallback-представление.
-    /// </summary>
-    private static bool IsStringCoercionPrimitiveUnion(List<JsonSchemaType> flags)
-    {
-        if (flags.Count < 2)
-            return false;
-        if (!flags.Contains(JsonSchemaType.String))
-            return false;
-        foreach (var f in flags)
-        {
-            if (f != JsonSchemaType.String && f != JsonSchemaType.Integer && f != JsonSchemaType.Number &&
-                f != JsonSchemaType.Boolean)
-                return false;
-        }
-        return true;
-    }
-    
-    /// <summary>
-    /// Один целевой IrPrimitiveKind: сначала <see cref="schema.Format"/>, иначе приоритет boolean → integer → number, string только как носитель сериализации.
-    /// </summary>
-    private static IrPrimitiveKind ResolveStringCoercionUnionPrimitiveKind(IOpenApiSchema schema, List<JsonSchemaType> flags)
-    {
-        if (TryMapSchemaFormatToPrimitiveKind(schema.Format, out var fromFormat) &&
-            IsPrimitiveKindCompatibleWithJsonTypeUnion(fromFormat, flags))
-            return fromFormat;
-        
-        return MapStringCoercionUnionFromJsonTypes(schema.Format, flags);
     }
     
     /// <summary>
@@ -1094,58 +1154,6 @@ public class IrBuilder
             default:
                 return false;
         }
-    }
-    
-    /// <summary>
-    /// Совместим ли выбранный по format примитив с набором JSON Schema type-флагов в union.
-    /// </summary>
-    private static bool IsPrimitiveKindCompatibleWithJsonTypeUnion(IrPrimitiveKind kind, List<JsonSchemaType> flags)
-    {
-        var hasString = flags.Contains(JsonSchemaType.String);
-        var hasInt = flags.Contains(JsonSchemaType.Integer);
-        var hasNum = flags.Contains(JsonSchemaType.Number);
-        var hasBool = flags.Contains(JsonSchemaType.Boolean);
-        
-        return kind switch
-        {
-            IrPrimitiveKind.Date or IrPrimitiveKind.DateTime or IrPrimitiveKind.Time or IrPrimitiveKind.Uuid
-                => hasString,
-            IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray
-                => hasString,
-            IrPrimitiveKind.Long or IrPrimitiveKind.Integer or IrPrimitiveKind.Number
-                => hasString || hasInt || hasNum,
-            IrPrimitiveKind.Boolean
-                => hasBool,
-            _ => false
-        };
-    }
-    
-    /// <summary>
-    /// Выбор примитива только по type-флажкам и дополнительно по format, если format не дал отдельного примитива на первом шаге.
-    /// </summary>
-    private static IrPrimitiveKind MapStringCoercionUnionFromJsonTypes(string? format, List<JsonSchemaType> flags)
-    {
-        if (flags.Contains(JsonSchemaType.Boolean))
-            return IrPrimitiveKind.Boolean;
-        
-        var hasInt = flags.Contains(JsonSchemaType.Integer);
-        var hasNum = flags.Contains(JsonSchemaType.Number);
-        
-        if (hasInt || hasNum)
-        {
-            if (TryMapSchemaFormatToPrimitiveKind(format, out var fmtKind) &&
-                fmtKind is IrPrimitiveKind.Long or IrPrimitiveKind.Integer or IrPrimitiveKind.Number &&
-                IsPrimitiveKindCompatibleWithJsonTypeUnion(fmtKind, flags))
-                return fmtKind;
-            
-            if (hasInt && string.Equals(format, "int64", StringComparison.OrdinalIgnoreCase))
-                return IrPrimitiveKind.Long;
-            if (hasInt)
-                return IrPrimitiveKind.Integer;
-            return IrPrimitiveKind.Number;
-        }
-        
-        return IrPrimitiveKind.String;
     }
     
     /// <summary>Recognizes formats that annotate a numeric branch of a mixed type.</summary>
@@ -1287,6 +1295,38 @@ public class IrBuilder
         return enums;
     }
     
+    /// <summary>Recovers the literal positions when the OpenAPI reader omits JSON null from its enum list.</summary>
+    /// <param name="schema">The enum declaration or a reference to it.</param>
+    /// <returns>The original array only when it contains a dropped null, otherwise null.</returns>
+    private static JsonArray? EnumSourceWithNull(IOpenApiSchema schema) =>
+        schema.Enum is [{ Parent: JsonArray source }, ..] values && source.Count > values.Count &&
+        source.Any(item => item is null) ? source : null;
+
+    /// <summary>Disambiguates literal names without claiming an identifier belonging to a later member.</summary>
+    /// <param name="literals">The non-null wire values in declaration order.</param>
+    /// <returns>One unique identifier per literal, preserving every first occurrence.</returns>
+    private string[] EnumMemberNames(IEnumerable<JsonNode> literals)
+    {
+        var names = literals.Select(value => _namingConverter.SanitizeIdentifier(value.ToString())).ToArray();
+        var reserved = names.ToHashSet(StringComparer.Ordinal);
+        if (reserved.Count == names.Length)
+            return names;
+
+        var suffixes = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var index = 0; index < names.Length; index++)
+        {
+            var name = names[index];
+            if (suffixes.TryAdd(name, 1))
+                continue;
+            var suffix = suffixes[name];
+            do
+                names[index] = name + "_" + (++suffix).ToString(CultureInfo.InvariantCulture);
+            while (!reserved.Add(names[index]));
+            suffixes[name] = suffix;
+        }
+        return names;
+    }
+
     /// <summary>Builds the enum and associates optional member descriptions with their declared wire values.</summary>
     /// <param name="name">The normalized enum type name.</param>
     /// <param name="schema">The source enum schema and its optional x-enum-descriptions extension.</param>
@@ -1303,6 +1343,8 @@ public class IrBuilder
         {
             var descriptions = schema.Extensions?.TryGetValue("x-enum-descriptions", out var extension) == true
                 && extension is JsonNodeExtension json ? json.Node : null;
+            var source = EnumSourceWithNull(schema);
+            var memberNames = EnumMemberNames(schema.Enum);
             foreach (var enumValue in schema.Enum)
             {
                 var wireName = enumValue.ToString() ?? "Unknown";
@@ -1310,11 +1352,12 @@ public class IrBuilder
                 {
                     JsonObject byValue => byValue[wireName],
                     JsonArray ordered when ordered.Count == schema.Enum.Count => ordered[values.Count],
+                    JsonArray ordered when ordered.Count == source?.Count => ordered[enumValue.GetElementIndex()],
                     _ => null
                 };
                 values.Add(new IrEnumValue
                 {
-                    Name = _namingConverter.SanitizeIdentifier(wireName),
+                    Name = memberNames[values.Count],
                     Value = enumValue,
                     Description = description is JsonValue text && text.TryGetValue<string>(out var summary) ? summary : null
                 });
@@ -1804,6 +1847,7 @@ public class IrBuilder
 
         var name = GenerateInlineModelNameFromContext(propertyContext);
         var fields = declarations.SelectMany(declaration => ExtractProperties(declaration, document, name, multipart: true)).ToArray();
+        ApplyRequiredNames(fields, declarations);
         var duplicate = fields.GroupBy(field => field.OriginalName, StringComparer.Ordinal).FirstOrDefault(group => group.Count() > 1);
         if (duplicate is not null)
             throw new InvalidOperationException($"Multipart field '{duplicate.Key}' is declared more than once — at {_ctx.Describe()}");
@@ -1900,9 +1944,9 @@ public class IrBuilder
         var type = BuildValueType(schema, document, propertyContext);
         if (media != "application/octet-stream")
             return type;
-        if (type is IrModelReference && schema is OpenApiSchemaReference)
+        if (type is IrModelReference)
         {
-            var target = _schemaResolver.ResolveSchema(schema);
+            var target = ResolveValueShape(schema);
             if ((target.Type & ~JsonSchemaType.Null) == JsonSchemaType.String &&
                 target.Enum is not { Count: > 0 } && string.IsNullOrWhiteSpace(target.Format))
                 type = BuildValueType(target, document, propertyContext).WithConstraints(type.Constraints);
