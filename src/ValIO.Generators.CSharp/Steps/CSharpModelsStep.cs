@@ -62,10 +62,26 @@ public sealed class CSharpModelsStep : ICodeGenerationStep
                 AddModelFile(context, builder, model, ns);
         }
 
+        if (builder.UsesJsonPrimitive)
+            AddJsonPrimitive(context, ns);
+
         if (CSharpClientStep.HasMultipartOperations(context))
             CSharpClientStep.AddMultipartFileType(context, ns);
 
         return Task.CompletedTask;
+    }
+
+    /// <summary>Includes the checked primitive representation once for standalone models or HTTP clients.</summary>
+    /// <param name="context">The current generation request and shared output collection.</param>
+    /// <param name="ns">The generated contract namespace.</param>
+    /// <exception cref="InvalidOperationException">A model or enum occupies the converter's generated name.</exception>
+    internal static void AddJsonPrimitive(GenerationContext context, string ns)
+    {
+        const string path = "Models/ValioJsonPrimitive.cs";
+        if (context.DocumentContext.KnownTypeNames.Any(name => name is "ValioJsonPrimitive" or "ValioJsonPrimitiveConverter"))
+            throw new InvalidOperationException("A C# schema name conflicts with the generated JSON primitive converter.");
+        if (!context.GeneratedFiles.Any(file => file.RelativePath == path))
+            context.GeneratedFiles.Add(new GeneratedFile(path, CSharpRuntimeSource.Render("ValioJsonPrimitive.cs", ns)));
     }
 
     /// <summary>Renders one model into the request-owned output collection.</summary>

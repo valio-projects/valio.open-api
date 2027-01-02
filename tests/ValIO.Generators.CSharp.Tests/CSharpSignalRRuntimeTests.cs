@@ -604,15 +604,29 @@ public sealed partial class CSharpSignalRRuntimeTests
         await new CSharpModelsStep(naming, renderer).ExecuteAsync(context);
         await new CSharpSignalRStep(naming, renderer).ExecuteAsync(context);
 
+        var registration = diagnostics || openTelemetry ? ServerRegistration : "host.Services.AddSignalR();";
+        var source = string.Join('\n', imports, HostSetup, registration, HostStart, program, HostTypes);
+        var output = await CompileAndRunAsync(context, source);
+        output.Should().Contain("C# SignalR exchange passed.");
+    }
+
+    /// <summary>Compiles the generated SDK and runs a consumer with only the dependencies enabled by its profile.</summary>
+    /// <param name="context">The shared model and SignalR generation result.</param>
+    /// <param name="source">The standalone program exercising the generated declarations.</param>
+    /// <returns>The output of the successfully compiled consumer.</returns>
+    private static async Task<string> CompileAndRunAsync(GenerationContext context, string source)
+    {
         var directory = Directory.CreateTempSubdirectory("valio-csharp-signalr-");
         try
         {
             foreach (var file in context.GeneratedFiles)
                 await File.WriteAllTextAsync(Path.Combine(directory.FullName, Path.GetFileName(file.RelativePath)), file.Content);
-            var registration = diagnostics || openTelemetry ? ServerRegistration : "host.Services.AddSignalR();";
-            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "Program.cs"),
-                string.Join('\n', imports, HostSetup, registration, HostStart, program, HostTypes));
-            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "Smoke.csproj"), """
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "Program.cs"), source);
+            var clients = context.Configuration.GenerateClients;
+            var clientPackage = clients
+                ? """<ItemGroup><PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.0" /></ItemGroup>"""
+                : string.Empty;
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "Smoke.csproj"), $"""
                 <Project Sdk="Microsoft.NET.Sdk.Web">
                   <PropertyGroup>
                     <TargetFramework>net10.0</TargetFramework>
@@ -621,23 +635,22 @@ public sealed partial class CSharpSignalRRuntimeTests
                     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
                     <NuGetAudit>false</NuGetAudit>
                   </PropertyGroup>
-                  <ItemGroup>
-                    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.0" />
-                  </ItemGroup>
+                  {clientPackage}
                 </Project>
                 """);
-            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "NuGet.Config"), """
+            var packageSource = clients ? """<add key="nuget.org" value="https://api.nuget.org/v3/index.json" />""" : string.Empty;
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "NuGet.Config"), $"""
                 <configuration>
                   <packageSources>
                     <clear />
-                    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+                    {packageSource}
                   </packageSources>
                 </configuration>
                 """);
 
             var (exitCode, output) = await RunAsync(directory.FullName);
-            exitCode.Should().Be(0, "the generated hub and client must exchange SignalR messages: {0}", output);
-            output.Should().Contain("C# SignalR exchange passed.");
+            exitCode.Should().Be(0, "the generated SignalR SDK must compile and run its consumer: {0}", output);
+            return output;
         }
         finally
         {

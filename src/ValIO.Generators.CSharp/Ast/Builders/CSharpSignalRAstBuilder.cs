@@ -13,7 +13,8 @@ namespace ValIO.Generators.CSharp.Ast.Builders;
 
 /// <summary>Lowers the SignalR contract to C# declarations that use the official runtime.</summary>
 /// <param name="options">The same type mapping profile used for DTOs and HTTP signatures.</param>
-internal sealed class CSharpSignalRAstBuilder(CSharpGenerationOptions? options = null)
+/// <param name="declaredTypes">SDK declarations that can shadow imported framework types.</param>
+internal sealed class CSharpSignalRAstBuilder(CSharpGenerationOptions? options = null, IReadOnlySet<string>? declaredTypes = null)
 {
     /// <summary>The runtime connection name, qualified to avoid model-name collisions.</summary>
     private const string ConnectionType = "global::Microsoft.AspNetCore.SignalR.Client.HubConnection";
@@ -26,6 +27,10 @@ internal sealed class CSharpSignalRAstBuilder(CSharpGenerationOptions? options =
 
     /// <summary>Controls observer and lifecycle generation independently of HTTP diagnostics.</summary>
     private readonly bool _diagnostics = options?.SignalRDiagnostics == true;
+
+    /// <summary>Indicates whether the emitted hub signatures require the checked JSON scalar converter.</summary>
+    /// <value>True once an argument, event or result uses an inline primitive union.</value>
+    internal bool UsesJsonPrimitive => _types.UsesJsonPrimitive;
 
     /// <summary>Derives the interface declaration shared by the hub base and the generation step.</summary>
     /// <param name="hub">The hub that owns the notifications.</param>
@@ -248,7 +253,7 @@ internal sealed class CSharpSignalRAstBuilder(CSharpGenerationOptions? options =
         var token = "valioToken";
         while (call.Parameters.Any(parameter => parameter.Name == token))
             token += "_";
-        var resultType = call.Result is null ? null : _types.MapType(call.Result);
+        var resultType = call.Result is null ? null : MapType(call.Result);
         var invoke = new CallExpressionNode(ConnectionMember("InvokeCoreAsync"),
             [Literal(call.Name), arguments, Ref(_diagnostics ? token : cancellation)], genericTypeArgument: resultType);
         if (_diagnostics)
@@ -273,7 +278,7 @@ internal sealed class CSharpSignalRAstBuilder(CSharpGenerationOptions? options =
     /// <returns>The client method returning the individual subscription handle.</returns>
     private MethodDeclarationNode BuildSubscription(IrSignalRCall notification, string subscriptionName)
     {
-        var parameterTypes = notification.Parameters.Select(parameter => _types.MapType(parameter.Type)).ToArray();
+        var parameterTypes = notification.Parameters.Select(parameter => MapType(parameter.Type)).ToArray();
         var handlerType = new GenericTypeNode(new("global::System.Func"), [.. parameterTypes, Type(TaskName)]);
         var binders = parameterTypes.Select(type =>
             (ExpressionNode)new CallExpressionNode(Ref("ParameterType"), genericTypeArgument: type)).ToArray();
@@ -304,14 +309,35 @@ internal sealed class CSharpSignalRAstBuilder(CSharpGenerationOptions? options =
     /// <returns>The mapped task type.</returns>
     private TypeNode TaskType(IrType? result) => result is null
         ? Type(TaskName)
-        : new GenericTypeNode(new(TaskName), [_types.MapType(result)]);
+        : new GenericTypeNode(new(TaskName), [MapType(result)]);
 
     /// <summary>Maps the positional arguments shared by the server and client signatures.</summary>
     /// <param name="call">The method or event owning the arguments.</param>
     /// <returns>The ordered parameter declarations.</returns>
     private ParameterDeclarationNode[] Parameters(IrSignalRCall call) => call.Parameters.Select(parameter =>
-        new ParameterDeclarationNode(new("@" + parameter.Name), _types.MapType(parameter.Type),
+        new ParameterDeclarationNode(new("@" + parameter.Name), MapType(parameter.Type),
             documentation: Doc($"The {parameter.Name} argument."))).ToArray();
+
+    /// <summary>Preserves the distinction between schema references and identically named CLR primitives.</summary>
+    /// <param name="type">The declared method result or positional argument.</param>
+    /// <returns>The same type for signatures, invocation results, event binders and handler casts.</returns>
+    private TypeNode MapType(IrType type) => ResolveFrameworkTypes(_types.MapType(type));
+
+    /// <summary>Qualifies shadowed framework types recursively, preserving nullable and collection boundaries.</summary>
+    /// <param name="type">A type produced by the C# contract mapper.</param>
+    /// <returns>A type that cannot bind a CLR primitive to a schema in the SDK namespace.</returns>
+    private TypeNode ResolveFrameworkTypes(TypeNode type) => type switch
+    {
+        SimpleTypeNode { IsPrimitive: true, Name.Name: "Guid" or "DateOnly" or "TimeOnly" or "DateTime" or "DateTimeOffset" } primitive
+            when declaredTypes?.Contains(primitive.Name.Name) == true =>
+                new SimpleTypeNode(new("global::System." + primitive.Name.Name), isPrimitive: true),
+        NullableTypeNode nullable => new NullableTypeNode(ResolveFrameworkTypes(nullable.InnerType)),
+        ArrayTypeNode array => new ArrayTypeNode(ResolveFrameworkTypes(array.ElementType)),
+        DictionaryTypeNode dictionary => new DictionaryTypeNode(
+            ResolveFrameworkTypes(dictionary.KeyType), ResolveFrameworkTypes(dictionary.ValueType)),
+        GenericTypeNode generic => new GenericTypeNode(generic.Name, generic.TypeArguments.Select(ResolveFrameworkTypes).ToArray()),
+        _ => type,
+    };
 
     /// <summary>Declares the endpoint path as a public constant.</summary>
     /// <param name="path">The owner-declared route.</param>

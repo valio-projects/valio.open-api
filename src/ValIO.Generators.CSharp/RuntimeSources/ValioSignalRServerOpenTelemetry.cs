@@ -1,7 +1,4 @@
 #nullable enable
-using global::System;
-using global::System.Diagnostics;
-using global::System.Diagnostics.Metrics;
 
 /// <summary>Shares the server instruments across every generated hub in this SDK.</summary>
 internal sealed partial class ValioSignalRServerDiagnostics
@@ -10,18 +7,20 @@ internal sealed partial class ValioSignalRServerDiagnostics
     private const string SourceName = "ValIO.SignalR.Server";
 
     /// <summary>Creates fallback activities only when an application listener requests them.</summary>
-    private static readonly Lazy<ActivitySource> Source = new(() => new ActivitySource(SourceName));
+    private static readonly global::System.Lazy<global::System.Diagnostics.ActivitySource> Source = new(() => new(SourceName));
 
     /// <summary>Provides a single meter independent of the number of registered hub types.</summary>
-    private static readonly Lazy<Meter> ServerMeter = new(() => new Meter(SourceName));
+    private static readonly global::System.Lazy<global::System.Diagnostics.Metrics.Meter> ServerMeter = new(() => new(SourceName));
 
     /// <summary>Counts terminal server observations, including failures and cancellations.</summary>
-    private static readonly Lazy<Counter<long>> Operations = new(() => ServerMeter.Value.CreateCounter<long>(
-        "valio.signalr.server.operations", "{operation}", "Completed SignalR server callbacks"));
+    private static readonly global::System.Lazy<global::System.Diagnostics.Metrics.Counter<long>> Operations =
+        new(() => ServerMeter.Value.CreateCounter<long>(
+            "valio.signalr.server.operations", "{operation}", "Completed SignalR server callbacks"));
 
     /// <summary>Measures the elapsed time of the observed server pipeline in seconds.</summary>
-    private static readonly Lazy<Histogram<double>> Duration = new(() => ServerMeter.Value.CreateHistogram<double>(
-        "valio.signalr.server.operation.duration", "s", "Duration of SignalR server callbacks"));
+    private static readonly global::System.Lazy<global::System.Diagnostics.Metrics.Histogram<double>> Duration =
+        new(() => ServerMeter.Value.CreateHistogram<double>(
+            "valio.signalr.server.operation.duration", "s", "Duration of SignalR server callbacks"));
 
     /// <summary>Uses the host's current activity if present and otherwise starts a sampled server activity.</summary>
     /// <param name="hubName">The declared hub name.</param>
@@ -30,7 +29,7 @@ internal sealed partial class ValioSignalRServerDiagnostics
     /// <param name="parent">The ambient activity owned by the host.</param>
     /// <param name="owned">Receives the generated fallback activity, if sampled.</param>
     static partial void BeginTelemetry(string hubName, string? member, ValioSignalRStage stage,
-        Activity? parent, ref Activity? owned)
+        global::System.Diagnostics.Activity? parent, ref global::System.Diagnostics.Activity? owned)
     {
         if (parent is not null) return;
         try
@@ -39,10 +38,11 @@ internal sealed partial class ValioSignalRServerDiagnostics
             if (!source.HasListeners()) return;
             var stageName = ValioSignalRDiagnostic.ToWireValue(stage);
             var tags = ContractTags(hubName, member, stageName);
-            owned = source.CreateActivity("valio.signalr.server." + stageName, ActivityKind.Server, default(ActivityContext), tags);
+            owned = source.CreateActivity("valio.signalr.server." + stageName, global::System.Diagnostics.ActivityKind.Server,
+                default(global::System.Diagnostics.ActivityContext), tags);
             owned?.Start();
         }
-        catch (Exception)
+        catch (global::System.Exception)
         {
             FinishActivity(owned, parent);
             owned = null;
@@ -53,7 +53,7 @@ internal sealed partial class ValioSignalRServerDiagnostics
     /// <param name="diagnostic">The safe operation metadata.</param>
     /// <param name="parent">The host activity, left running with its original status.</param>
     /// <param name="owned">The sampled fallback activity that this filter owns.</param>
-    static partial void EndTelemetry(ValioSignalRDiagnostic diagnostic, Activity? parent, Activity? owned)
+    static partial void EndTelemetry(ValioSignalRDiagnostic diagnostic, global::System.Diagnostics.Activity? parent, global::System.Diagnostics.Activity? owned)
     {
         try
         {
@@ -63,7 +63,7 @@ internal sealed partial class ValioSignalRServerDiagnostics
                 tags.Add("valio.signalr.code", diagnostic.Code);
                 tags.Add("valio.signalr.outcome", diagnostic.Outcome);
                 tags.Add("valio.signalr.duration_ms", diagnostic.DurationMs);
-                parent.AddEvent(new ActivityEvent("valio.signalr.server." + diagnostic.Stage, tags: tags));
+                parent.AddEvent(new global::System.Diagnostics.ActivityEvent("valio.signalr.server." + diagnostic.Stage, tags: tags));
             }
             else if (owned is not null)
             {
@@ -72,26 +72,26 @@ internal sealed partial class ValioSignalRServerDiagnostics
                 if (diagnostic.OutcomeKind == ValioSignalROutcome.Failed)
                 {
                     owned.SetTag("error.type", diagnostic.Code);
-                    owned.SetStatus(ActivityStatusCode.Error);
+                    owned.SetStatus(global::System.Diagnostics.ActivityStatusCode.Error);
                 }
                 else if (diagnostic.OutcomeKind == ValioSignalROutcome.Succeeded)
-                    owned.SetStatus(ActivityStatusCode.Ok);
+                    owned.SetStatus(global::System.Diagnostics.ActivityStatusCode.Ok);
             }
         }
-        catch (Exception) { /* A tracing listener cannot replace the hub outcome. */ }
+        catch (global::System.Exception) { /* A tracing listener cannot replace the hub outcome. */ }
         finally { FinishActivity(owned, parent); }
 
-        var dimensions = new TagList
+        var dimensions = new global::System.Diagnostics.TagList
         {
             { "valio.signalr.hub", diagnostic.Hub },
             { "valio.signalr.stage", diagnostic.Stage },
             { "valio.signalr.code", diagnostic.Code }
         };
         try { Operations.Value.Add(1, dimensions); }
-        catch (Exception) { /* A counter listener cannot prevent duration recording. */ }
+        catch (global::System.Exception) { /* A counter listener cannot prevent duration recording. */ }
         finally { RestoreActivity(parent); }
         try { Duration.Value.Record(diagnostic.Duration.TotalSeconds, dimensions); }
-        catch (Exception) { /* A histogram listener cannot change the invocation result. */ }
+        catch (global::System.Exception) { /* A histogram listener cannot change the invocation result. */ }
         finally { RestoreActivity(parent); }
     }
 
@@ -100,9 +100,9 @@ internal sealed partial class ValioSignalRServerDiagnostics
     /// <param name="member">The canonical declared method name, if present.</param>
     /// <param name="stage">The shared wire spelling of the stage.</param>
     /// <returns>Trace dimensions excluding caller and connection state.</returns>
-    private static ActivityTagsCollection ContractTags(string hub, string? member, string stage)
+    private static global::System.Diagnostics.ActivityTagsCollection ContractTags(string hub, string? member, string stage)
     {
-        var tags = new ActivityTagsCollection
+        var tags = new global::System.Diagnostics.ActivityTagsCollection
         {
             { "valio.signalr.hub", hub },
             { "valio.signalr.stage", stage }
@@ -115,10 +115,10 @@ internal sealed partial class ValioSignalRServerDiagnostics
     /// <summary>Stops only the filter's activity and restores the host context after any listener failure.</summary>
     /// <param name="owned">The sampled fallback activity, if present.</param>
     /// <param name="parent">The activity visible before the filter ran.</param>
-    private static void FinishActivity(Activity? owned, Activity? parent)
+    private static void FinishActivity(global::System.Diagnostics.Activity? owned, global::System.Diagnostics.Activity? parent)
     {
         try { owned?.Dispose(); }
-        catch (Exception) { /* The application owns the listener. */ }
+        catch (global::System.Exception) { /* The application owns the listener. */ }
         finally { RestoreActivity(parent); }
     }
 }

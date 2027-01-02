@@ -1,0 +1,114 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Generated.Contracts;
+
+var shadow = JsonSerializer.Deserialize<Generated.Shadow.Envelope>("""{"token":"42"}""")!;
+if (shadow.Token.Value.GetString() != "42" || JsonSerializer.Serialize(shadow) != """{"token":"42"}""")
+    throw new InvalidOperationException("A schema name shadowed a runtime type.");
+
+const string wire = """{"token":"not a number","items":[true,"false",null],"values":{"key":"03","id":4.5,"yes":false}}""";
+using var handler = new EchoHandler();
+using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.test/gateway/") };
+var client = new ValuesApi(http);
+var payload = JsonSerializer.Deserialize<Payload>(wire)!;
+foreach (var response in new[] { "73", "\"73\"", "\"text\"" })
+{
+    handler.Reply = response;
+    var result = await client.Echo(payload);
+    if (result.Value.GetRawText() != response || JsonSerializer.Serialize(result) != response)
+        throw new InvalidOperationException("The selected scalar branch changed.");
+    var metadata = await client.EchoWithResponse(payload);
+    if (!metadata.HasBody || metadata.Body.Value.GetRawText() != response ||
+        !JsonElement.DeepEquals(JsonElement.Parse(wire), JsonElement.Parse(handler.Body)))
+        throw new InvalidOperationException("Nested JSON values or the metadata response changed.");
+}
+
+foreach (var invalid in new[] { "null", "true", "1.5", "2147483648", "[]", "{}" })
+{
+    try
+    {
+        JsonSerializer.Deserialize<Payload>(wire.Replace("\"not a number\"", invalid));
+        throw new InvalidOperationException("An undeclared token was read.");
+    }
+    catch (JsonException)
+    {
+    }
+    handler.Reply = invalid;
+    try
+    {
+        await client.Echo(payload);
+        throw new InvalidOperationException("An invalid top-level scalar was returned.");
+    }
+#if DETAILED
+    catch (ValioCallException error) when (error.Diagnostic.Stage == "response-validation")
+#else
+    catch (ApiException)
+#endif
+    {
+    }
+}
+foreach (var malformed in new[]
+{
+    wire.Replace("true,", "1,"),
+    wire.Replace("4.5", "[]"),
+    wire.Replace("\"token\":\"not a number\",", ""),
+    wire.Replace("\"token\"", "\"optional\":null,\"token\"")
+})
+{
+    try
+    {
+        JsonSerializer.Deserialize<Payload>(malformed);
+        throw new InvalidOperationException("A malformed mixed property was accepted.");
+    }
+    catch (JsonException)
+    {
+    }
+}
+try
+{
+    JsonSerializer.Serialize(new Payload());
+    throw new InvalidOperationException("An uninitialized required scalar was serialized.");
+}
+catch (JsonException)
+{
+}
+#if DETAILED
+foreach (var invalid in new[] { "0", "\"x\"" })
+{
+    var limited = JsonSerializer.Deserialize<Payload>(wire.Replace("\"token\"", "\"limited\":" + invalid + ",\"token\""))!;
+    var count = handler.Calls;
+    try
+    {
+        await client.Echo(limited);
+        throw new InvalidOperationException("A branch-specific constraint was ignored.");
+    }
+    catch (ValioCallException error) when (error.Diagnostic.Stage == "request-validation" && handler.Calls == count)
+    {
+    }
+}
+#endif
+
+/// <summary>Forces serialization of generated HTTP requests and supplies a selected JSON token.</summary>
+internal sealed class EchoHandler : HttpMessageHandler
+{
+    /// <summary>Gets or sets the next JSON payload.</summary>
+    /// <value>One top-level JSON token.</value>
+    internal string Reply { get; set; } = "";
+
+    /// <summary>Gets the last serialized HTTP body.</summary>
+    /// <value>The original request payload.</value>
+    internal string Body { get; private set; } = "";
+
+    /// <summary>Gets the number of requests dispatched by the client.</summary>
+    /// <value>The recorded invocation count.</value>
+    internal int Calls { get; private set; }
+
+    /// <inheritdoc />
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        Calls++;
+        Body = await request.Content!.ReadAsStringAsync(cancellationToken);
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Reply, Encoding.UTF8, "application/json") };
+    }
+}

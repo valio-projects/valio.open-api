@@ -112,12 +112,29 @@ internal static class HttpWireValueFormatter
     /// <param name="separator">The delimiter between adjacent items.</param>
     /// <param name="escape">Whether to percent-encode the individual items.</param>
     /// <returns>The formatted values, separated by the declared delimiter.</returns>
+    /// <exception cref="ArgumentException">An exploded label item contains its own separator, which System.Uri would unescape.</exception>
     internal static string JoinValues<T>(IEnumerable<T>? values, string separator, bool escape) =>
         values is null ? string.Empty : string.Join(separator, values.Select(value =>
         {
             var text = Format(value);
+            if (escape && separator == "." && text.Contains('.'))
+                throw new ArgumentException("An exploded path label cannot contain a dot within an item.", nameof(values));
             return escape ? Uri.EscapeDataString(text) : text;
         }));
+
+    /// <summary>Rejects dot segments before URI resolution can remove a path component or its parent.</summary>
+    /// <param name="target">The assembled escaped relative path and optional query.</param>
+    /// <returns>The unchanged request target when its segments survive URI canonicalization.</returns>
+    /// <exception cref="ArgumentException">The expanded path contains a dot segment.</exception>
+    internal static string CheckPath(string target)
+    {
+        var query = target.IndexOf('?');
+        var path = query < 0 ? target.AsSpan() : target.AsSpan(0, query);
+        foreach (var range in path.Split('/'))
+            if (path[range] is "." or "..")
+                throw new ArgumentException("A path segment cannot consist of one or two dots.", nameof(target));
+        return target;
+    }
 
     /// <summary>Uses declared string wire names and underlying numeric values for enum fields.</summary>
     /// <param name="value">The declared enum member.</param>

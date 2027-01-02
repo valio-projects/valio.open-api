@@ -1,5 +1,4 @@
 #nullable enable
-using global::System;
 
 /// <summary>Identifies the SignalR operation boundary at which an observation was made.</summary>
 public enum ValioSignalRStage
@@ -111,7 +110,7 @@ public sealed class ValioSignalRDiagnostic
     /// <param name="duration">The elapsed operation time.</param>
     /// <param name="status">The HTTP status available from the native failure, if any.</param>
     internal ValioSignalRDiagnostic(string hub, string? member, ValioSignalRStage stage, ValioSignalRCode code,
-        int attempt, TimeSpan duration, global::System.Net.HttpStatusCode? status = null)
+        int attempt, global::System.TimeSpan duration, global::System.Net.HttpStatusCode? status = null)
     {
         Hub = hub;
         Member = member;
@@ -171,7 +170,7 @@ public sealed class ValioSignalRDiagnostic
 
     /// <summary>Gets the elapsed operation time.</summary>
     /// <value>The measured interval, or zero for a start or standalone notification.</value>
-    public TimeSpan Duration { get; }
+    public global::System.TimeSpan Duration { get; }
 
     /// <summary>Gets elapsed time in the unit used by diagnostic callbacks across languages.</summary>
     /// <value>Elapsed milliseconds including fractional milliseconds.</value>
@@ -180,7 +179,7 @@ public sealed class ValioSignalRDiagnostic
     /// <summary>Returns the stable stage used by the observer, spans and metric dimensions.</summary>
     /// <param name="stage">The typed SignalR boundary.</param>
     /// <returns>The language-independent stage name.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">The stage has no declared wire name.</exception>
+    /// <exception cref="global::System.ArgumentOutOfRangeException">The stage has no declared wire name.</exception>
     public static string ToWireValue(ValioSignalRStage stage) => stage switch
     {
         ValioSignalRStage.Connection => "connection",
@@ -189,19 +188,19 @@ public sealed class ValioSignalRDiagnostic
         ValioSignalRStage.Event => "event",
         ValioSignalRStage.Unsubscription => "unsubscription",
         ValioSignalRStage.Dispose => "dispose",
-        _ => throw new ArgumentOutOfRangeException(nameof(stage))
+        _ => throw new global::System.ArgumentOutOfRangeException(nameof(stage))
     };
 
     /// <summary>Returns the stable name of a milestone or failure category.</summary>
     /// <param name="code">The typed SignalR milestone or failure.</param>
     /// <returns>The language-independent code.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">The code has no declared wire name.</exception>
+    /// <exception cref="global::System.ArgumentOutOfRangeException">The code has no declared wire name.</exception>
     public static string ToWireValue(ValioSignalRCode code) => Describe(code).Name;
 
     /// <summary>Returns the stable outcome name shared by all SignalR stages.</summary>
     /// <param name="outcome">The typed operation outcome.</param>
     /// <returns>The language-independent outcome.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">The outcome has no declared wire name.</exception>
+    /// <exception cref="global::System.ArgumentOutOfRangeException">The outcome has no declared wire name.</exception>
     public static string ToWireValue(ValioSignalROutcome outcome) => outcome switch
     {
         ValioSignalROutcome.Started => "started",
@@ -209,13 +208,13 @@ public sealed class ValioSignalRDiagnostic
         ValioSignalROutcome.Failed => "failed",
         ValioSignalROutcome.Cancelled => "cancelled",
         ValioSignalROutcome.Observed => "observed",
-        _ => throw new ArgumentOutOfRangeException(nameof(outcome))
+        _ => throw new global::System.ArgumentOutOfRangeException(nameof(outcome))
     };
 
     /// <summary>Assigns each code its wire name and outcome together so telemetry and callbacks cannot disagree.</summary>
     /// <param name="code">The milestone or failure identified by the adapter.</param>
     /// <returns>The stable name and associated outcome.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">The code is outside the declared set.</exception>
+    /// <exception cref="global::System.ArgumentOutOfRangeException">The code is outside the declared set.</exception>
     private static (string Name, ValioSignalROutcome Outcome) Describe(ValioSignalRCode code) => code switch
     {
         ValioSignalRCode.Connecting => ("connecting", ValioSignalROutcome.Started),
@@ -248,6 +247,6 @@ public sealed class ValioSignalRDiagnostic
         ValioSignalRCode.Disconnecting => ("disconnecting", ValioSignalROutcome.Started),
         ValioSignalRCode.Disconnected => ("disconnected", ValioSignalROutcome.Succeeded),
         ValioSignalRCode.DisconnectFailed => ("disconnect_failed", ValioSignalROutcome.Failed),
-        _ => throw new ArgumentOutOfRangeException(nameof(code))
+        _ => throw new global::System.ArgumentOutOfRangeException(nameof(code))
     };
 }

@@ -111,6 +111,9 @@ public sealed class CSharpClientStep(INamingConverter namingConverter, ICSharpAs
                     renderer.Render(builder.BuildCompilationUnitForDecorator(client, ns))));
         }
 
+        if (builder.UsesJsonPrimitive)
+            CSharpModelsStep.AddJsonPrimitive(context, ns);
+
         if (opts?.DetailedValidation == true || opts?.GenerateResponseMetadata == true ||
             context.IrDocument.Clients.SelectMany(client => client.Operations).Any(operation =>
             operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0 ||

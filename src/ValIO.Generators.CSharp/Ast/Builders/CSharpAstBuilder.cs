@@ -99,6 +99,10 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
     /// <param name="irType">The normalized IR type.</param>
     /// <returns>The mapped C# type node.</returns>
     public TypeNode BuildType(IrType irType) => _typeMapper.MapType(irType);
+
+    /// <summary>Identifies declarations requiring the mixed primitive JSON converter.</summary>
+    /// <value>True when at least one emitted type uses the converter.</value>
+    internal bool UsesJsonPrimitive => _typeMapper.UsesJsonPrimitive;
     
     /// <summary>Builds a model compilation unit with qualified defaults and required imports.</summary>
     /// <param name="model">The normalized model.</param>
@@ -253,7 +257,8 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var omitAbsentDefault = detailed && !property.IsRequired && PropertyConstraints(property)?.HasDefault == true &&
             UnwrapNullableOrOptional(property.Type) is not IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Null } &&
             property.Type is not IrNullableType and not IrOptionalType { InnerType: IrNullableType };
-        if (omitAbsentDefault && type is not NullableTypeNode)
+        var mixed = CSharpIrTypeMapper.IsJsonPrimitive(UnwrapNullableOrOptional(property.Type));
+        if (omitAbsentDefault && !mixed && type is not NullableTypeNode)
             type = new NullableTypeNode(type);
         ExpressionNode? defaultValue = detailed ? null : BuildPropertyDefault(property);
         
@@ -267,11 +272,13 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
                 wireName: property.OriginalName))
                 attributes.Add(new AttributeNode(new IdentifierNode("ApiValidationRule"), arguments));
         }
-        if (omitAbsentDefault)
+        if (mixed && property.IsRequired && !_options.UseRequired)
+            attributes.Add(new AttributeNode(new IdentifierNode("JsonRequired")));
+        if (omitAbsentDefault || mixed && !property.IsRequired)
             attributes.Add(new AttributeNode(new IdentifierNode("JsonIgnore"),
                 [new BinaryExpressionNode(new IdentifierExpressionNode(new IdentifierNode("Condition")), BinaryOperator.Assign,
                     new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("JsonIgnoreCondition")),
-                        new IdentifierNode("WhenWritingNull")), isNamedArgument: true)]));
+                        new IdentifierNode(mixed ? "WhenWritingDefault" : "WhenWritingNull")), isNamedArgument: true)]));
         
         if (RequiresJsonPropertyName(property))
         {
@@ -996,19 +1003,17 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         };
     }
 
-    /// <summary>
-    /// Определяет, нужно ли non-nullable свойству <c>= default!;</c>, чтобы не словить CS8618
-    /// ("non-nullable property must contain a non-null value...") в проектах с
-    /// <c>&lt;Nullable&gt;enable&lt;/Nullable&gt;</c>. Nullable-типы (<c>T?</c>) не нуждаются в
-    /// инициализаторе — предупреждение про них не возникает.
-    /// </summary>
+    /// <summary>Determines when a generated model needs an initializer under nullable reference checking.</summary>
+    /// <param name="type">The property type after schema mapping, including nullable wrappers.</param>
+    /// <returns>True for non-nullable reference properties that would otherwise trigger CS8618.</returns>
     private bool RequiresNonNullableReferenceInitializer(TypeNode type)
     {
         return type switch
         {
             NullableTypeNode => false,
+            GenericTypeNode { Name.Name: "ValioJsonPrimitive" } => false,
             SimpleTypeNode simple => !KnownValueTypeNames.Contains(simple.Name.Name),
-            _ => true // массивы, словари, generic-коллекции (List<T> и т.п.) — reference-типы
+            _ => true // Arrays, dictionaries and generic collection types are reference types.
         };
     }
 
@@ -1023,6 +1028,7 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         var dependencies = new HashSet<string>();
         
         if (model.Properties.Any(property => RequiresJsonPropertyName(property) || AcceptsNumericString(property) ||
+            CSharpIrTypeMapper.IsJsonPrimitive(UnwrapNullableOrOptional(property.Type)) ||
             _options.DetailedValidation && PropertyConstraints(property)?.HasDefault == true))
             dependencies.Add("System.Text.Json.Serialization");
         
@@ -2236,7 +2242,11 @@ public partial class CSharpAstBuilder : AstBuilderBase, ICSharpAstBuilder
         
         var requestMessageType = new IdentifierExpressionNode(new IdentifierNode("HttpRequestMessage"));
         var urlExpr = new IdentifierExpressionNode(new IdentifierNode(Local("url")));
-        var requestMessageCtorArgs = new ExpressionNode[] { httpMethodStaticProperty, urlExpr };
+        ExpressionNode requestTarget = operation.PathParameters.Count == 0 ? urlExpr :
+            new CallExpressionNode(new MemberAccessExpressionNode(
+                new IdentifierExpressionNode(new IdentifierNode("HttpWireValueFormatter")), new IdentifierNode("CheckPath")),
+                [urlExpr]);
+        var requestMessageCtorArgs = new ExpressionNode[] { httpMethodStaticProperty, requestTarget };
         var requestMessageCtor = new CallExpressionNode(
             target: requestMessageType,
             arguments: requestMessageCtorArgs.ToImmutableList(),

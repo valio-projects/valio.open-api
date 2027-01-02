@@ -154,13 +154,14 @@ public sealed class ApiValidationException : Exception
 /// <param name="wireName">The original property or parameter name, including HTTP header spelling.</param>
 /// <param name="mediaType">The media declaration of the body or content-based response header.</param>
 /// <param name="statusCode">The exact response status, family or default selector.</param>
+/// <param name="mixedPrimitive">Whether a checked JSON scalar retains distinct primitive alternatives.</param>
 [AttributeUsage(AttributeTargets.Property, AllowMultiple = true)]
 public sealed class ApiValidationRuleAttribute(bool required, bool nullable, int level, bool nullOnly = false, int minLength = -1,
     int maxLength = -1, string? pattern = null, string? min = null, string? max = null,
     string? exclusiveMin = null, string? exclusiveMax = null, string? multipleOf = null,
     int minItems = -1, int maxItems = -1, int uniqueItems = -1, int minProperties = -1, int maxProperties = -1,
     string? format = null, string? defaultJson = null, string? wireName = null, string? mediaType = null,
-    string? statusCode = null) : Attribute
+    string? statusCode = null, bool mixedPrimitive = false) : Attribute
 {
     /// <summary>Whether omission violates the contract.</summary>
     public readonly bool Required = required;
@@ -168,6 +169,8 @@ public sealed class ApiValidationRuleAttribute(bool required, bool nullable, int
     public readonly bool Nullable = nullable;
     /// <summary>Whether all non-null values violate the schema.</summary>
     public readonly bool NullOnly = nullOnly;
+    /// <summary>Whether string and number constraints must be applied to the selected primitive branch.</summary>
+    public readonly bool MixedPrimitive = mixedPrimitive;
     /// <summary>The nesting level within this collection schema.</summary>
     public readonly int Level = level;
     /// <summary>The inclusive lower bound on Unicode scalar count.</summary>
@@ -704,6 +707,29 @@ internal sealed class ApiValidation(string operation, ApiValidationOptions? opti
         if (rule.NullOnly)
         {
             Add(path, "TYPE_MISMATCH", "null", _status == 0 ? "non-null" : Actual(json.ValueKind));
+            return;
+        }
+        if (rule.MixedPrimitive)
+        {
+            try
+            {
+                if (_status == 0)
+                {
+                    if (!rule.Required && !rule.Nullable && value.Equals(Activator.CreateInstance(type)))
+                        return;
+                    json = JsonSerializer.SerializeToElement(value, type);
+                }
+                else
+                    _ = json.Deserialize(type);
+                if (json.ValueKind == JsonValueKind.String)
+                    CheckScalar(path, json.GetString(), typeof(string), rule, json);
+                else if (json.ValueKind == JsonValueKind.Number)
+                    CheckScalar(path, json.GetDouble(), typeof(double), rule, json);
+            }
+            catch (JsonException)
+            {
+                Add(path, "TYPE_MISMATCH", "primitive", Actual(json.ValueKind));
+            }
             return;
         }
         if (type == typeof(global::System.Text.Json.JsonElement))

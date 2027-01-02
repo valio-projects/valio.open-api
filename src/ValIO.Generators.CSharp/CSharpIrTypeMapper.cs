@@ -15,6 +15,10 @@ namespace ValIO.Generators.CSharp;
 public sealed class CSharpIrTypeMapper(bool useDateTimeOffset = false,
     IReadOnlyDictionary<string, string>? externalTypes = null) : IIrTypeMapper
 {
+    /// <summary>Tracks use of the checked JSON primitive representation in the mapped declarations.</summary>
+    /// <value>True once a model or client requires the shared scalar converter.</value>
+    internal bool UsesJsonPrimitive { get; private set; }
+
     /// <inheritdoc/>
     /// <exception cref="ArgumentNullException">The IR type is null.</exception>
     /// <exception cref="NotSupportedException">The IR type has no C# representation.</exception>
@@ -32,12 +36,36 @@ public sealed class CSharpIrTypeMapper(bool useDateTimeOffset = false,
             IrModelReference reference => new SimpleTypeNode(new IdentifierNode(
                 externalTypes?.GetValueOrDefault(reference.ModelName) ?? reference.ModelName)),
             IrUnionType { Types.Count: 1 } union => MapType(union.Types[0]),
+            IrUnionType union when IsJsonPrimitive(union) => MapJsonPrimitive(union),
             IrUnionType => throw new NotSupportedException("C# union values require an explicit result type and JSON converter, which are not implemented."),
             IrIntersectionType { Types.Count: 1 } intersection => MapType(intersection.Types[0]),
             IrIntersectionType { Types.Count: 0 } => throw new InvalidOperationException("Intersection type must have at least one type."),
             IrIntersectionType => throw new NotSupportedException("C# intersection values require a composed model, which cannot be represented by selecting one member."),
             _ => throw new NotSupportedException($"IR type {irType.GetType().Name} is not supported by C#.")
         };
+    }
+
+    /// <summary>Recognizes inclusive mixed primitive schemas with no independent branch assertions.</summary>
+    /// <param name="type">The unwrapped wire type.</param>
+    /// <returns>True when the permitted tokens and numeric domains fully describe the alternatives.</returns>
+    internal static bool IsJsonPrimitive(IrType type) =>
+        type is IrUnionType { Kind: IrUnionKind.AnyOf, Types.Count: >= 2 and <= 4 } union &&
+        union.Types.All(member => member is IrPrimitiveType
+        {
+            Constraints: null, AcceptsNumericString: false,
+            PrimitiveKind: IrPrimitiveKind.String or IrPrimitiveKind.Boolean or IrPrimitiveKind.Integer
+                or IrPrimitiveKind.Long or IrPrimitiveKind.Number
+        });
+
+    /// <summary>Encodes the allowed CLR alternatives in one closed type so nested collections keep their converter.</summary>
+    /// <param name="union">The inclusive primitive alternatives from the schema.</param>
+    /// <returns>A checked JSON value with a tuple of allowed types as its type argument.</returns>
+    private GenericTypeNode MapJsonPrimitive(IrUnionType union)
+    {
+        UsesJsonPrimitive = true;
+        var choices = union.Types.Select(MapType).ToArray();
+        return new GenericTypeNode(new IdentifierNode("ValioJsonPrimitive"),
+            [new GenericTypeNode(new IdentifierNode("global::System.ValueTuple"), choices)]);
     }
 
     /// <summary>Maps the primitive kind once for every C# generation entry point.</summary>

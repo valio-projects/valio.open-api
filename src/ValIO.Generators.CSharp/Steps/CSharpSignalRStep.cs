@@ -29,7 +29,6 @@ internal sealed class CSharpSignalRStep(INamingConverter namingConverter, ICShar
         var options = context.PluginOptions as CSharpGenerationOptions;
         var ns = options?.Namespace ?? context.Configuration.Namespace ?? "Generated";
         var document = CSharpObjectIntersections.GetDocument(context, namingConverter);
-        var builder = new CSharpSignalRAstBuilder(options);
         var occupied = new HashSet<string>(document.KnownTypeNames, StringComparer.Ordinal);
         if (context.Configuration.GenerateClients && document.Document.Clients.Count > 0)
         {
@@ -87,6 +86,7 @@ internal sealed class CSharpSignalRStep(INamingConverter namingConverter, ICShar
         foreach (var source in runtimeSources)
             context.GeneratedFiles.Add(new GeneratedFile($"SignalR/{source}", CSharpRuntimeSource.Render(source, ns)));
 
+        var builder = new CSharpSignalRAstBuilder(options, occupied);
         foreach (var hub in document.Document.SignalRHubs)
         {
             ct.ThrowIfCancellationRequested();
@@ -107,6 +107,9 @@ internal sealed class CSharpSignalRStep(INamingConverter namingConverter, ICShar
                 context.GeneratedFiles.Add(new GeneratedFile($"SignalR/{name}.cs", renderer.Render(builder.BuildClient(hub, ns, name))));
             }
         }
+
+        if (builder.UsesJsonPrimitive)
+            CSharpModelsStep.AddJsonPrimitive(context, ns);
 
         return Task.CompletedTask;
     }

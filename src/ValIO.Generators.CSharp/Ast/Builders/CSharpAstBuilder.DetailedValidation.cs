@@ -69,6 +69,8 @@ public partial class CSharpAstBuilder
             };
             if (nullOnly)
                 AddRuleArgument(arguments, "nullOnly", true);
+            if (CSharpIrTypeMapper.IsJsonPrimitive(type))
+                AddRuleArgument(arguments, "mixedPrimitive", true);
             AddRuleArgument(arguments, "minLength", constraints?.MinLength);
             AddRuleArgument(arguments, "maxLength", constraints?.MaxLength);
             AddRuleArgument(arguments, "pattern", constraints?.Pattern);

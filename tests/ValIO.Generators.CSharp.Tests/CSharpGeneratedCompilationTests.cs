@@ -1626,6 +1626,26 @@ public sealed partial class CSharpGeneratedCompilationTests
         if (handler.Uri != null)
             throw new InvalidOperationException("An invalid input reached HTTP.");
 
+        foreach (var (identifier, labels) in new[]
+        {
+            ("safe", new[] { "a.b", "c" }),
+            (".", new[] { "a" }),
+            ("..", new[] { "a" })
+        })
+        {
+            try
+            {
+                await client.InspectWire(identifier, ["a.b"], [LargeCode.Large], labels, null, null, null, null);
+                throw new InvalidOperationException("An ambiguous path reached HTTP.");
+            }
+            catch (ArgumentException) when (handler.Uri == null)
+            {
+            }
+        }
+        await client.InspectWire("a.b", ["x.y"], [LargeCode.Large], ["a", "b", "c"], [".."], null, null, null);
+        if (handler.Uri?.PathAndQuery != "/inspect/a.b/x.y/a.b/;codes=9007199254740993/.a.b.c/again-x.y?a%2Fb=..")
+            throw new InvalidOperationException("Unambiguous dots in path or query data were lost.");
+
         const string key = "a/b+%#?%2F";
         const string escaped = "a%2Fb%2B%25%23%3F%252F";
         const string parts = "a%2Fb%2B%25%23%3F%252F,x%2Cy,%7Bkey%7D";

@@ -165,11 +165,23 @@ public class CSharpIrTypeMapperTests
         ((SimpleTypeNode)_mapper.MapType(t)).Name.Name.Should().Be("Pet");
     }
 
-    /// <summary>Rejects an unsupported native union without discarding its matching semantics.</summary>
+    /// <summary>Maps inclusive primitive choices through a checked wrapper whose type records the alternatives.</summary>
     [Test]
-    public void Union_RequiresAJsonValueRepresentation()
+    public void InclusivePrimitiveUnionPreservesTheDeclaredAlternatives()
     {
         var t = new IrUnionType { Types = [Prim(IrPrimitiveKind.String), Prim(IrPrimitiveKind.Integer)] };
+        var type = _mapper.MapType(t).Should().BeOfType<GenericTypeNode>().Subject;
+        type.Name.Name.Should().Be("ValioJsonPrimitive");
+        var choices = type.TypeArguments.Single().Should().BeOfType<GenericTypeNode>().Subject;
+        choices.Name.Name.Should().Be("global::System.ValueTuple");
+        choices.TypeArguments.Cast<SimpleTypeNode>().Select(member => member.Name.Name).Should().Equal("string", "int");
+    }
+
+    /// <summary>Preserves the exclusive matching requirement for overlapping oneOf alternatives.</summary>
+    [Test]
+    public void ExclusiveUnionRequiresAJsonValueRepresentation()
+    {
+        var t = new IrUnionType { Kind = IrUnionKind.OneOf, Types = [Prim(IrPrimitiveKind.Number), Prim(IrPrimitiveKind.Integer)] };
         var map = () => _mapper.MapType(t);
         map.Should().Throw<NotSupportedException>().WithMessage("*JSON converter*");
     }

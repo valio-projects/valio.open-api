@@ -1,7 +1,4 @@
 #nullable enable
-using global::System;
-using global::System.Diagnostics;
-using global::System.Diagnostics.Metrics;
 
 /// <summary>Provides opt-in Activity and Meter instrumentation for generated SignalR clients.</summary>
 internal sealed partial class ValioSignalRDiagnostics
@@ -13,18 +10,20 @@ internal sealed partial class ValioSignalRDiagnostics
     private static readonly object NoTelemetryActivity = new();
 
     /// <summary>Registers the tracing source on first use of tracing.</summary>
-    private static readonly Lazy<ActivitySource> TelemetryActivitySource = new(() => new(TelemetrySourceName));
+    private static readonly global::System.Lazy<global::System.Diagnostics.ActivitySource> TelemetryActivitySource = new(() => new(TelemetrySourceName));
 
     /// <summary>Registers the metrics source on first use of metrics.</summary>
-    private static readonly Lazy<Meter> TelemetryMeter = new(() => new(TelemetrySourceName));
+    private static readonly global::System.Lazy<global::System.Diagnostics.Metrics.Meter> TelemetryMeter = new(() => new(TelemetrySourceName));
 
     /// <summary>Counts completed SignalR operations by hub, stage, and code.</summary>
-    private static readonly Lazy<Counter<long>> TelemetryOperations = new(() => TelemetryMeter.Value.CreateCounter<long>(
-        "valio.signalr.operations", "{operation}", "Number of completed SignalR operations"));
+    private static readonly global::System.Lazy<global::System.Diagnostics.Metrics.Counter<long>> TelemetryOperations =
+        new(() => TelemetryMeter.Value.CreateCounter<long>(
+            "valio.signalr.operations", "{operation}", "Number of completed SignalR operations"));
 
     /// <summary>Measures completed operations in seconds, matching the TypeScript histogram.</summary>
-    private static readonly Lazy<Histogram<double>> TelemetryDuration = new(() => TelemetryMeter.Value.CreateHistogram<double>(
-        "valio.signalr.operation.duration", "s", "Duration of completed SignalR operations"));
+    private static readonly global::System.Lazy<global::System.Diagnostics.Metrics.Histogram<double>> TelemetryDuration =
+        new(() => TelemetryMeter.Value.CreateHistogram<double>(
+            "valio.signalr.operation.duration", "s", "Duration of completed SignalR operations"));
 
     /// <summary>Starts the span for an opted-in operation and preserves the sampling decision until completion.</summary>
     /// <param name="hub">The generated hub name.</param>
@@ -43,10 +42,10 @@ internal sealed partial class ValioSignalRDiagnostics
     {
         var activity = state is null
             ? StartTelemetryActivity(diagnostic.Hub, diagnostic.Member, diagnostic.Stage)
-            : state as Activity;
+            : state as global::System.Diagnostics.Activity;
         if (activity is not null)
         {
-            var current = Activity.Current;
+            var current = global::System.Diagnostics.Activity.Current;
             var restore = ReferenceEquals(current, activity) ? activity.Parent : current;
             try
             {
@@ -58,10 +57,10 @@ internal sealed partial class ValioSignalRDiagnostics
                 if (diagnostic.OutcomeKind == ValioSignalROutcome.Failed)
                 {
                     activity.SetTag("error.type", diagnostic.Code);
-                    activity.SetStatus(ActivityStatusCode.Error);
+                    activity.SetStatus(global::System.Diagnostics.ActivityStatusCode.Error);
                 }
                 else if (diagnostic.OutcomeKind == ValioSignalROutcome.Succeeded)
-                    activity.SetStatus(ActivityStatusCode.Ok);
+                    activity.SetStatus(global::System.Diagnostics.ActivityStatusCode.Ok);
             }
             finally
             {
@@ -69,18 +68,18 @@ internal sealed partial class ValioSignalRDiagnostics
             }
         }
 
-        var tags = new TagList
+        var tags = new global::System.Diagnostics.TagList
         {
             { "valio.signalr.hub", diagnostic.Hub },
             { "valio.signalr.stage", diagnostic.Stage },
             { "valio.signalr.code", diagnostic.Code }
         };
-        var previous = Activity.Current;
+        var previous = global::System.Diagnostics.Activity.Current;
         try
         {
             TelemetryOperations.Value.Add(1, tags);
         }
-        catch (Exception)
+        catch (global::System.Exception)
         {
             // A counter listener must not prevent the duration measurement.
         }
@@ -93,7 +92,7 @@ internal sealed partial class ValioSignalRDiagnostics
         {
             TelemetryDuration.Value.Record(diagnostic.Duration.TotalSeconds, tags);
         }
-        catch (Exception)
+        catch (global::System.Exception)
         {
             // A metric listener must not affect the completed operation.
         }
@@ -108,17 +107,17 @@ internal sealed partial class ValioSignalRDiagnostics
     /// <param name="member">The generated member name, if present.</param>
     /// <param name="stage">The stable SignalR stage.</param>
     /// <returns>The started span, or null when sampling or instrumentation produces no span.</returns>
-    private static Activity? StartTelemetryActivity(string hub, string? member, string stage)
+    private static global::System.Diagnostics.Activity? StartTelemetryActivity(string hub, string? member, string stage)
     {
-        var previous = Activity.Current;
-        Activity? activity = null;
+        var previous = global::System.Diagnostics.Activity.Current;
+        global::System.Diagnostics.Activity? activity = null;
         try
         {
             var source = TelemetryActivitySource.Value;
             if (!source.HasListeners())
                 return null;
 
-            var tags = new ActivityTagsCollection
+            var tags = new global::System.Diagnostics.ActivityTagsCollection
             {
                 { "valio.signalr.hub", hub },
                 { "valio.signalr.stage", stage }
@@ -126,10 +125,11 @@ internal sealed partial class ValioSignalRDiagnostics
             if (member is not null)
                 tags.Add("valio.signalr.member", member);
 
-            activity = source.CreateActivity($"valio.signalr.{stage}", ActivityKind.Internal, default(ActivityContext), tags);
+            activity = source.CreateActivity($"valio.signalr.{stage}", global::System.Diagnostics.ActivityKind.Internal,
+                default(global::System.Diagnostics.ActivityContext), tags);
             return activity?.Start();
         }
-        catch (Exception)
+        catch (global::System.Exception)
         {
             StopTelemetryActivity(activity, previous);
             return null;
@@ -139,13 +139,13 @@ internal sealed partial class ValioSignalRDiagnostics
     /// <summary>Stops a span and restores the ambient activity even if stop notification throws.</summary>
     /// <param name="activity">The span to stop, if one was created.</param>
     /// <param name="restore">The activity to leave current after cleanup.</param>
-    private static void StopTelemetryActivity(Activity? activity, Activity? restore)
+    private static void StopTelemetryActivity(global::System.Diagnostics.Activity? activity, global::System.Diagnostics.Activity? restore)
     {
         try
         {
             activity?.Dispose();
         }
-        catch (Exception)
+        catch (global::System.Exception)
         {
             // Activity listeners are independent from the generated operation.
         }
@@ -157,16 +157,16 @@ internal sealed partial class ValioSignalRDiagnostics
 
     /// <summary>Restores the ambient tracing context without propagating failures from change listeners.</summary>
     /// <param name="activity">The activity that should be current.</param>
-    private static void RestoreTelemetryActivity(Activity? activity)
+    private static void RestoreTelemetryActivity(global::System.Diagnostics.Activity? activity)
     {
-        if (ReferenceEquals(Activity.Current, activity))
+        if (ReferenceEquals(global::System.Diagnostics.Activity.Current, activity))
             return;
 
         try
         {
-            Activity.Current = activity;
+            global::System.Diagnostics.Activity.Current = activity;
         }
-        catch (Exception)
+        catch (global::System.Exception)
         {
             // Activity.Current updates its value before notifying change listeners.
         }

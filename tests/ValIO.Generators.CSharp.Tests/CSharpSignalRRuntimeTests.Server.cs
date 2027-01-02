@@ -36,36 +36,10 @@ public sealed partial class CSharpSignalRRuntimeTests
         };
         await new CSharpSignalRStep(new CSharpNamingConverter(), new CSharpAstRenderer()).ExecuteAsync(context);
 
-        var directory = Directory.CreateTempSubdirectory("valio-csharp-signalr-server-");
-        try
-        {
-            foreach (var file in context.GeneratedFiles)
-                await File.WriteAllTextAsync(Path.Combine(directory.FullName, Path.GetFileName(file.RelativePath)), file.Content);
-            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "Smoke.csproj"), """
-                <Project Sdk="Microsoft.NET.Sdk.Web">
-                  <PropertyGroup>
-                    <TargetFramework>net10.0</TargetFramework>
-                    <ImplicitUsings>enable</ImplicitUsings>
-                    <Nullable>enable</Nullable>
-                    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-                    <NuGetAudit>false</NuGetAudit>
-                  </PropertyGroup>
-                </Project>
-                """);
-            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "NuGet.Config"),
-                "<configuration><packageSources><clear /></packageSources></configuration>");
-            var mode = telemetry ? "true" : "false";
-            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "Program.cs"),
-                string.Join('\n', ServerImports, $"var telemetry = {mode};", ServerProgram, ServerTypes));
-
-            var (exitCode, output) = await RunAsync(directory.FullName);
-            exitCode.Should().Be(0, "the server-only project must compile and preserve the SignalR pipeline: {0}", output);
-            output.Should().Contain("Server-only SignalR diagnostics passed.");
-        }
-        finally
-        {
-            directory.Delete(recursive: true);
-        }
+        var mode = telemetry ? "true" : "false";
+        var source = string.Join('\n', ServerImports, $"var telemetry = {mode};", ServerProgram, ServerTypes);
+        var output = await CompileAndRunAsync(context, source);
+        output.Should().Contain("Server-only SignalR diagnostics passed.");
     }
 
     /// <summary>Imports the server framework and the in-process observers used by the standalone probe.</summary>
