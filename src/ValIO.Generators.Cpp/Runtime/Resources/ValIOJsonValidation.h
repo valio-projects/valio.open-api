@@ -10,6 +10,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 #include "ValIOJsonBackend.h"
 
@@ -314,6 +315,37 @@ struct Codec {
     }
 };
 
+/** @brief Dispatches a generated primitive union by JSON type before applying the ordinary scalar checks.
+ * @details The generator allows at most one numeric alternative, including integral JSON numbers such as 42.0.
+ * @tparam Ts Distinct string, boolean and numeric alternatives in declaration order.
+ */
+template<class... Ts>
+struct Codec<std::variant<Ts...>> {
+    using Value = std::variant<Ts...>;
+
+    /** @brief Reads the unique matching alternative without retrying failed range checks as another type. */
+    template<std::size_t Index = 0>
+    static Value Read(const nlohmann::json& source, const JsonStringFormat format) {
+        if constexpr (Index == sizeof...(Ts)) {
+            Reject(source, "JSON value does not match a declared primitive union alternative");
+        } else {
+            using Alternative = std::variant_alternative_t<Index, Value>;
+            const bool matches = std::is_same_v<Alternative, std::string> ? source.is_string()
+                : std::is_same_v<Alternative, bool> ? source.is_boolean() : source.is_number();
+            if (matches) return Value(std::in_place_index<Index>, Codec<Alternative>::Read(source, format));
+            return Read<Index + 1>(source, format);
+        }
+    }
+
+    /** @brief Preserves the active alternative's wire type and rejects non-finite numeric values. */
+    static nlohmann::json Write(const Value& value, const JsonStringFormat format) {
+        if (value.valueless_by_exception()) Reject(nullptr, "cannot serialize a valueless primitive union");
+        return std::visit([format](const auto& member) {
+            return Codec<std::decay_t<decltype(member)>>::Write(member, format);
+        }, value);
+    }
+};
+
 /** @brief Preserves explicit JSON null independently of an optional object's absent property. */
 template<class T>
 struct Codec<std::optional<T>> {
@@ -383,7 +415,7 @@ struct Codec<std::unordered_map<std::string, T, Hash, Equal, Allocator>> {
 } // namespace JsonDetail
 
 /** @brief Decodes JSON without silently truncating numbers or weakening nested schema string formats.
- * @tparam T The generated DTO, enum, scalar, optional, vector, or string-keyed dictionary type.
+ * @tparam T The generated DTO, enum, scalar, primitive variant, optional, vector, or string-keyed dictionary type.
  * @param source The JSON value to validate and decode.
  * @param format The leaf string wire representation; model references use their own property codecs.
  * @return The checked standard-library value.

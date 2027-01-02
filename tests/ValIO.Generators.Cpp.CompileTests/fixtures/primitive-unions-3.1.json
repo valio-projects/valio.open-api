@@ -1,0 +1,43 @@
+{
+  "openapi": "3.1.2",
+  "info": { "title": "C++ primitive unions", "version": "1.0.0" },
+  "tags": [{ "name": "Mixed" }],
+  "paths": {
+    "/mixed/{labels}": {
+      "post": {
+        "tags": ["Mixed"],
+        "operationId": "EchoMixed",
+        "parameters": [
+          {
+            "name": "labels", "in": "path", "required": true, "style": "label", "explode": true,
+            "schema": { "type": "array", "items": { "type": ["number", "string", "boolean"] } }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": ["integer", "string", "null"] } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Typed response",
+            "content": { "application/json": { "schema": { "type": ["integer", "string", "null"] } } }
+          },
+          "204": { "description": "No response body" }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "PrimitiveProbe": {
+        "type": "object",
+        "required": ["values", "flags"],
+        "properties": {
+          "values": { "type": "array", "items": { "type": ["integer", "string", "null"] } },
+          "choice": { "type": ["integer", "string", "null"] },
+          "flags": { "type": "object", "additionalProperties": { "type": ["number", "string", "boolean"] } }
+        }
+      }
+    }
+  }
+}

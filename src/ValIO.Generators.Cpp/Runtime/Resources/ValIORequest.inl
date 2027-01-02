@@ -6,6 +6,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace ValIO::RequestDetail {
@@ -43,6 +44,15 @@ template <class T> auto EnumText(const T& value) -> decltype(ToWireText(value)) 
 
 /// @brief Formats built-in scalars and generated enum values without importing their declaration dependencies.
 struct DefaultFormatter {
+    /// @brief Converts the active primitive alternative with its ordinary invariant scalar formatter.
+    /// @param value A generated union of distinct primitive wire types.
+    /// @return Complete textual wire value without JSON quotes around strings.
+    /// @throws std::invalid_argument If the variant lost its active value during assignment.
+    template <class... Ts> std::string operator()(const std::variant<Ts...>& value) const {
+        if (value.valueless_by_exception()) throw std::invalid_argument("HTTP parameter union has no active alternative");
+        return std::visit(*this, value);
+    }
+
     /// @brief Converts a supported scalar to owned invariant text.
     /// @param value Text, boolean, integer, floating, or generated enum value.
     /// @return Complete textual wire value.
@@ -165,12 +175,20 @@ std::string EncodePathParameter(const std::string_view name, const T& value, con
         default: throw std::invalid_argument("Unsupported path style");
     }
     const std::string separator = explode && style != PathStyle::Simple ? prefix : ",";
+    using Value = typename RequestDetail::UnwrapOptional<std::decay_t<T>>::Type;
+    const bool escapeDots = RequestDetail::IsVector<Value>::value && style == PathStyle::Label && explode;
     std::string encoded = prefix;
     bool first = true;
     for (const auto& element : *values) {
         if (!first) encoded += separator;
         first = false;
-        encoded += UrlEncode(element);
+        const auto leaf = UrlEncode(element);
+        if (escapeDots) {
+            for (const char ch : leaf) {
+                if (ch == '.') encoded += "%2E";
+                else encoded.push_back(ch);
+            }
+        } else encoded += leaf;
     }
     return encoded;
 }

@@ -675,12 +675,15 @@ public sealed class StdClientAstBuilder : AstBuilderBase
 
         var type = IrTypeQueries.UnwrapNullableOptional(parameter.Type);
         var leaf = type is IrArrayType array ? IrTypeQueries.UnwrapNullableOptional(array.ElementType) : type;
+        if (leaf is IrUnionType union)
+            StdCppTypeMapper.ValidatePrimitiveUnion(union);
         var supported = leaf switch
         {
             IrPrimitiveType primitive => primitive.PrimitiveKind is IrPrimitiveKind.String or IrPrimitiveKind.Integer
                 or IrPrimitiveKind.Long or IrPrimitiveKind.Number or IrPrimitiveKind.Boolean or IrPrimitiveKind.Date
                 or IrPrimitiveKind.DateTime or IrPrimitiveKind.Time or IrPrimitiveKind.Uuid,
             IrModelReference reference => EnumNames.Contains(reference.ModelName),
+            IrUnionType => true,
             _ => false,
         };
         if (!supported)
@@ -969,11 +972,14 @@ public sealed class StdClientAstBuilder : AstBuilderBase
         {
             var leafType = concreteType is IrArrayType array ? IrTypeQueries.UnwrapNullableOptional(array.ElementType) : concreteType;
             var formatter = BuildParameterFormatter(leafType);
-            if (formatter is not null)
+            if (formatter is not null || leafType is IrUnionType)
             {
+                var arguments = new List<ExpressionNode> { new LiteralExpressionNode(property.OriginalName, LiteralKind.String), concreteValue };
+                if (formatter is not null)
+                    arguments.Add(formatter);
                 statement = new ExpressionStatementNode(new CallExpressionNode(
                     new MemberAccessExpressionNode(StdExpressions.Ident("httpRequest"), new IdentifierNode("AddFormField")),
-                    [new LiteralExpressionNode(property.OriginalName, LiteralKind.String), concreteValue, formatter]));
+                    arguments));
                 if (nullable is not null)
                     statement = new IfStatementNode(value, new BlockNode([statement]),
                         new BlockNode([new ExpressionStatementNode(new CallExpressionNode(

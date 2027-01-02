@@ -207,6 +207,9 @@ targets when the parent project already defines them; otherwise they discover in
 Generated standalone methods encode each path value before joining flat arrays.
 Simple, label and matrix routes keep structural delimiters separate from data,
 including commas, semicolons, percent escapes and repeated placeholders.
+Exploded label arrays encode dots inside elements as `%2E`. For example,
+`["a.b", "c"]` becomes `.a%2Eb.c` and `["a", "b", "c"]` becomes `.a.b.c`.
+Dots retain their ordinary spelling for scalar labels and other array styles.
 Generated routes with parameters use `ValIO::PathSyntax::OpenApi`. A manually
 constructed `ValIO::Request` defaults to `PathSyntax::Literal` and keeps the
 original escaping behavior. Set `Syntax` to `OpenApi` only for an already expanded path.
@@ -238,11 +241,19 @@ directories separated by semicolons, such as a Conan CMakeDeps output directory.
 `VALIO_USE_INSTALLED_DEPENDENCIES=ON` and requires the exact versions `httplib 0.18.3` and
 `nlohmann_json 3.12.0` through their installed CMake package configurations, without fetching sources.
 
+The standalone profile maps disjoint primitive union alternatives to C++17 `std::variant`.
+The alternatives may include a plain string, a boolean and one numeric representation
+(`std::int32_t`, `std::int64_t` or `double`). The JSON codec selects by token kind and applies
+the usual range and finite-number checks. For example, `type: ["integer", "string", "null"]`
+maps to `std::optional<std::variant<std::int32_t, std::string>>` and preserves `42`, `"42"`
+and `null` separately. Textual HTTP parameters use the active scalar's ordinary wire spelling.
+Overlapping numeric alternatives, constrained or specialized string branches, nested unions
+and object alternatives fail generation with a diagnostic. Nullability belongs outside the union.
+
 Direct self-recursive value properties are rejected with an explicit diagnostic instead of dropping
-fields. Mutually recursive value models require an ownership representation and remain unsupported. The
-current union/intersection/any mapping still uses a text fallback with generation warnings; arbitrary
-structured JSON requires a dedicated value codec. Typed variant validation and discriminator dispatch
-are not implemented by that fallback. Composed model alternatives and nested non-reference allOf
+fields. Mutually recursive value models require an ownership representation and remain unsupported.
+Intersection and unconstrained any types still use a text fallback with generation warnings.
+Composed model alternatives and nested non-reference allOf
 members are rejected before emission so that only part of a schema cannot become a published DTO.
 Resolved single-base and multiple-base allOf object models retain their inherited or flattened fields.
 

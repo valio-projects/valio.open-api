@@ -5,6 +5,7 @@ using FluentAssertions;
 using NUnit.Framework;
 using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.IR;
+using ValIO.Core.IR.Constraints;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Generators.Cpp.Services;
@@ -104,12 +105,77 @@ public class StdCppTypeMapperTests
         SimpleName(new IrModelReference { ModelName = "OrderStatus" }).Should().Be("OrderStatus");
     }
 
-    [Test]
-    public void Union_MapsToRawJsonString_WithWarning()
+    /// <summary>Preserves the input order and width of disjoint JSON alternatives in a structured variant node.</summary>
+    /// <param name="kind">The source schema's matching rule.</param>
+    [TestCase(IrUnionKind.AnyOf)]
+    [TestCase(IrUnionKind.OneOf)]
+    public void Union_DisjointPrimitivesRetainEveryAlternative(IrUnionKind kind)
     {
-        SimpleName(new IrUnionType { Types = [Prim(IrPrimitiveKind.String), Prim(IrPrimitiveKind.Integer)] })
-            .Should().Be("std::string");
-        _mapper.Warnings.Should().Contain(w => w.Contains("union"));
+        var union = new IrUnionType
+        {
+            Kind = kind,
+            Types = [Prim(IrPrimitiveKind.String), Prim(IrPrimitiveKind.Long), Prim(IrPrimitiveKind.Boolean)],
+        };
+        var mapped = (GenericTypeNode)_mapper.MapType(union);
+        mapped.Name.Name.Should().Be("std::variant");
+        mapped.TypeArguments.Cast<SimpleTypeNode>().Select(argument => argument.Name.Name)
+            .Should().Equal("std::string", "std::int64_t", "bool");
+        StdCppTypeMapper.StdIncludesFor(new IrNullableType { InnerType = union })
+            .Should().Equal("<cstdint>", "<optional>", "<string>", "<variant>");
+        _mapper.Warnings.Should().NotContain(warning => warning.Contains("union", StringComparison.Ordinal));
+    }
+
+    /// <summary>Rejects repeated JSON kinds even when their generated C++ storage types differ.</summary>
+    /// <param name="first">The first alternative.</param>
+    /// <param name="second">The overlapping alternative.</param>
+    [TestCase(IrPrimitiveKind.Integer, IrPrimitiveKind.Number)]
+    [TestCase(IrPrimitiveKind.Long, IrPrimitiveKind.Integer)]
+    [TestCase(IrPrimitiveKind.String, IrPrimitiveKind.String)]
+    [TestCase(IrPrimitiveKind.Boolean, IrPrimitiveKind.Boolean)]
+    public void Union_OverlappingKindsFailGeneration(IrPrimitiveKind first, IrPrimitiveKind second)
+    {
+        var map = () => _mapper.MapType(new IrUnionType { Kind = IrUnionKind.OneOf, Types = [Prim(first), Prim(second)] });
+        map.Should().Throw<NotSupportedException>().WithMessage("*OneOf union*overlapping*");
+    }
+
+    /// <summary>Prevents an unsupported nested branch from silently degrading to a plain string field.</summary>
+    [Test]
+    public void Union_UnsupportedBranchesFailInsideContainers()
+    {
+        IrType[] unsupported =
+        [
+            new IrModelReference { ModelName = "OrderStatus" },
+            new IrArrayType { ElementType = Prim(IrPrimitiveKind.Integer) },
+            new IrUnionType { Types = [Prim(IrPrimitiveKind.String), Prim(IrPrimitiveKind.Integer)] },
+            new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String, Format = "duration" },
+            new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer, AcceptsNumericString = true },
+            new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer, Constraints = new IrPropertyConstraints { Min = 0 } },
+            Prim(IrPrimitiveKind.DateTime),
+            Prim(IrPrimitiveKind.Any),
+            Prim(IrPrimitiveKind.Null),
+        ];
+        foreach (var branch in unsupported)
+        {
+            var union = new IrUnionType { Types = [Prim(IrPrimitiveKind.Boolean), branch] };
+            var map = () => _mapper.MapType(new IrArrayType { ElementType = new IrNullableType { InnerType = union } });
+            map.Should().Throw<NotSupportedException>().WithMessage("*AnyOf union*alternative 2*");
+        }
+    }
+
+    /// <summary>Rejects degenerate and constrained unions before producing an invalid or unchecked variant.</summary>
+    [Test]
+    public void Union_RequiresAtLeastTwoUnconstrainedAlternatives()
+    {
+        var empty = () => _mapper.MapUnionType(new IrUnionType { Types = [] });
+        var singleton = () => _mapper.MapUnionType(new IrUnionType { Types = [Prim(IrPrimitiveKind.Integer)] });
+        var constrained = () => _mapper.MapUnionType(new IrUnionType
+        {
+            Types = [Prim(IrPrimitiveKind.Integer), Prim(IrPrimitiveKind.String)],
+            Constraints = new IrPropertyConstraints { MinLength = 1 },
+        });
+        empty.Should().Throw<NotSupportedException>().WithMessage("*union*at least two*");
+        singleton.Should().Throw<NotSupportedException>().WithMessage("*union*at least two*");
+        constrained.Should().Throw<NotSupportedException>().WithMessage("*union*unconstrained*");
     }
 
     [Test]

@@ -43,9 +43,10 @@ public sealed class StdCppTypeMapper
     /// <value>The mandatory immutable declaration indexes.</value>
     public IrDocumentContext DocumentContext { get; }
 
-    /// <summary>
-    /// Маппит IR тип в std-C++ TypeNode.
-    /// </summary>
+    /// <summary>Maps a schema to a standalone C++ declaration, including nested containers and presence wrappers.</summary>
+    /// <param name="irType">The source schema type.</param>
+    /// <returns>The structured C++ type node.</returns>
+    /// <exception cref="NotSupportedException">An embedded union requires an unsupported wire codec.</exception>
     public TypeNode MapType(IrType irType)
     {
         return irType switch
@@ -120,13 +121,45 @@ public sealed class StdCppTypeMapper
     public TypeNode MapWrapperType(string wrapper, IrType inner)
         => GenericType(wrapper, MapType(inner));
 
-    /// <summary>Maps an unsupported typed union to text and records the missing structured-value semantics.</summary>
-    /// <param name="union">The union schema contract.</param>
-    /// <returns>The fallback text type.</returns>
+    /// <summary>Preserves the alternatives of a scalar union as a typed standard-library variant.</summary>
+    /// <param name="union">The union schema after nullability has been separated from its alternatives.</param>
+    /// <returns>A variant whose alternatives retain the declared order and numeric width.</returns>
+    /// <exception cref="NotSupportedException">The alternatives cannot be distinguished and checked by the scalar codec.</exception>
     public TypeNode MapUnionType(IrUnionType union)
     {
-        AddWarning($"union type maps to text ({union.Types.Count} variants); structured JSON preservation and variant validation require a dedicated codec");
-        return SimpleType("std::string");
+        ValidatePrimitiveUnion(union);
+        return GenericType("std::variant", union.Types.Select(MapType).ToArray());
+    }
+
+    /// <summary>Guarantees that each accepted JSON token kind selects exactly one checked scalar codec.</summary>
+    /// <param name="union">The alternatives to use for JSON or textual HTTP parameters.</param>
+    /// <exception cref="NotSupportedException">A branch overlaps another branch or requires additional validation.</exception>
+    internal static void ValidatePrimitiveUnion(IrUnionType union)
+    {
+        if (union.Types.Count < 2 || union.Constraints is not null)
+            throw new NotSupportedException($"Standalone C++ {union.Kind} union requires at least two unconstrained primitive alternatives.");
+
+        var kinds = new HashSet<IrPrimitiveKind>();
+        foreach (var type in union.Types)
+        {
+            IrPrimitiveKind? wireKind = type switch
+            {
+                IrPrimitiveType { AcceptsNumericString: true } or { Constraints: not null } => null,
+                IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String or IrPrimitiveKind.Boolean, Format: null } scalar => scalar.PrimitiveKind,
+                IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Integer, Format: null or "int32" }
+                    or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Long, Format: null or "int64" }
+                    or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Number, Format: null or "float" or "double" } => IrPrimitiveKind.Number,
+                _ => null,
+            };
+            if (wireKind is null)
+            {
+                var name = type is IrPrimitiveType primitive ? primitive.PrimitiveKind.ToString() : type.GetType().Name;
+                throw new NotSupportedException($"Standalone C++ {union.Kind} union cannot represent alternative {kinds.Count + 1} ({name}). "
+                    + "Use unconstrained string, boolean and at most one int32, int64 or double alternative, with nullability outside the union.");
+            }
+            if (!kinds.Add(wireKind.Value))
+                throw new NotSupportedException($"Standalone C++ {union.Kind} union has overlapping {wireKind.Value} alternatives. Each JSON token kind must identify a single alternative.");
+        }
     }
 
     /// <summary>Maps an unsupported typed intersection to text and reports its semantic limitation.</summary>
@@ -292,7 +325,12 @@ public sealed class StdCppTypeMapper
                 includes.Add("<optional>");
                 CollectStdIncludes(optional.InnerType, includes);
                 break;
-            case IrUnionType or IrIntersectionType:
+            case IrUnionType union:
+                includes.Add("<variant>");
+                foreach (var member in union.Types)
+                    CollectStdIncludes(member, includes);
+                break;
+            case IrIntersectionType:
                 includes.Add("<string>");
                 break;
             // IrModelReference — собственный хедер модели, std-инклуды не нужны.

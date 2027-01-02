@@ -58,18 +58,22 @@ public sealed class CppStdLayerBoundaryTests
         files.Keys.Should().NotContain(path => path.Contains("Http", StringComparison.Ordinal));
     }
 
-    /// <summary>Checks unsupported typed union diagnostics are drained after mapping and deduplicated across layers.</summary>
+    /// <summary>Checks that primitive union declarations and their checked codecs retain both alternatives.</summary>
     /// <returns>The asynchronous test execution.</returns>
     [Test]
-    public async Task UnionFallback_ReportsOneActionableDiagnostic()
+    public async Task PrimitiveUnion_UsesPureVariantAndCheckedJsonCodec()
     {
         var union = new IrUnionType
         {
             Types = [new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String }, new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Integer }],
         };
         var context = await Generate(emitSerializers: true, propertyType: union);
-        context.Warnings.Should().ContainSingle(warning => warning.Contains("union", StringComparison.Ordinal)
-            && warning.Contains("dedicated codec", StringComparison.Ordinal));
+        context.Warnings.Should().NotContain(warning => warning.Contains("union", StringComparison.Ordinal));
+        var files = context.GeneratedFiles.ToDictionary(file => file.RelativePath, file => file.Content);
+        files["Models/Probe.h"].Should().Contain("#include <variant>").And.Contain("std::variant<std::string, std::int32_t> Value")
+            .And.NotContainAny(["nlohmann", "httplib", "Runtime/"]);
+        files["Serializers/ProbeJson.cpp"].Should().Contain("ValIO::ReadJson<std::variant<std::string, std::int32_t>>")
+            .And.Contain("ValIO::WriteJson(value.Value");
     }
 
     /// <summary>Runs a standalone model generation with or without the independent codec layer.</summary>

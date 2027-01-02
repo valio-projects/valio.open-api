@@ -342,13 +342,14 @@ public class CppCompileFixtureTests
         var document = BuildDocument();
         var optionalBodies = await LoadOptionalBodiesAsync();
         var nullableReferences = await LoadNullableReferencesAsync();
-        var models = document.Models.Concat(optionalBodies.Models).Concat(nullableReferences.Models).ToList();
+        var primitiveUnions = await LoadPrimitiveUnionsAsync();
+        var models = document.Models.Concat(optionalBodies.Models).Concat(nullableReferences.Models).Concat(primitiveUnions.Models).ToList();
         var enums = document.Enums.Concat(optionalBodies.Enums).Concat(nullableReferences.Enums).ToList();
         document = new IrDocument(document)
         {
             Models = models,
             Enums = enums,
-            Clients = document.Clients.Concat(optionalBodies.Clients).Concat(nullableReferences.Clients).ToList(),
+            Clients = document.Clients.Concat(optionalBodies.Clients).Concat(nullableReferences.Clients).Concat(primitiveUnions.Clients).ToList(),
             TypeDependencies = new IrTypeDependencyGraphBuilder().Build(models, enums),
         };
         var context = new GenerationContext
@@ -389,6 +390,18 @@ public class CppCompileFixtureTests
         var parsed = await OpenApiDocument.LoadAsync(stream, "json");
         if (parsed.Document is null || parsed.Diagnostic?.Errors.Count > 0)
             throw new InvalidOperationException("Cannot parse the nullable reference fixture.");
+        return new IrBuilder(new SchemaResolver(parsed.Document), new NamingConverter()).BuildFromOpenApi(parsed.Document);
+    }
+
+    /// <summary>Exercises the OpenAPI 3.1 type-array reader before generating mixed scalar DTO and HTTP codecs.</summary>
+    /// <returns>The nullable scalar union model and its echo endpoint.</returns>
+    /// <exception cref="InvalidOperationException">The source fixture cannot be parsed without errors.</exception>
+    private static async Task<IrDocument> LoadPrimitiveUnionsAsync()
+    {
+        await using var stream = File.OpenRead(Path.Combine(AppContext.BaseDirectory, "fixtures", "primitive-unions-3.1.json"));
+        var parsed = await OpenApiDocument.LoadAsync(stream, "json");
+        if (parsed.Document is null || parsed.Diagnostic?.Errors.Count > 0)
+            throw new InvalidOperationException("Cannot parse the C++ primitive union fixture.");
         return new IrBuilder(new SchemaResolver(parsed.Document), new NamingConverter()).BuildFromOpenApi(parsed.Document);
     }
 

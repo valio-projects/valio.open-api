@@ -17,9 +17,11 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <variant>
 #include <vector>
 
 #include "Clients/StoreClient.h"
+#include "Clients/MixedClient.h"
 #include "Models/Order.h"
 #include "Models/CodecProbe.h"
 #include "Models/Empty.h"
@@ -59,6 +61,36 @@ void Check(bool condition, const char* what)
 }
 
 const char* kCanaryBody = R"({"order_id": 42, "status": "placed"})";
+
+/// @brief Checks request and response types, including null and an absent HTTP payload, on the shared socket.
+/// @param transport The test server's shared client transport.
+void CheckPrimitiveUnion(const std::shared_ptr<ValIO::HttpClient>& transport)
+{
+    Petstore::MixedClient client(transport);
+    using Payload = std::optional<std::variant<std::int32_t, std::string>>;
+    const std::vector<std::variant<double, std::string, bool>> labels{std::string{"a.b"}, 1.25, false, std::string{"%2E"}};
+    const auto number = VALIO_CALL(EchoMixed, labels, Payload{42});
+    const auto text = VALIO_CALL(EchoMixed, labels, Payload{std::string{"42"}});
+    const auto presentNull = VALIO_CALL(EchoMixed, labels, Payload{});
+    const auto absent = VALIO_CALL(EchoMixed, labels, Payload{std::string{"empty"}});
+    const auto invalid = VALIO_CALL(EchoMixed, labels, Payload{std::string{"invalid"}});
+    Check(number && *number && **number == Payload{42}, "integer union alternative survives the HTTP round trip");
+    Check(text && *text && **text == Payload{std::string{"42"}}, "numeric text remains a string on the wire");
+    Check(presentNull && *presentNull && !(**presentNull), "nullable union preserves a present JSON null");
+    Check(absent && !*absent, "204 preserves absence separately from a null union");
+    Check(!invalid && invalid.error().What == ValIO::Error::Code::Parse && invalid.error().Body == "false",
+        "a JSON kind outside the union returns a typed parse error");
+    const std::vector<std::string> dotted{"a.b", "c"};
+    const std::vector<std::string> split{"a", "b", "c"};
+    using ValIO::EncodePathParameter;
+    using ValIO::PathStyle;
+    Check(EncodePathParameter("x", dotted, PathStyle::Label, true) == ".a%2Eb.c"
+        && EncodePathParameter("x", split, PathStyle::Label, true) == ".a.b.c", "exploded label arrays have distinct element boundaries");
+    Check(EncodePathParameter("x", std::string{"a.b"}, PathStyle::Label, true) == ".a.b"
+        && EncodePathParameter("x", dotted, PathStyle::Label, false) == ".a.b,c"
+        && EncodePathParameter("x", dotted, PathStyle::Simple, true) == "a.b,c"
+        && EncodePathParameter("x", dotted, PathStyle::Matrix, true) == ";x=a.b;x=c", "non-separator dots retain ordinary path encoding");
+}
 
 } // namespace
 
@@ -123,6 +155,12 @@ int main()
         res.set_content(valid ? "true" : "false", "application/json");
     });
     std::atomic<int> pathCalls{0};
+    server.Post(R"(/mixed/.*)", [](const httplib::Request& request, httplib::Response& response) {
+        if (request.target != "/mixed/.a%2Eb.1%2E25.false.%252E") response.status = 400;
+        else if (request.body == R"("empty")") response.status = 204;
+        else if (request.body == R"("invalid")") response.set_content("false", "application/json");
+        else response.set_content(request.body, "application/json");
+    });
     server.Get(R"(/store/wire/.*)", [&](const httplib::Request& request, httplib::Response& response) {
         ++pathCalls;
         const std::string items = "x%2Fy,%3F%23%25,%2C,%7Blabels%7D,%C3%A9";
@@ -192,6 +230,7 @@ int main()
     ValIO::HttpConfig config;
     config.BaseUrl = "http://127.0.0.1:" + std::to_string(port);
     auto transport = std::make_shared<ValIO::HttpClient>(config);
+    CheckPrimitiveUnion(transport);
     Petstore::StoreClient client(transport);
     Petstore::StoreClient secondClient(transport);
     Check(transport.use_count() >= 3, "multiple generated clients retain the same injected transport");

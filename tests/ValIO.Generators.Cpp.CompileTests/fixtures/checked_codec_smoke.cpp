@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include "Models/CodecFormats.h"
@@ -13,6 +14,7 @@
 #include "Serializers/CodecFormatsJson.h"
 #include "Serializers/LevelJson.h"
 #include "Serializers/OrderStatusJson.h"
+#include "Serializers/PrimitiveProbeJson.h"
 
 namespace {
 
@@ -33,6 +35,27 @@ int RunCheckedCodecSmoke() {
     };
     using Json = nlohmann::json;
     using Format = ValIO::JsonStringFormat;
+
+    using Scalar = std::variant<std::int32_t, std::string>;
+    using WideScalar = std::variant<bool, std::int64_t>;
+    using Flag = std::variant<double, std::string, bool>;
+    const auto probe = Json::parse(R"({"values":[42,"42",null],"choice":null,"flags":{"b":false,"s":"false","n":1.25}})");
+    const auto decoded = ValIO::Parse<Petstore::PrimitiveProbe>(probe.dump());
+    check(decoded && decoded->Choice && !*decoded->Choice && decoded->Values.size() == 3
+        && decoded->Values[0] == Scalar{42} && decoded->Values[1] == Scalar{std::string{"42"}} && !decoded->Values[2],
+        "nullable union elements and optional null retain their distinct types");
+    check(decoded && decoded->Flags.at("b") == Flag{false} && decoded->Flags.at("s") == Flag{std::string{"false"}}
+        && decoded->Flags.at("n") == Flag{1.25} && Json::parse(ValIO::Dump(*decoded)) == probe,
+        "boolean, string and numeric dictionary alternatives round-trip without coercion");
+    const auto omitted = ValIO::Parse<Petstore::PrimitiveProbe>(R"({"values":[],"flags":{}})");
+    check(omitted && !omitted->Choice && !Json::parse(ValIO::Dump(*omitted)).contains("choice"), "optional union preserves omission");
+    check(ValIO::ReadJson<Scalar>(Json(42.0)) == Scalar{42}, "integer union accepts mathematically integral decimals");
+    const auto wide = (std::numeric_limits<std::int64_t>::max)();
+    check(ValIO::ReadJson<WideScalar>(Json(wide)) == WideScalar{wide}, "union preserves int64 precision");
+    for (const auto& wrong : { Json(2147483648LL), Json(1.25), Json(false), Json(nullptr), Json::object(), Json::array() })
+        check(Rejects([&] { (void)ValIO::ReadJson<Scalar>(wrong); }), "union requires a matching kind and a valid integer range");
+    check(Rejects([] { (void)ValIO::WriteJson(Flag{(std::numeric_limits<double>::infinity)()}); }),
+        "non-finite union numbers cannot serialize as null");
 
     check(ValIO::ReadJson<std::int32_t>(Json(2147483647)) == (std::numeric_limits<std::int32_t>::max)(), "int32 maximum is exact");
     check(ValIO::ReadJson<std::int64_t>(Json((std::numeric_limits<std::int64_t>::min)())) == (std::numeric_limits<std::int64_t>::min)(), "int64 minimum is exact");
