@@ -88,7 +88,9 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: tests/ValIO.Generators.TypeScript.Tests/Runtime/package-lock.json
+          cache-dependency-path: |
+            tests/ValIO.Generators.TypeScript.Tests/Runtime/package-lock.json
+            samples/signalr-pipeline/client/package-lock.json
 
       - name: Install generated schema contract dependencies
         run: npm ci --ignore-scripts --prefix tests/ValIO.Generators.TypeScript.Tests/Runtime
@@ -104,6 +106,15 @@ jobs:
           --filter "Category!=CompileFixture"
           --logger trx
           --logger "console;verbosity=minimal"
+
+      - name: Exercise generated SignalR clients and ASP.NET Core hubs
+        working-directory: samples/signalr-pipeline
+        shell: bash
+        run: |
+          dotnet ../../src/ValIO.Cli/bin/Release/net10.0/valio.dll generate --config valio.config.json
+          npm --prefix client ci --ignore-scripts --no-fund --no-audit
+          node client/node_modules/typescript/bin/tsc --project client/tsconfig.json --noUnusedParameters
+          dotnet run --project server -c Release
 
       - name: Summarise test results
         if: always()

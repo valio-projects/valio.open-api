@@ -2,6 +2,7 @@ import { deepEqual, equal, ok, rejects } from "node:assert/strict";
 import { HubConnectionBuilder, HttpTransportType, JsonHubProtocol, LogLevel } from "@microsoft/signalr";
 import { TracerProvider } from "@opentelemetry/sdk-trace";
 import {
+    createNotificationsSignalRClient, createNotificationsSignalRDiagnostics, notificationsHubPath,
     createSupportSignalRClient, createSupportSignalRDiagnostics, createValioSignalRTelemetry,
     supportHubPath, ValioSignalRError, type ValioSignalRDiagnostic, type ValioSignalRTelemetry
 } from "./generated";
@@ -31,10 +32,19 @@ async function main() {
     const diagnostics = createSupportSignalRDiagnostics({ telemetry });
     const connection = new HubConnectionBuilder()
         .withUrl(url, { transport: HttpTransportType.LongPolling })
+        .withAutomaticReconnect([0, 50, 200])
         .configureLogging(LogLevel.None)
         .withHubProtocol(diagnostics.protocol(new JsonHubProtocol()))
         .build();
     const client = createSupportSignalRClient(connection, undefined, diagnostics);
+    const otherDiagnostics = createNotificationsSignalRDiagnostics({ telemetry: false });
+    const otherConnection = new HubConnectionBuilder()
+        .withUrl(new URL(notificationsHubPath, origin).href, { transport: HttpTransportType.WebSockets })
+        .configureLogging(LogLevel.None)
+        .withHubProtocol(otherDiagnostics.protocol(new JsonHubProtocol()))
+        .build();
+    const other = createNotificationsSignalRClient(otherConnection, undefined, otherDiagnostics);
+    const independent = new Promise<void>(resolve => { other.events.WalletChanged(resolve); });
     const repeated: (number | null)[] = [];
     const observe = (_message: object, attempt: number | null) => { repeated.push(attempt); };
     const removeFirst = client.events.SupportChanged(observe);
@@ -42,16 +52,28 @@ async function main() {
     const retained: [string, number | null][] = [];
     const removed: (number | null)[] = [];
     const unsubscribe = client.events.SupportChanged((_message, attempt) => removed.push(attempt));
-    const unsubscribeRetained = client.events.SupportChanged((message, attempt) => retained.push([message.visibleSequence, attempt]));
+    let received: (() => void) | undefined;
+    const unsubscribeRetained = client.events.SupportChanged((message, attempt) => {
+        retained.push([message.visibleSequence, attempt]);
+        received?.();
+        received = undefined;
+    });
     const heartbeat = new Promise<void>(resolve => { client.events.WalletChanged(resolve); });
     const ticket = "23d74627-be7d-408e-9bf5-77a21e9f6b28";
+    // The SignalR completion can arrive while a different listener is still awaiting its handler.
+    async function subscribeAndReceive(): Promise<void> {
+        const notice = new Promise<void>(resolve => { received = resolve; });
+        const [result] = await Promise.all([client.methods.SubscribeTicket(ticket), notice]);
+        deepEqual(result, { succeeded: true });
+    }
     try {
+        await otherDiagnostics.start(() => otherConnection.start());
         await diagnostics.start(() => connection.start());
         await rejects(client.methods.SubscribeTicket("private-malformed-value"),
             (error: unknown) => error instanceof ValioSignalRError &&
                 error.code === "invalid_arguments" && error.diagnostic.argumentIndex === 0);
         equal(diagnostics.getSnapshot().invocations, 0);
-        deepEqual(await client.methods.SubscribeTicket(ticket), { succeeded: true });
+        await subscribeAndReceive();
         deepEqual(retained, [["9007199254740993", null]]);
         deepEqual(removed, [null]);
 
@@ -59,7 +81,7 @@ async function main() {
         removeFirst();
         removeFirst();
         unsubscribe();
-        deepEqual(await client.methods.SubscribeTicket(ticket), { succeeded: true });
+        await subscribeAndReceive();
         await client.methods.Heartbeat();
         await heartbeat;
         equal(retained.length, 2);
@@ -92,13 +114,47 @@ async function main() {
         await delivered;
         equal(events.filter(event => event.code === "message_sent").length, 1);
         equal(diagnostics.getSnapshot().invocations, 4);
+        equal(diagnostics.getSnapshot().lastInterruption, undefined);
+        equal(otherDiagnostics.getSnapshot().notifications, 0);
+        const recovered = new Promise<void>(resolve => connection.onreconnected(() => resolve()));
+        const interrupt = await fetch(new URL("/probe/interrupt", origin), { method: "POST" });
+        equal(interrupt.ok, true);
+        await Promise.all([recovered, independent]);
+        const secondary = otherDiagnostics.getSnapshot();
+        equal(secondary.state, "connected");
+        equal(secondary.attempt, 1);
+        equal(secondary.connections, 1);
+        equal(secondary.failures, 0);
+        equal(secondary.notifications, 1);
+        equal(secondary.lastInterruption, undefined);
+        const afterRecovery = diagnostics.getSnapshot();
+        equal(afterRecovery.state, "connected");
+        equal(afterRecovery.attempt, 3);
+        equal(afterRecovery.connections, 3);
+        equal(afterRecovery.lastInterruption?.status, 503);
+        equal(afterRecovery.lastInterruption?.causeCode, "connection_lost");
+        equal(afterRecovery.lastInterruption?.operationSequence, afterRecovery.lastEvent?.operationSequence);
+        equal(afterRecovery.failures, 2);
+        equal(afterRecovery.lastFailure, rejected);
+        equal(events.filter(event => event.code === "reconnecting" && event.status === 503).length, 1);
+
+        // A new call must use the restored connection, with the original subscription set and no automatic replay.
+        await subscribeAndReceive();
+        equal(retained.length, 3);
+        equal(removed.length, 1);
+        deepEqual(repeated, [null, null, null, null]);
+        equal(diagnostics.getSnapshot().invocations, 5);
+        equal(diagnostics.getSnapshot().lastInterruption, afterRecovery.lastInterruption);
         // Only the parent probe sees the trace context. It compares each pair against the server activities.
         process.stdout.write(spans.join("\n") + "\n");
     } finally {
         removeSecond();
         unsubscribeRetained();
-        await diagnostics.stop(() => connection.stop());
+        await Promise.all([diagnostics.stop(() => connection.stop()), otherDiagnostics.stop(() => otherConnection.stop())]);
         diagnostics.dispose();
+        otherDiagnostics.dispose();
+        equal(otherDiagnostics.getSnapshot().state, "disposed");
+        equal(otherDiagnostics.getSnapshot().subscriptions, 0);
         equal(diagnostics.getSnapshot().state, "disposed");
         equal(diagnostics.getSnapshot().subscriptions, 0);
         await provider.shutdown();

@@ -19,11 +19,18 @@ endpoint or application credential is required for the exchange.
   Removing one handler leaves the other active. A `Heartbeat` call triggers a zero-argument event.
 - A malformed UUID is rejected by the generated TypeScript Zod validator before dispatch. A syntactically valid
   empty UUID exercises a remote hub rejection in both SDKs. The probe checks the observed error category.
-- The TypeScript client uses the native JSON protocol with an optional observer. For four invocations it
+- The TypeScript client uses the native JSON protocol with an optional observer. For five invocations it
   compares the client trace ID and span ID with the server Activity's trace ID and parent span ID.
   The child process sends only the trace parents to the probe. No exporter is configured.
 - The browser client deliberately stops and restarts the same connection. It sends a one-way heartbeat and
-  waits for the server event before proceeding. The generated ASP.NET Core filter observes three connections,
-  seven successfully completed invocations and two rejected ones.
+  waits for the server event before proceeding.
+- The probe then returns HTTP 503 for exactly one long poll. SignalR performs a new negotiation and
+  reconnects automatically. The client preserves the interruption status and the previous terminal
+  error independently. A new call delivers one event to each retained subscription and none to the
+  removed subscriptions. The ASP.NET Core filter observes four connections, eight completed calls
+  and two rejected calls. Any extra invocation would fail the probe.
+- A second generated client uses WebSockets with telemetry turned off. The notification hub sends
+  a signal with the same name as the support hub. The probe checks that the listener only handles
+  its own event and that its connection stays open throughout recovery of the first hub.
 
 The [SignalR guide](../../docs/SIGNALR_GENERATION.md) covers the client options and server-only generation.
