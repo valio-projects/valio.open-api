@@ -4,11 +4,11 @@ Choose the generator options according to the point you need to observe. All thr
 
 | C# generator option | Generated surface |
 |---|---|
-| `signalRDiagnostics` | A client observer, structured failures, `StartAsync`, `StopAsync` and `IDisposable` on each generated adapter. |
-| `signalROpenTelemetry` | Enables `signalRDiagnostics` and adds client activities and measurements through `ValIO.SignalR`. The observer remains optional. |
+| `signalRDiagnostics` | A client observer, structured failures, `StartAsync`, `StopAsync` and `IDisposable` on each generated adapter. A typed `IHubFilter` for each generated server hub. |
+| `signalROpenTelemetry` | Enables `signalRDiagnostics` and adds traces and measurements through `ValIO.SignalR` on the client and `ValIO.SignalR.Server` on the server. Both observers remain optional. |
 | `generateSignalRHubs` | Typed ASP.NET Core hub bases and event interfaces for application-owned servers. |
 
-Client output requires client generation and a declared hub. Enabling the server option alone can generate hub contracts in a server-only project. The [HTTP options](../README.md#http-transport-diagnostics) control a separate pipeline.
+Client output requires client generation and a declared hub. For a [server-only SDK](../../../tests/ValIO.Generators.CSharp.Tests/CSharpSignalRRuntimeTests.Server.cs), set `GenerationConfiguration.GenerateClients = false` and enable `generateSignalRHubs` in the C# options. The generated server uses the ASP.NET Core shared framework and needs no `Microsoft.AspNetCore.SignalR.Client` package. The [HTTP options](../README.md#http-transport-diagnostics) control a separate pipeline.
 
 The [loopback example](../../../tests/ValIO.Generators.CSharp.Tests/CSharpSignalRRuntimeTests.cs) uses a `Support` hub at `/hubs/support`. Its `Publish` method accepts a timestamp and a generated `Notice` and returns an application-owned `Receipt`. It sends `noticeChanged` and `receiptReady` notifications. The examples below use its contracts. The application supplies `OwnerContracts.Receipt`, including its JSON mapping and string constructor.
 
@@ -96,7 +96,7 @@ The example waits for one receipt on a dedicated connection. For concurrent publ
 - The observer runs synchronously and may be called on multiple threads. Keep it short and thread-safe. Observer failures are isolated. A failure in a notification handler is reported for that handler. Handle application recovery there, since a separate RPC can still complete successfully.
 - With both client options disabled, construct `new SupportSignalRClient(connection)`, call `connection.StartAsync` and `connection.StopAsync` directly and dispose each subscription. The adapter then relies on native SignalR exceptions and has no observer or adapter-wide disposal method.
 
-## Interpret the diagnostic
+## Interpret client observations
 
 `ValioSignalRDiagnostic` is immutable. Use `StageKind`, `CodeKind` and `OutcomeKind` for C# comparisons. `Stage`, `Code` and `Outcome` carry the stable string values for logs and cross-language consumers. For example, `ValioSignalRDiagnostic.ToWireValue(ValioSignalRCode.HubError)` returns `"hub_error"`. System.Text.Json skips the three enum properties to avoid serializing numeric ordinals.
 
@@ -142,19 +142,23 @@ Metric dimensions are `valio.signalr.hub`, `valio.signalr.stage` and `valio.sign
 
 Activities can additionally include `valio.signalr.member`, `valio.signalr.attempt`, `valio.signalr.outcome` and `http.response.status_code`. Failed activities use the wire code for `error.type`. Keep IDs and exception messages out of metric labels. The generated instruments do not install exporters or inject new arguments into the hub protocol.
 
-## Observe server invocations with an application filter
+## Register the generated server filter
 
-The application implements the generated `SupportHubBase`. Its `Clients` property exposes `ISupportClientEvents` with the contract's original event names. Register an ASP.NET Core `IHubFilter` for this hub to observe the server independently of client options.
+With `generateSignalRHubs` and `signalRDiagnostics` enabled, the generator emits `SupportSignalRHubFilter` alongside `SupportHubBase` and `ISupportClientEvents`. Register the filter before building the host. Its `Register` method accepts only options for a hub derived from `SupportHubBase`. The callback receives the shared `ValioSignalRDiagnostic` type.
 
 ```csharp
-using System.Diagnostics;
 using Microsoft.AspNetCore.SignalR;
 using OwnerContracts;
 using Sdk;
 
 var builder = WebApplication.CreateBuilder(args);
+var filter = new SupportSignalRHubFilter(onValioDiagnostic: d =>
+{
+    if (d.OutcomeKind != ValioSignalROutcome.Started)
+        Console.WriteLine($"{d.Hub} {d.Member} {d.Stage} {d.Code} {d.DurationMs:F2} ms");
+});
 builder.Services.AddSignalR()
-    .AddHubOptions<SupportHub>(options => options.AddFilter<SupportInvocationFilter>());
+    .AddHubOptions<SupportHub>(options => filter.Register(options));
 
 var app = builder.Build();
 app.MapHub<SupportHub>(SupportHubBase.HubPath);
@@ -173,39 +177,64 @@ public sealed class SupportHub : SupportHubBase
     }
 }
 
-/// <summary>Measures the bound server method without reading the caller or arguments.</summary>
-public sealed class SupportInvocationFilter : IHubFilter
-{
-    /// <summary>Identifies the application's server activities.</summary>
-    private static readonly ActivitySource Source = new("Support.SignalR.Server");
-
-    /// <inheritdoc />
-    public async ValueTask<object?> InvokeMethodAsync(
-        HubInvocationContext invocation,
-        Func<HubInvocationContext, ValueTask<object?>> next)
-    {
-        using var activity = Source.StartActivity("Support.Invoke", ActivityKind.Server);
-        activity?.SetTag("valio.signalr.hub", "Support");
-        activity?.SetTag("valio.signalr.member", invocation.HubMethodName);
-        try
-        {
-            var result = await next(invocation);
-            activity?.SetTag("valio.signalr.outcome", "succeeded");
-            return result;
-        }
-        catch (OperationCanceledException)
-        {
-            activity?.SetTag("valio.signalr.outcome", "cancelled");
-            throw;
-        }
-        catch (Exception)
-        {
-            activity?.SetTag("valio.signalr.outcome", "failed");
-            activity?.SetStatus(ActivityStatusCode.Error);
-            throw;
-        }
-    }
-}
 ```
 
-Register `tracing.AddSource("Support.SignalR.Server")` in the server's tracing pipeline. This name belongs to the example filter. The filter measures `next(invocation)`, including downstream filters and awaited hub work. Connection negotiation, failures before method dispatch and delivery to the remote handler require separate observations. A server span alone cannot confirm receipt by a client. Correlate client and server traces only when the application or its chosen transport provides a propagation mechanism.
+For dependency injection, replace the registration above with this one. The filter is safe to share across concurrent connections. Keep the observer short, synchronous and thread-safe.
+
+```csharp
+builder.Services.AddSingleton(services =>
+{
+    var log = services.GetRequiredService<ILogger<SupportSignalRHubFilter>>();
+    return new SupportSignalRHubFilter(onValioDiagnostic: d =>
+    {
+        if (d.OutcomeKind == ValioSignalROutcome.Failed)
+            log.LogWarning("{Hub} {Member} {Stage} {Code}", d.Hub, d.Member, d.Stage, d.Code);
+    });
+});
+builder.Services.AddSignalR()
+    .AddHubOptions<SupportHub>(options => options.AddFilter<SupportSignalRHubFilter>());
+```
+
+Use one registration per hub. For a second contract such as `Office`, attach `OfficeSignalRHubFilter` to `OfficeHub`. Each filter passes unrelated hubs through without an observation. Registering the same filter both globally and on the matching hub would observe that pipeline twice.
+
+### Interpret server observations
+
+Each invocation of the filter reports a start and a terminal observation. The filter calls the next delegate once, preserves its result and rethrows its original exceptions. A failing observer cannot replace the hub outcome.
+
+| Callback | `Stage` | Start | Terminal codes |
+|---|---|---|---|
+| `OnConnectedAsync` | `connection` | `connecting` | `connected`, `connect_failed` |
+| `OnDisconnectedAsync` | `connection` | `disconnecting` | `disconnected` for a clean close, `connection_lost` when SignalR supplied a reason, `disconnect_failed` if the callback itself failed |
+| `InvokeMethodAsync` | `invocation` | `invocation_started` | `invocation_completed`, `hub_error` for a `HubException`, `invocation_failed` for other failures |
+
+All three callbacks also report `cancelled` on `OperationCanceledException` and `timeout` on `TimeoutException` or a cancellation wrapping one. The server sees cancellation only if the downstream operation reports it. The original disconnect reason is passed through to the next handler. The filter exports only its category.
+
+`Hub` and `Member` use declared contract names. For a lifecycle callback or another method exposed by the application, `Member` is null. `Status` is null and `Attempt` is one. The generated telemetry excludes arguments, return values, caller and connection identifiers, access tokens and exception text.
+
+The measured interval includes downstream filters and awaited hub work. HTTP negotiation, authorization or binding failures before the filter runs, later stream enumeration and delivery to client handlers are outside that interval. Observe those boundaries separately.
+
+### Enable server OpenTelemetry
+
+Set `"signalROpenTelemetry": true` and keep the filter registered. For telemetry alone, use `new SupportSignalRHubFilter()`. Add the source and meter to the server's OpenTelemetry providers alongside the host's own ASP.NET Core tracing instrumentation.
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Trace;
+
+builder.Services.AddOpenTelemetry()
+    .WithTracing(tracing => tracing
+        .AddSource("Microsoft.AspNetCore.SignalR.Server")
+        .AddSource("ValIO.SignalR.Server"))
+    .WithMetrics(metrics => metrics.AddMeter("ValIO.SignalR.Server"));
+```
+
+When `Activity.Current` exists and requests all data, the filter adds a terminal `valio.signalr.server.<stage>` event to it. The host retains its activity name, status and lifetime. If the host activity is unsampled, the filter respects that decision. Exporting an event requires collecting its owning activity. When there is no ambient activity, `ValIO.SignalR.Server` can create a sampled server span with the same operation name.
+
+| Signal | Name | Unit or meaning |
+|---|---|---|
+| Counter | `valio.signalr.server.operations` | `{operation}`, one per terminal callback |
+| Histogram | `valio.signalr.server.operation.duration` | `s`, elapsed time as `Duration.TotalSeconds` |
+| Callback and host activity event | `DurationMs` and `valio.signalr.duration_ms` | Milliseconds, including fractional milliseconds |
+
+All generated hub filters in one SDK share the server meter. The dimensions are `valio.signalr.hub`, `valio.signalr.stage` and `valio.signalr.code`. Filter on `stage=invocation` to count hub calls separately from connection callbacks. Client and server instruments measure different parts of the same exchange. Correlation between processes depends on the application's propagation mechanism.

@@ -92,9 +92,9 @@ The decorator emits `requests.success` and `requests.error` counters in `request
 
 ## SignalR contracts
 
-The adapter uses the application's `HubConnection`. Each generated subscription returns its own `IDisposable`. Use `signalRDiagnostics` for callbacks, `signalROpenTelemetry` for callbacks plus client spans and metrics, and `generateSignalRHubs` for typed server bases and client event interfaces. All three default to `false`. HTTP instrumentation is configured separately.
+The adapter uses the application's `HubConnection`. Each generated subscription returns its own `IDisposable`. Use `signalRDiagnostics` for callbacks and `signalROpenTelemetry` to add traces and metrics. The `generateSignalRHubs` option emits typed server bases and client event interfaces. With either diagnostic option it also emits an ASP.NET Core `IHubFilter` for each hub. Register the filter once per concrete hub. All three options default to `false`. HTTP instrumentation is configured separately.
 
-See [SignalR client and server diagnostics](docs/signalr-diagnostics.md) for a typed client callback, exception handling, independent subscriptions, OpenTelemetry registration, units and a server-side `IHubFilter`.
+See [client diagnostics](docs/signalr-diagnostics.md#observe-the-client-without-opentelemetry) for typed callbacks, exception handling and independent subscriptions. The [server guide](docs/signalr-diagnostics.md#register-the-generated-server-filter) covers server-only generation, filter registration, connection lifecycle events and OpenTelemetry units.
 
 ## Detailed HTTP validation
 

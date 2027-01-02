@@ -32,7 +32,7 @@ public sealed class CSharpGenerationOptions
     /// <value>False when only models or clients are required.</value>
     public bool GenerateSignalRHubs { get; set; }
 
-    /// <summary>Enables safe lifecycle, invocation and subscription observations on generated SignalR clients.</summary>
+    /// <summary>Enables client observations and typed filters for generated SignalR hub bases.</summary>
     /// <value>True when explicitly enabled or implied by <see cref="SignalROpenTelemetry"/>. Defaults to false.</value>
     public bool SignalRDiagnostics
     {

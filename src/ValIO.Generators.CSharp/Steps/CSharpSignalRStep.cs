@@ -43,34 +43,67 @@ internal sealed class CSharpSignalRStep(INamingConverter namingConverter, ICShar
             }
         }
 
-        if (context.Configuration.GenerateClients && options?.SignalRDiagnostics == true && document.Document.SignalRHubs.Count > 0)
+        var clients = context.Configuration.GenerateClients;
+        var servers = options?.GenerateSignalRHubs == true;
+        var observed = options?.SignalRDiagnostics == true && (clients || servers);
+        var runtimeSources = new List<string>();
+        if (observed && document.Document.SignalRHubs.Count > 0)
         {
-            foreach (var typeName in new[] { "ValioSignalRDiagnostics", "ValioSignalRDiagnostic", "ValioSignalRException",
-                "ValioSignalRCanceledException", "ValioSignalRStage", "ValioSignalRCode", "ValioSignalROutcome" })
-                ReserveType(occupied, document.Document.SignalRHubs[0], typeName);
-
-            context.GeneratedFiles.Add(new GeneratedFile("SignalR/ValioSignalRDiagnostics.cs",
-                CSharpRuntimeSource.Render("ValioSignalRDiagnostics.cs", ns)));
-            if (options.SignalROpenTelemetry)
-                context.GeneratedFiles.Add(new GeneratedFile("SignalR/ValioSignalROpenTelemetry.cs",
-                    CSharpRuntimeSource.Render("ValioSignalROpenTelemetry.cs", ns)));
+            var firstHub = document.Document.SignalRHubs[0];
+            foreach (var typeName in new[] { "ValioSignalRDiagnostic", "ValioSignalRStage", "ValioSignalRCode", "ValioSignalROutcome" })
+                ReserveType(occupied, firstHub, typeName);
+            runtimeSources.Add("ValioSignalRDiagnostics.cs");
+            if (clients)
+            {
+                foreach (var typeName in new[] { "ValioSignalRDiagnostics", "ValioSignalRException", "ValioSignalRCanceledException" })
+                    ReserveType(occupied, firstHub, typeName);
+                runtimeSources.Add("ValioSignalRClientDiagnostics.cs");
+                if (options!.SignalROpenTelemetry)
+                    runtimeSources.Add("ValioSignalROpenTelemetry.cs");
+            }
+            if (servers)
+            {
+                ReserveType(occupied, firstHub, "ValioSignalRHubFilter");
+                ReserveType(occupied, firstHub, "ValioSignalRServerDiagnostics");
+                runtimeSources.Add("ValioSignalRHubFilter.cs");
+                if (options!.SignalROpenTelemetry)
+                    runtimeSources.Add("ValioSignalRServerOpenTelemetry.cs");
+            }
         }
 
         foreach (var hub in document.Document.SignalRHubs)
         {
+            if (servers)
+            {
+                ReserveType(occupied, hub, hub.Name + "HubBase");
+                ReserveType(occupied, hub, CSharpSignalRAstBuilder.EventInterfaceName(hub));
+                if (observed)
+                    ReserveType(occupied, hub, hub.Name + "SignalRHubFilter");
+            }
+            if (clients)
+                ReserveType(occupied, hub, hub.Name + "SignalRClient");
+        }
+
+        foreach (var source in runtimeSources)
+            context.GeneratedFiles.Add(new GeneratedFile($"SignalR/{source}", CSharpRuntimeSource.Render(source, ns)));
+
+        foreach (var hub in document.Document.SignalRHubs)
+        {
             ct.ThrowIfCancellationRequested();
-            if (options?.GenerateSignalRHubs == true)
+            if (servers)
             {
                 var name = hub.Name + "HubBase";
-                ReserveType(occupied, hub, name);
-                ReserveType(occupied, hub, CSharpSignalRAstBuilder.EventInterfaceName(hub));
                 context.GeneratedFiles.Add(new GeneratedFile($"SignalR/{name}.cs", renderer.Render(builder.BuildHub(hub, ns, name))));
+                if (observed)
+                {
+                    var filter = hub.Name + "SignalRHubFilter";
+                    context.GeneratedFiles.Add(new GeneratedFile($"SignalR/{filter}.cs", renderer.Render(builder.BuildHubFilter(hub, ns, filter))));
+                }
             }
 
-            if (context.Configuration.GenerateClients)
+            if (clients)
             {
                 var name = hub.Name + "SignalRClient";
-                ReserveType(occupied, hub, name);
                 context.GeneratedFiles.Add(new GeneratedFile($"SignalR/{name}.cs", renderer.Render(builder.BuildClient(hub, ns, name))));
             }
         }

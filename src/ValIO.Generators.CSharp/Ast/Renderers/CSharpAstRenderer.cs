@@ -1025,6 +1025,10 @@ public class CSharpAstRenderer : CSharpAstVisitorBase<string>, ICSharpAstRendere
         CodeFormatter.AppendLine(sb, indentLevel, $"{modifiers}{constKeyword}{readonlyKeyword}{type} {CSharpIdentifier.Escape(node.Name.Name)}{initializer};");
     }
 
+    /// <summary>Prints constructor parameters, an optional base initializer and the executable body.</summary>
+    /// <param name="sb">The destination for the declaration.</param>
+    /// <param name="node">The constructor with explicit or legacy base call arguments.</param>
+    /// <param name="indentLevel">The indentation of the constructor declaration.</param>
     private void RenderConstructor(StringBuilder sb, ConstructorDeclarationNode node, int indentLevel)
     {
         // XML комментарий
@@ -1042,7 +1046,8 @@ public class CSharpAstRenderer : CSharpAstVisitorBase<string>, ICSharpAstRendere
         var parameters = string.Join(", ", node.Parameters.Select(p => VisitParameterDeclaration(p)));
         
         // Ищем вызов base() в теле конструктора
-        string? baseCall = null;
+        var baseCall = node.BaseConstructorArguments.Count == 0
+            ? null : $"base({string.Join(", ", node.BaseConstructorArguments.Select(Visit))})";
         var bodyStatements = new List<StatementNode>();
         
         if (node.Body != null && node.Body.Statements.Count > 0)

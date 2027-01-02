@@ -76,7 +76,7 @@ public sealed class SignalRAstTests
         subscription.Arguments[2].Should().BeOfType<LambdaExpressionNode>();
     }
 
-    /// <summary>Emits one shared runtime per namespace and only when generating observed clients.</summary>
+    /// <summary>Emits shared metadata and keeps server-only projects free of the client package.</summary>
     /// <param name="clients">Whether the request includes generated clients.</param>
     /// <param name="diagnostics">The explicit diagnostic flag.</param>
     /// <param name="telemetry">The explicit ActivitySource and Meter flag.</param>
@@ -85,6 +85,9 @@ public sealed class SignalRAstTests
     [TestCase(true, true, false)]
     [TestCase(true, false, true)]
     [TestCase(true, true, true)]
+    [TestCase(false, false, false)]
+    [TestCase(false, true, false)]
+    [TestCase(false, false, true)]
     [TestCase(false, true, true)]
     public async Task SignalRRuntimeIsSharedAndDoesNotAlterHubDeclarations(bool clients, bool diagnostics, bool telemetry)
     {
@@ -103,14 +106,28 @@ public sealed class SignalRAstTests
         var renderer = new CSharpAstRenderer();
         await new CSharpSignalRStep(new CSharpNamingConverter(), renderer).ExecuteAsync(context);
         var files = context.GeneratedFiles.ToDictionary(file => file.RelativePath, file => file.Content);
-        var observed = clients && (diagnostics || telemetry);
+        var observed = diagnostics || telemetry;
         files.ContainsKey("SignalR/ValioSignalRDiagnostics.cs").Should().Be(observed);
+        files.ContainsKey("SignalR/ValioSignalRClientDiagnostics.cs").Should().Be(clients && observed);
         files.ContainsKey("SignalR/ValioSignalROpenTelemetry.cs").Should().Be(clients && telemetry);
+        files.ContainsKey("SignalR/ValioSignalRHubFilter.cs").Should().Be(observed);
+        files.ContainsKey("SignalR/ValioSignalRServerOpenTelemetry.cs").Should().Be(telemetry);
+        files.ContainsKey("SignalR/FamilySignalRHubFilter.cs").Should().Be(observed);
+        files.ContainsKey("SignalR/OfficeSignalRHubFilter.cs").Should().Be(observed);
+        if (observed)
+        {
+            files["SignalR/FamilySignalRHubFilter.cs"].Should().Contain("ValioSignalRHubFilter<FamilyHubBase>")
+                .And.Contain("base(\"Family\", [\"WatchBoards\"], onValioDiagnostic)");
+            files["SignalR/OfficeSignalRHubFilter.cs"].Should().Contain("base(\"Office\", [], onValioDiagnostic)")
+                .And.NotContain("OfficeChanged");
+        }
         files["SignalR/FamilyHubBase.cs"].Should().Be(renderer.Render(new CSharpSignalRAstBuilder()
             .BuildHub(family, "Sdk", "FamilyHubBase")));
         if (!clients)
         {
-            files.Should().HaveCount(2);
+            files.Values.Should().NotContain(source => source.Contains("Microsoft.AspNetCore.SignalR.Client", StringComparison.Ordinal)
+                || source.Contains("HubConnection", StringComparison.Ordinal));
+            files.ContainsKey("SignalR/OfficeSignalRClient.cs").Should().BeFalse();
             return;
         }
         var adapter = files["SignalR/OfficeSignalRClient.cs"];
@@ -126,6 +143,44 @@ public sealed class SignalRAstTests
         }
         else
             adapter.Should().Be(renderer.Render(new CSharpSignalRAstBuilder().BuildClient(office, "Sdk", "OfficeSignalRClient")));
+    }
+
+    /// <summary>Clones the typed server initializer without introducing parameter values or subscription names.</summary>
+    [Test]
+    public void HubFilterUsesOnlyDeclaredMethodNames()
+    {
+        var hub = new IrSignalRHub("Support", "/hubs/support",
+            [new("Publish", [new("secret", new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String })], null),
+                new("Dismiss", [], null)], [new("noticeChanged", [], null)]);
+        var builder = new CSharpSignalRAstBuilder(new CSharpGenerationOptions { SignalRDiagnostics = true });
+        var file = (CompilationUnitNode)builder.BuildHubFilter(hub, "Sdk", "SupportSignalRHubFilter").Clone();
+        var type = file.Namespaces.Single().Declarations.OfType<ClassDeclarationNode>().Single();
+        var arguments = type.Members.OfType<ConstructorDeclarationNode>().Single().BaseConstructorArguments;
+        arguments[0].Should().BeOfType<LiteralExpressionNode>().Which.Value.Should().Be("Support");
+        arguments[1].Should().BeOfType<CollectionExpressionNode>().Which.Children.OfType<LiteralExpressionNode>()
+            .Select(item => item.Value).Should().Equal("Publish", "Dismiss");
+        arguments[2].Should().BeOfType<IdentifierExpressionNode>().Which.Identifier.Name.Should().Be("onValioDiagnostic");
+        new CSharpAstRenderer().Render(file).Should().NotContain("secret").And.NotContain("noticeChanged");
+    }
+
+    /// <summary>Reserves server helper names only in profiles that emit a server filter.</summary>
+    /// <param name="typeName">The conflicting declaration.</param>
+    /// <returns>The generation and collision assertions.</returns>
+    [TestCase("SupportSignalRHubFilter")]
+    [TestCase("ValioSignalRServerDiagnostics")]
+    [TestCase("ValioSignalRHubFilter")]
+    public async Task ServerDiagnosticTypeCollisionsAreReported(string typeName)
+    {
+        var hub = new IrSignalRHub("Support", "/hubs/support", [new("Ping", [], null)], []);
+        var options = new CSharpGenerationOptions { GenerateSignalRHubs = true, SignalRDiagnostics = true };
+        var context = CreateContext(hub, options, models: [new IrModel { Name = typeName, Properties = [] }]);
+        var step = new CSharpSignalRStep(new CSharpNamingConverter(), new CSharpAstRenderer());
+        Func<Task> generate = () => step.ExecuteAsync(context);
+        await generate.Should().ThrowAsync<InvalidOperationException>().WithMessage($"*{typeName}*conflicts*");
+        context.GeneratedFiles.Should().BeEmpty();
+        options.GenerateSignalRHubs = false;
+        await step.ExecuteAsync(context);
+        context.GeneratedFiles.Should().NotContain(item => item.RelativePath.Contains("HubFilter", StringComparison.Ordinal));
     }
 
     /// <summary>Rejects a runtime type collision before emitting a conflicting declaration.</summary>

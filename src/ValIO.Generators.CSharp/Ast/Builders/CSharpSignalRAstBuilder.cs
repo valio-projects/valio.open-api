@@ -66,6 +66,27 @@ internal sealed class CSharpSignalRAstBuilder(CSharpGenerationOptions? options =
         return BuildFile(ns, [events, server], client: false);
     }
 
+    /// <summary>Restricts a server filter to a generated hub base and its declared RPC names.</summary>
+    /// <param name="hub">The wire contract whose metadata is safe to observe.</param>
+    /// <param name="ns">The SDK namespace.</param>
+    /// <param name="name">The unique filter type name reserved by the generation step.</param>
+    /// <returns>A sealed filter exposing the optional application observer.</returns>
+    internal CompilationUnitNode BuildHubFilter(IrSignalRHub hub, string ns, string name)
+    {
+        var observerType = new NullableTypeNode(new GenericTypeNode(new("global::System.Action"), [Type("ValioSignalRDiagnostic")]));
+        var observer = new ParameterDeclarationNode(new("onValioDiagnostic"), observerType,
+            defaultValue: new LiteralExpressionNode(null, LiteralKind.Null),
+            documentation: Doc("Optional thread-safe observer of contract metadata and operation outcomes."));
+        var methods = new CollectionExpressionNode(hub.Methods.Select(method => Literal(method.Name)).ToArray());
+        var constructor = new ConstructorDeclarationNode(new(name), new BlockNode(), parameters: [observer],
+            baseConstructorArguments: [Literal(hub.Name), methods, Ref("onValioDiagnostic")],
+            documentation: Doc("Creates a server filter scoped to the generated hub contract."));
+        var filter = new ClassDeclarationNode(new(name), isSealed: true, members: [constructor],
+            baseTypes: [new GenericTypeNode(new("ValioSignalRHubFilter"), [Type(hub.Name + "HubBase")])],
+            documentation: Doc("Observes server lifecycle callbacks and hub methods without inspecting payloads."));
+        return BuildFile(ns, [filter], client: false);
+    }
+
     /// <summary>Builds a typed client that uses an existing connection.</summary>
     /// <param name="hub">The validated SignalR hub.</param>
     /// <param name="ns">The output namespace.</param>

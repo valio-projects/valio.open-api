@@ -17,7 +17,7 @@ namespace ValIO.Generators.CSharp.Tests;
 /// <summary>Compiles and conducts a real exchange using the generated ASP.NET Core hub and .NET adapter.</summary>
 [TestFixture]
 [NonParallelizable]
-public sealed class CSharpSignalRRuntimeTests
+public sealed partial class CSharpSignalRRuntimeTests
 {
     /// <summary>The OpenAPI fixture with a generated DTO, an application-owned type and two event signatures.</summary>
     private const string Specification = """
@@ -66,8 +66,8 @@ public sealed class CSharpSignalRRuntimeTests
         }
         """;
 
-    /// <summary>Starts the server used by each independent wire exchange on an ephemeral loopback endpoint.</summary>
-    private const string HostProgram = """
+    /// <summary>Configures the server shared by each wire exchange on an ephemeral loopback endpoint.</summary>
+    private const string HostSetup = """
         using System.Text.Json.Serialization;
         using System.Threading.Channels;
         using Microsoft.AspNetCore.SignalR;
@@ -78,7 +78,17 @@ public sealed class CSharpSignalRRuntimeTests
         var host = WebApplication.CreateSlimBuilder();
         host.WebHost.UseUrls("http://127.0.0.1:0");
         host.Logging.ClearProviders();
-        host.Services.AddSignalR();
+        """;
+
+    /// <summary>Resolves the generated server filter from DI only for the observed exchanges.</summary>
+    private const string ServerRegistration = """
+        var serverRecords = new ConcurrentQueue<ValioSignalRDiagnostic>();
+        host.Services.AddSingleton(new SupportSignalRHubFilter(onValioDiagnostic: serverRecords.Enqueue));
+        host.Services.AddSignalR().AddHubOptions<SupportHub>(options => options.AddFilter<SupportSignalRHubFilter>());
+        """;
+
+    /// <summary>Maps the application hub and starts the server before creating its client.</summary>
+    private const string HostStart = """
         await using var application = host.Build();
         application.MapHub<SupportHub>(SupportHubBase.HubPath);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -345,6 +355,14 @@ public sealed class CSharpSignalRRuntimeTests
         SignalRChecks.Count(all, "event", "event_handled", "noticeChanged", 3);
         SignalRChecks.Count(all, "event", "event_handled", "receiptReady", 2);
         SignalRChecks.Count(all, "dispose", "disposed", null, 1);
+        await SignalRChecks.WaitAsync(() => serverRecords.Any(item => item.CodeKind == ValioSignalRCode.Disconnecting), deadline.Token);
+        var server = serverRecords.ToArray();
+        SignalRChecks.Require(server.All(item => item.Hub == "Support" && item.Status is null && item.Attempt == 1) &&
+            server.Any(item => item.CodeKind == ValioSignalRCode.Connected) &&
+            server.Any(item => item.CodeKind == ValioSignalRCode.InvocationCompleted && item.Member == "Publish"),
+            "The registered hub filter must observe the live server lifecycle and invocations.");
+        SignalRChecks.Count(server, "invocation", "hub_error", "Publish", 1);
+        SignalRChecks.Count(server, "invocation", "invocation_started", "Publish", 5);
 
         if (expectTelemetry)
         {
@@ -364,7 +382,7 @@ public sealed class CSharpSignalRRuntimeTests
         }
 
         await SignalRChecks.CheckHttpFailures(connection, deadline.Token);
-        var exposed = JsonSerializer.Serialize(new { Records = all, Spans = spans.ToArray(), Measurements = points.ToArray() });
+        var exposed = JsonSerializer.Serialize(new { Records = all, Server = server, Spans = spans.ToArray(), Measurements = points.ToArray() });
         foreach (var secret in new[] { payloadSecret, querySecret, cookieSecret, handlerSecret, observerSecret, hubSecret, "private-http-error",
             firstConnectionId, reconnectedId, url.Host })
             SignalRChecks.Require(string.IsNullOrEmpty(secret) || !exposed.Contains(secret, StringComparison.Ordinal),
@@ -591,8 +609,9 @@ public sealed class CSharpSignalRRuntimeTests
         {
             foreach (var file in context.GeneratedFiles)
                 await File.WriteAllTextAsync(Path.Combine(directory.FullName, Path.GetFileName(file.RelativePath)), file.Content);
+            var registration = diagnostics || openTelemetry ? ServerRegistration : "host.Services.AddSignalR();";
             await File.WriteAllTextAsync(Path.Combine(directory.FullName, "Program.cs"),
-                string.Join('\n', imports, HostProgram, program, HostTypes));
+                string.Join('\n', imports, HostSetup, registration, HostStart, program, HostTypes));
             await File.WriteAllTextAsync(Path.Combine(directory.FullName, "Smoke.csproj"), """
                 <Project Sdk="Microsoft.NET.Sdk.Web">
                   <PropertyGroup>
