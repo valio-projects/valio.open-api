@@ -1,9 +1,14 @@
-using System.Collections.Immutable;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
-using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
+using ValIO.Core.Ast.Nodes.Statements;
+using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.IR;
+using ValIO.Core.IR.Enums;
+using ValIO.Core.IR.Types;
+using ValIO.Core.IR.Utilities;
+using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
+using static ValIO.Generators.TypeScript.Validation.ValidationAst;
 
 namespace ValIO.Generators.TypeScript.Ast.Builders;
 
@@ -12,14 +17,12 @@ namespace ValIO.Generators.TypeScript.Ast.Builders;
 /// corresponding route-parameter access expressions from a <see cref="TypeScriptParameterModel"/>.
 /// </summary>
 /// <remarks>
-/// This is the single implementation of the path-templating that was previously copy-pasted across every
-/// transport client builder (fetch/nextjs/ky/got/ofetch/undici/angular/axios). The output is a plain string
-/// literal when the path has no parameters, or a template literal whose substituted values use
-/// <c>encodeURIComponent(String(params.route.id))</c> to preserve one path segment.
+/// All HTTP transports encode raw scalar values and simple-style array elements individually.
+/// The final path is checked after interpolation because adjacent values may form a dot segment together.
 /// Placeholder matching uses <see cref="IrParameter.OriginalName"/> because sanitizing characters such
 /// as dots or hyphens changes the TypeScript member name, while the path template remains an OpenAPI wire value.
 /// Matching prefers exact OpenAPI parameter identity and replaces repeated occurrences. A unique case-insensitive
-/// match supports documents whose path token casing differs from the parameter declaration; ambiguous matches
+/// match supports documents whose path token casing differs from the parameter declaration. Ambiguous matches
 /// remain literal so distinct wire names cannot be silently conflated.
 /// </remarks>
 /// <seealso cref="TypeScriptParameterModel"/>
@@ -31,8 +34,7 @@ public static class TypeScriptRequestPath
     /// <param name="operation">The IR operation whose <see cref="IrOperation.Path"/> is templated.</param>
     /// <param name="model">The parameter model providing route-parameter access expressions.</param>
     /// <returns>
-    /// A <see cref="LiteralExpressionNode"/> when the path has no substitutable placeholders, otherwise a
-    /// <see cref="TemplateLiteralExpressionNode"/> interleaving the literal path fragments with route accesses.
+    /// A <see cref="LiteralExpressionNode"/> for a static path or a guarded template expression for a dynamic path.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="operation"/> or <paramref name="model"/> is <see langword="null"/>.</exception>
     public static ExpressionNode BuildUrl(IrOperation operation, TypeScriptParameterModel model)
@@ -58,7 +60,7 @@ public static class TypeScriptRequestPath
     /// </param>
     /// <returns>
     /// A <see cref="LiteralExpressionNode"/> when the path has no substitutable placeholders (or no route source),
-    /// otherwise a <see cref="TemplateLiteralExpressionNode"/> interleaving literal fragments with per-parameter
+    /// otherwise a guarded template interleaving literal fragments with per-parameter
     /// access built by <see cref="BuildParameterAccess"/>.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="operation"/> is <see langword="null"/>.</exception>
@@ -76,7 +78,7 @@ public static class TypeScriptRequestPath
     /// <summary>Substitutes encoded path tokens in template order through a shared value-access strategy.</summary>
     /// <param name="operation">The operation with original wire parameter names.</param>
     /// <param name="access">Creates the expression for each matching token.</param>
-    /// <returns>A path literal or template that preserves unmatched text and repeated tokens.</returns>
+    /// <returns>A path literal or guarded template that preserves unmatched text and repeated tokens.</returns>
     /// <exception cref="ArgumentNullException">The operation or value-access strategy is null.</exception>
     public static ExpressionNode BuildUrlWithAccess(IrOperation operation, Func<IrParameter, ExpressionNode> access)
     {
@@ -100,7 +102,7 @@ public static class TypeScriptRequestPath
                 continue;
             if (open > literalStart)
                 parts.Add(new TemplateLiteralPart(operation.Path[literalStart..open]));
-            parts.Add(new TemplateLiteralPart(EncodeSegment(access(parameter))));
+            parts.Add(new TemplateLiteralPart(EncodeParameter(parameter, access(parameter))));
             literalStart = cursor;
         }
 
@@ -108,17 +110,50 @@ public static class TypeScriptRequestPath
             return new LiteralExpressionNode(operation.Path, LiteralKind.String);
         if (literalStart < operation.Path.Length)
             parts.Add(new TemplateLiteralPart(operation.Path[literalStart..]));
-        return new TemplateLiteralExpressionNode(parts);
+        return GuardPath(new TemplateLiteralExpressionNode(parts));
     }
 
-    /// <summary>Encodes one raw route value without escaping literal path separators or query syntax.</summary>
-    /// <param name="value">The original caller value or validated parameter access.</param>
-    /// <returns>The standard JavaScript component encoder applied once to its string representation.</returns>
-    private static ExpressionNode EncodeSegment(ExpressionNode value) => new CallExpressionNode(
-        new IdentifierExpressionNode(new IdentifierNode("encodeURIComponent")),
-        ImmutableList.Create<ExpressionNode>(new CallExpressionNode(
-            new IdentifierExpressionNode(new IdentifierNode("String")),
-            ImmutableList.Create(value))));
+    /// <summary>Inserts the simple-style comma delimiter only after encoding each raw element.</summary>
+    /// <param name="parameter">The declared path style and collection type.</param>
+    /// <param name="value">The caller's raw or validated route value.</param>
+    /// <returns>The encoded scalar or the comma-separated encoded elements for either simple explode setting.</returns>
+    private static CallExpressionNode EncodeParameter(IrParameter parameter, ExpressionNode value)
+    {
+        if ((parameter.Style ?? IrParameterStyle.Simple) != IrParameterStyle.Simple ||
+            IrTypeQueries.UnwrapNullableOptional(parameter.Type) is not IrArrayType)
+            return EncodeItem(value);
+
+        var encode = new ArrowFunctionExpressionNode([new(new("item"), type: null)], EncodeItem(Id("item")));
+        var items = Call(Member(value, "map"), encode);
+        return Call(Member(items, "join"), new LiteralExpressionNode(",", LiteralKind.String));
+    }
+
+    /// <summary>Encodes a scalar without interpreting any caller-supplied percent escapes.</summary>
+    /// <param name="value">One route value or collection element.</param>
+    /// <returns>The standard component encoder applied once to the string representation.</returns>
+    private static CallExpressionNode EncodeItem(ExpressionNode value) => Call(Id("encodeURIComponent"), Call(Id("String"), value));
+
+    /// <summary>Rejects complete dot segments before a URL parser can silently change the addressed resource.</summary>
+    /// <remarks>
+    /// Browsers normalize both dots and encoded dots in the path. A literal percent in a caller value has already
+    /// become %25, so a caller's %2E remains data. The anchored prefix excludes the query and fragment.
+    /// </remarks>
+    /// <param name="template">The fully interpolated path, including any fixed query and fragment.</param>
+    /// <returns>An expression evaluating the template once and preserving its exact encoding.</returns>
+    private static CallExpressionNode GuardPath(TemplateLiteralExpressionNode template)
+    {
+        var path = Id("path");
+        var dotSegment = new CallExpressionNode(Id("RegExp"),
+            [new LiteralExpressionNode("^(?:[^?#]*/)?(?:[.]|%2[eE]){1,2}(?:[/?#]|$)", LiteralKind.String)], isNewExpression: true);
+        var error = new CallExpressionNode(Id("TypeError"),
+            [new LiteralExpressionNode("Invalid path segment.", LiteralKind.String)], isNewExpression: true);
+        var guard = new ArrowFunctionExpressionNode([new(new("path"), new SimpleTypeNode(new("string"), isPrimitive: true))],
+            new BlockNode([
+                new IfStatementNode(Call(Member(dotSegment, "test"), path), new BlockNode([new ThrowStatementNode(error)])),
+                new ReturnStatementNode(path)
+            ]));
+        return Call(guard, template);
+    }
 
     /// <summary>Resolves a wire token exactly before accepting an unambiguous casing-compatible declaration.</summary>
     /// <param name="parameters">The operation's path parameter declarations.</param>

@@ -222,8 +222,9 @@ public sealed class TransportRequestSerializationRegressionTests
         var renderer = new TypeScriptAstRenderer();
         var source = new IdentifierExpressionNode(new IdentifierNode("route"));
 
-        renderer.VisitTemplateLiteralExpression((ValIO.Generators.TypeScript.Ast.Nodes.Expressions.TemplateLiteralExpressionNode)
-            TypeScriptRequestPath.BuildUrl(operation, source)).Should().Be("`/${encodeURIComponent(String(route.upper))}/${encodeURIComponent(String(route.lower))}/${encodeURIComponent(String(route.upper))}/{missing}`");
+        var guarded = TypeScriptRequestPath.BuildUrl(operation, source).Should().BeOfType<CallExpressionNode>().Which;
+        renderer.Visit(guarded.Arguments.Single()).Should()
+            .Be("`/${encodeURIComponent(String(route.upper))}/${encodeURIComponent(String(route.lower))}/${encodeURIComponent(String(route.upper))}/{missing}`");
     }
 
     /// <summary>Allows a unique casing fallback while retaining exact and ambiguous wire-name identities.</summary>
@@ -247,7 +248,8 @@ public sealed class TransportRequestSerializationRegressionTests
         };
         var expression = TypeScriptRequestPath.BuildUrl(operation, new IdentifierExpressionNode(new IdentifierNode("route")));
 
-        new TypeScriptAstRenderer().Visit(expression).Should().Be(expected);
+        var template = expression is CallExpressionNode guard ? guard.Arguments.Single() : expression;
+        new TypeScriptAstRenderer().Visit(template).Should().Be(expected);
     }
 
     /// <summary>Matches cache scope to exact wire identities independently of sanitized identifiers and case.</summary>

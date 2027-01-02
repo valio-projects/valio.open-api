@@ -1,0 +1,31 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Simple path arrays", "version": "1" },
+  "paths": {
+    "/repos/{repo-id}/parts/{parts-list}/again/{parts-list}/numbers/{numbers}/ref/{repo-id}/{prefix}{suffix}/end": {
+      "get": {
+        "operationId": "readParts",
+        "tags": ["Parts"],
+        "parameters": [
+          { "name": "suffix", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "prefix", "in": "path", "required": true, "schema": { "type": "string" } },
+          {
+            "name": "numbers", "in": "path", "required": true, "style": "simple", "explode": true,
+            "schema": { "type": "array", "items": { "type": "integer" } }
+          },
+          {
+            "name": "parts-list", "in": "path", "required": true, "style": "simple", "explode": false,
+            "schema": { "type": "array", "items": { "type": "string" } }
+          },
+          { "name": "repo-id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resolved",
+            "content": { "application/json": { "schema": { "type": "string" } } }
+          }
+        }
+      }
+    }
+  }
+}
