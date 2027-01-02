@@ -1469,7 +1469,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                             initializer: TypeScriptResponseMedia.NormalizeContentType(contentType)));
                     var text = binaryResponse ? TypeScriptRawBody.AxiosText(responseBody) : responseBody;
                     var json = readsAxiosText
-                        ? TypeScriptResponseParsing.ReadAxiosJson(text, contentType, exactJsonNumbers)
+                        ? TypeScriptResponseParsing.ReadAxiosJson(operation, responseStatusRef, text, contentType, exactJsonNumbers)
                         : TypeScriptResponseMedia.DecodeAxiosResponse(text, exactJsonNumbers);
                     responseBody = TypeScriptRawBody.SelectAxios(operation, responseStatusRef, responseBody, contentType, json, text);
                     if (includeResponseHeaders && !parsingPolicy)
@@ -1478,7 +1478,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                 }
                 else if (readsAxiosText)
                 {
-                    responseBody = TypeScriptResponseParsing.ReadAxiosJson(responseBody, contentType, exactJsonNumbers);
+                    responseBody = TypeScriptResponseParsing.ReadAxiosJson(operation, responseStatusRef, responseBody, contentType, exactJsonNumbers);
                     responseBody = TypeScriptResponseBody.Read(operation, responseStatusRef, responseBody);
                 }
                 else if (negotiatedResponse)

@@ -160,6 +160,7 @@ public sealed class ResponseParseErrorRuntimeIntegrationTests
 
             (async () => {
               for (const [status, data, contentType, phase] of [
+                [successStatus, '', json, 'json'],
                 [successStatus, malformed, json, 'json'],
                 [successStatus, '{"wrong":"shape"}', json, 'schema'],
                 [failureStatus, malformed, problemJson, 'json'],
@@ -215,6 +216,7 @@ public sealed class ResponseParseErrorRuntimeIntegrationTests
               const ok = await read(successStatus, '"ready"', json);
               assert.equal(ok.status, successStatus);
               assert.equal(ok.body, 'ready');
+              assert.equal((await read(successStatus, '', 'text/plain')).body, '');
 
               const unparsed = [[noContentStatus, undefined, undefined, undefined]];
               if (includeResponseHeaders) unparsed.push(

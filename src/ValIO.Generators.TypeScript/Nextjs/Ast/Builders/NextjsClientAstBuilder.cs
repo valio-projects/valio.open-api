@@ -425,7 +425,7 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
 
         var bodyJson = new CastExpressionNode(
             Simple("unknown", isPrimitive: true),
-            parsingPolicy ? TypeScriptResponseParsing.ReadFetchJson(Id("response"), _exactJsonNumbers)
+            parsingPolicy ? TypeScriptResponseParsing.ReadFetchJson(operation, Id("response"), _exactJsonNumbers)
                 : _exactJsonNumbers ? TypeScriptExactJson.DecodeFetchResponse(Id("response"))
                     : new AwaitExpressionNode(new CallExpressionNode(Member(Id("response"), "json"), ImmutableList<ExpressionNode>.Empty)),
             useAsOperator: true);

@@ -101,17 +101,18 @@ export function createValioResponseParser<TRequest, TResponse extends ResponseMe
     };
 }
 
-/** Reads the body asynchronously and classifies only synchronous JSON decoding as a parse error. */
-export async function readValioJson<T>(response: Response, parse: (text: string) => T, decode: Parser): Promise<T | undefined> {
+/** Preserve missing failure bodies but let the JSON parser reject an empty declared success. */
+export async function readValioJson<T>(response: Response, parse: (text: string) => T, decode: Parser,
+    required = false): Promise<T | undefined> {
     const text = await response.text();
-    return text.length === 0 ? undefined : decode("json", () => parse(text));
+    return text.length === 0 && !required ? undefined : decode("json", () => parse(text));
 }
 
 /** Decodes Axios text after the full response, including its request configuration, is available. */
 export function readValioAxiosJson<T>(data: unknown, contentType: string | null | undefined,
-    parse: (text: string) => T, decode: Parser): unknown {
+    parse: (text: string) => T, decode: Parser, required = false): unknown {
+    if (data === undefined || data === "") return required ? decode("json", () => parse("")) : undefined;
     if (typeof data !== "string") return data;
-    if (data.length === 0) return undefined;
     const rawMediaType = contentType?.split(";", 1)[0] ?? "";
     const mediaType = rawMediaType.trim().toLowerCase();
     const isJson = mediaType === "application/json" || mediaType === "text/json" || mediaType.endsWith("+json");

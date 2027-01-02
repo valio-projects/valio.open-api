@@ -232,7 +232,7 @@ public partial class TypeScriptAstBuilder
         var bodyStart = statements.Count;
         var preserveFailureMetadata = includeResponseHeaders || parsingPolicy;
         var decodeBody = parsingPolicy
-            ? TypeScriptResponseParsing.ReadFetchJson(responseRef, exactJsonNumbers)
+            ? TypeScriptResponseParsing.ReadFetchJson(operation, responseRef, exactJsonNumbers)
             : exactJsonNumbers ? TypeScriptExactJson.DecodeFetchResponse(responseRef)
                 : new AwaitExpressionNode(new CallExpressionNode(Member(responseRef, "json"), []));
 

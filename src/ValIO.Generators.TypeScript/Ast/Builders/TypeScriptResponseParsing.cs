@@ -118,22 +118,46 @@ internal static class TypeScriptResponseParsing
     internal static ExpressionNode Parse(string phase, ExpressionNode body) =>
         Call(Id("parseResponse"), Str(phase), new ArrowFunctionExpressionNode([], body));
 
+    /// <summary>Determines when an empty JSON representation would invalidate a documented success.</summary>
+    /// <remarks>The surrounding decoder already handles text, binary and bodyless representations separately.</remarks>
+    /// <param name="operation">The contract that reserves exact responses before the remaining successful range.</param>
+    /// <param name="status">The received status expression.</param>
+    /// <returns>A predicate that leaves missing HTTP failure and unmatched fallback bodies available to callers.</returns>
+    private static ExpressionNode RequiresSuccessBody(IrOperation operation, ExpressionNode status)
+    {
+        ExpressionNode? required = null;
+        foreach (var response in TypeScriptResponseBody.Variants(operation))
+        {
+            if (response.Type is null || !TypeScriptResponseBody.IsSuccess(response.StatusCode))
+                continue;
+            var matches = TypeScriptResponseBody.MatchRepresentation(operation, status, response.StatusCode);
+            required = required is null ? matches : new BinaryExpressionNode(required, BinaryOperator.LogicalOr, matches);
+        }
+        return required ?? new LiteralExpressionNode(false, LiteralKind.Boolean);
+    }
+
     /// <summary>Reads Fetch JSON before applying its schema, preserving response-stream failures.</summary>
+    /// <param name="operation">The endpoint that declares the required successful response bodies.</param>
     /// <param name="response">The received Fetch response.</param>
     /// <param name="exactNumbers">Whether the response uses the exact-number codec.</param>
     /// <returns>The asynchronous decoder invocation.</returns>
-    internal static ExpressionNode ReadFetchJson(ExpressionNode response, bool exactNumbers) =>
+    internal static ExpressionNode ReadFetchJson(IrOperation operation, ExpressionNode response, bool exactNumbers) =>
         new AwaitExpressionNode(Call(Id("readValioJson"), response,
-            exactNumbers ? TypeScriptExactJson.Runtime("parse") : Member(Id("JSON"), "parse"), Id("parseResponse")));
+            exactNumbers ? TypeScriptExactJson.Runtime("parse") : Member(Id("JSON"), "parse"), Id("parseResponse"),
+            RequiresSuccessBody(operation, Member(response, "status"))));
 
     /// <summary>Decodes Axios data if the body contains an applicable JSON representation.</summary>
+    /// <param name="operation">The endpoint that declares the required successful response bodies.</param>
+    /// <param name="status">The status of the response whose data is decoded.</param>
     /// <param name="data">The native Axios response data.</param>
     /// <param name="contentType">The received Content-Type header.</param>
     /// <param name="exactNumbers">Whether the response uses the exact-number codec.</param>
     /// <returns>The synchronous decoder invocation.</returns>
-    internal static ExpressionNode ReadAxiosJson(ExpressionNode data, ExpressionNode contentType, bool exactNumbers) =>
+    internal static ExpressionNode ReadAxiosJson(IrOperation operation, ExpressionNode status, ExpressionNode data,
+        ExpressionNode contentType, bool exactNumbers) =>
         Call(Id("readValioAxiosJson"), data, contentType,
-            exactNumbers ? TypeScriptExactJson.Runtime("parse") : Member(Id("JSON"), "parse"), Id("parseResponse"));
+            exactNumbers ? TypeScriptExactJson.Runtime("parse") : Member(Id("JSON"), "parse"), Id("parseResponse"),
+            RequiresSuccessBody(operation, status));
 
     /// <summary>Converts a handled parse error into a non-successful result preserving the received status.</summary>
     /// <param name="statements">The operation including its full result dispatch.</param>

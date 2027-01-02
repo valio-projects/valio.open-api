@@ -43,6 +43,18 @@ header values and the validator's underlying exception. This check covers the
 generated parameter object. Headers added through native transport options
 remain under the caller's control.
 
+## HTTP diagnostics
+
+With diagnostics enabled, Fetch, Next.js, SolidStart and Axios report `invalid_json` when a
+declared successful JSON response has zero bytes, even without a schema validator. A JSON
+string encoded as `""` and an empty `text/plain` string remain valid. Exact responses take
+precedence over `2XX`. HEAD, 204, 205 and explicitly bodyless responses skip JSON decoding.
+An HTTP failure can still return a typed result. Check `isSuccessful` before using its body.
+
+Use `ValioCallError.diagnostic` to distinguish a failed interceptor from a cancelled request.
+Aborting a signal after receiving the response cannot by itself turn an interceptor failure
+into cancellation. Keep `cause` local because it can contain request or response data.
+
 ## Date-time models
 
 Choose each provider independently. All three options default to `"none"`. An enabled provider selects

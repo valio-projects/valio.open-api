@@ -316,12 +316,16 @@ export function createValioCall(transport: ValioTransport, operationId: string, 
         // A cancelled signal must not turn a schema, serialization or envelope error into a transport rejection.
         if (phase.stage === "request-validation" || phase.stage === "request-serialization" ||
             phase.stage === "response-validation" || phase.stage === "response-json" || phase.stage === "http") return;
-        const interruption = transportInterruption(cause, signal) ?? transportInterruption(field(cause, "cause"), undefined);
+        // An interceptor can fail after its request has completed and the caller has aborted the signal.
+        // Outside an active exchange, only an explicit cancellation or timeout error is evidence of interruption.
+        const inFlight = phase.stage === "transport" || phase.stage === "response-receive";
+        const interruption = transportInterruption(cause, inFlight ? signal : undefined)
+            ?? transportInterruption(field(cause, "cause"), undefined);
         if (interruption) {
             setPhase(interruption);
             return;
         }
-        if (phase.stage !== "transport" && phase.stage !== "response-receive") return;
+        if (!inFlight) return;
         // A transport can reject on HTTP status. Once headers have already arrived,
         // a rejected body read is a separate failure, even on a non-success status.
         if (phase.stage === "transport") {
@@ -336,7 +340,7 @@ export function createValioCall(transport: ValioTransport, operationId: string, 
             }
         }
         let malformed = field(cause, "code") === "ERR_BODY_PARSE_FAILURE";
-        try { malformed ||= cause instanceof SyntaxError; }
+        try { malformed ||= context.status !== undefined && cause instanceof SyntaxError; }
         catch { /* Preserve the original transport phase for exceptions with inaccessible prototypes. */ }
         if (malformed) setPhase({ stage: "response-json", code: "invalid_json" });
     }
