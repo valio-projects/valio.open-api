@@ -17,9 +17,14 @@ public sealed class GenerationContext
     public GenerationContext()
     {
         _documentContext = new Lazy<IrDocumentContext>(
-            () => new IrDocumentContext(IrDocument),
+            CreateDocumentContext,
             LazyThreadSafetyMode.ExecutionAndPublication);
     }
+
+    /// <summary>Resolves the required document after object initialization, on first access to the shared indexes.</summary>
+    /// <returns>One set of indexes for this generation request.</returns>
+    /// <exception cref="InvalidOperationException">The document contains colliding declaration names.</exception>
+    private IrDocumentContext CreateDocumentContext() => new(IrDocument);
 
     /// <summary>Gets the finalized IR document for this generation request.</summary>
     /// <value>The required document from which shared indexes are created.</value>

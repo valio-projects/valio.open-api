@@ -11,6 +11,29 @@ namespace ValIO.Core.Tests.Ast;
 [TestFixture]
 public class AstContractTests
 {
+    /// <summary>Preserves the distinction between absent data, the empty string and the literal text null.</summary>
+    [Test]
+    public void ClonedLiteralsRetainNullAndStringIdentity()
+    {
+        var absence = new LiteralExpressionNode(null, LiteralKind.Null);
+        var empty = new LiteralExpressionNode(null, LiteralKind.String);
+        var text = new LiteralExpressionNode("null", LiteralKind.String);
+
+        var missing = (LiteralExpressionNode)absence.Clone();
+        var blank = (LiteralExpressionNode)empty.Clone();
+        var content = (LiteralExpressionNode)text.Clone();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(missing.Value, Is.Null);
+            Assert.That(missing.LiteralKind, Is.EqualTo(LiteralKind.Null));
+            Assert.That(blank.Value, Is.EqualTo(string.Empty));
+            Assert.That(blank.LiteralKind, Is.EqualTo(LiteralKind.String));
+            Assert.That(content.Value, Is.EqualTo("null"));
+            Assert.That(content.LiteralKind, Is.EqualTo(LiteralKind.String));
+        });
+    }
+
     /// <summary>Ensures caller mutations cannot change an already-created node or its clone.</summary>
     [Test]
     public void Metadata_SnapshotsCallerDictionary()

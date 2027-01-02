@@ -95,6 +95,9 @@ public sealed class AstTests
         Assert.Throws<ArgumentException>(() => _renderer.Render(TypeOf("Model.Value[]")));
         Assert.Throws<ArgumentException>(() => _renderer.Render(Num("123; quit()")));
         Assert.Throws<ArgumentException>(() => _renderer.Render(Num(double.NaN)));
+        Assert.Throws<ArgumentException>(() => _renderer.Render(new LiteralExpressionNode(null, LiteralKind.Number)));
+        _renderer.Render(new LiteralExpressionNode(null, LiteralKind.Null)).Should().Be("null");
+        _renderer.Render(new LiteralExpressionNode(null, LiteralKind.String)).Should().Be("\"\"");
         Assert.Throws<ArgumentException>(() => _renderer.Render(Str("bad\0key")));
         Assert.Throws<NotSupportedException>(() => _renderer.Render(new RawTypeNode("Array[int]")));
     }

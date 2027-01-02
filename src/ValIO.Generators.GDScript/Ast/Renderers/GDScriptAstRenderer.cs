@@ -297,6 +297,7 @@ public sealed class GDScriptAstRenderer : BaseAstVisitor<string>, IGDScriptAstVi
     }
 
     /// <inheritdoc/>
+    /// <exception cref="ArgumentException">The literal has an invalid kind, value or encoding.</exception>
     public override string VisitLiteralExpression(LiteralExpressionNode node) => node.LiteralKind switch
     {
         LiteralKind.String or LiteralKind.Character => Quote(Convert.ToString(node.Value, CultureInfo.InvariantCulture) ?? ""),
@@ -310,7 +311,7 @@ public sealed class GDScriptAstRenderer : BaseAstVisitor<string>, IGDScriptAstVi
     /// <param name="value">The numeric payload of a literal node.</param>
     /// <returns>The decimal or scientific spelling of the number.</returns>
     /// <exception cref="ArgumentException">The payload is not a finite number.</exception>
-    private static string Number(object value)
+    private static string Number(object? value)
     {
         var number = Convert.ToString(value, CultureInfo.InvariantCulture);
         const NumberStyles styles = NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint | NumberStyles.AllowExponent;
