@@ -9,6 +9,7 @@ using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
 using ValIO.Generators.TypeScript.Ast.Builders;
 using ValIO.Generators.TypeScript.Ast.JsDoc;
+using ValIO.Generators.TypeScript.TanStackQuery.Ast.Builders;
 using ValIO.Generators.TypeScript.Ast.Nodes;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
 
@@ -43,11 +44,18 @@ public sealed class TanStackAngularHookAstBuilder : AstBuilderBase
         _resultsBuilder = new TypeScriptResultsAstBuilder(documentContext, namingConverter, typeBuilder, resultSuffix, resultPrefix);
     }
 
+    /// <summary>Builds a hook for the selected client transport.</summary>
+    /// <param name="operation">The operation to call.</param>
+    /// <param name="operationFileName">The client module file stem.</param>
+    /// <param name="clientSuffix">The resolved client transport.</param>
+    /// <param name="isMutation">Whether the operation mutates data.</param>
+    /// <param name="diagnostics">Whether to expose the client diagnostic options.</param>
+    /// <returns>The generated framework hook module.</returns>
     public SourceFileNode BuildHookSourceFile(
         IrOperation operation,
         string operationFileName,
         string clientSuffix,
-        bool isMutation)
+        bool isMutation, bool diagnostics = false)
     {
         var hookBaseName = _namingConverter.ToPascalCase(operation.MethodName);
         var hasParams = _paramsBuilder.HasParameters(operation);
@@ -57,10 +65,11 @@ public sealed class TanStackAngularHookAstBuilder : AstBuilderBase
             : null;
 
         var imports = BuildImports(operation, operationFileName, clientSuffix, hookBaseName, hasParams, paramsTypeName, resultTypeName, isMutation);
+        var client = new TanStackClientCall(operation.MethodName, hasParams, clientSuffix, diagnostics);
         var declarations = isMutation
-            ? ImmutableList<DeclarationNode>.Empty.Add(BuildUseMutationFn(operation, hookBaseName, paramsTypeName, resultTypeName, hasParams))
+            ? ImmutableList<DeclarationNode>.Empty.Add(BuildUseMutationFn(client, hookBaseName, paramsTypeName, resultTypeName, hasParams))
             : ImmutableList<DeclarationNode>.Empty
-                .Add(BuildUseQueryFn(operation, hookBaseName, paramsTypeName, resultTypeName, hasParams));
+                .Add(BuildUseQueryFn(client, hookBaseName, paramsTypeName, resultTypeName, hasParams));
 
         return new SourceFileNode(imports: imports, declarations: declarations,
             fileDocumentation: TypeScriptDoc.FileHeader(
@@ -118,8 +127,15 @@ public sealed class TanStackAngularHookAstBuilder : AstBuilderBase
         return imports.ToImmutable();
     }
 
+    /// <summary>Builds the query hook and forwards selected client options.</summary>
+    /// <param name="client">The transport invocation for the operation.</param>
+    /// <param name="hookBaseName">The generated operation name.</param>
+    /// <param name="paramsTypeName">The request parameter type, if present.</param>
+    /// <param name="resultTypeName">The response union type, if present.</param>
+    /// <param name="hasParams">Whether the operation accepts a parameter object.</param>
+    /// <returns>The exported hook declaration.</returns>
     private FunctionDeclarationNode BuildUseQueryFn(
-        IrOperation operation,
+        TanStackClientCall client,
         string hookBaseName,
         string? paramsTypeName,
         string? resultTypeName,
@@ -130,10 +146,7 @@ public sealed class TanStackAngularHookAstBuilder : AstBuilderBase
             new(new IdentifierNode("queryKey"), new CallExpressionNode(
                 Id($"get{hookBaseName}QueryKey"),
                 hasParams ? ImmutableList.Create<ExpressionNode>(Id("params")) : ImmutableList<ExpressionNode>.Empty)),
-            new(new IdentifierNode("queryFn"), new ArrowFunctionExpressionNode(
-                ImmutableList<ParameterDeclarationNode>.Empty,
-                new CallExpressionNode(Id(operation.MethodName),
-                    hasParams ? ImmutableList.Create<ExpressionNode>(Id("params")) : ImmutableList<ExpressionNode>.Empty)))
+            new(new IdentifierNode("queryFn"), client.Query(hasParams ? ImmutableList.Create<ExpressionNode>(Id("params")) : ImmutableList<ExpressionNode>.Empty, bodyless: resultTypeName == null))
         };
         queryOptions.Add(new PropertyAssignmentNode(
             new IdentifierNode("options"),
@@ -155,6 +168,7 @@ public sealed class TanStackAngularHookAstBuilder : AstBuilderBase
             new IdentifierNode("options"),
             new SimpleTypeNode(new IdentifierNode("object"), isPrimitive: true),
             isRequired: false));
+        parameters.AddRange(client.Parameters());
 
         return new FunctionDeclarationNode(
             name: new IdentifierNode($"use{hookBaseName}"),
@@ -165,8 +179,15 @@ public sealed class TanStackAngularHookAstBuilder : AstBuilderBase
             isExported: true);
     }
 
+    /// <summary>Builds the mutation hook and forwards selected client options.</summary>
+    /// <param name="client">The transport invocation for the operation.</param>
+    /// <param name="hookBaseName">The generated operation name.</param>
+    /// <param name="paramsTypeName">The request parameter type, if present.</param>
+    /// <param name="resultTypeName">The response union type, if present.</param>
+    /// <param name="hasParams">Whether the operation accepts a parameter object.</param>
+    /// <returns>The exported hook declaration.</returns>
     private FunctionDeclarationNode BuildUseMutationFn(
-        IrOperation operation,
+        TanStackClientCall client,
         string hookBaseName,
         string? paramsTypeName,
         string? resultTypeName,
@@ -186,7 +207,7 @@ public sealed class TanStackAngularHookAstBuilder : AstBuilderBase
         {
             new(new IdentifierNode("mutationFn"), new ArrowFunctionExpressionNode(
                 mutationFnParameters,
-                new CallExpressionNode(Id(operation.MethodName), clientArgs))),
+                client.Invoke(clientArgs))),
             new(
                 new IdentifierNode("options"),
                 new BinaryExpressionNode(Id("options"), BinaryOperator.NullishCoalescing, new ObjectLiteralExpressionNode(ImmutableList<PropertyAssignmentNode>.Empty)),
@@ -207,10 +228,8 @@ public sealed class TanStackAngularHookAstBuilder : AstBuilderBase
         return new FunctionDeclarationNode(
             name: new IdentifierNode($"use{hookBaseName}"),
             returnType: null,
-            parameters: ImmutableList.Create(new ParameterDeclarationNode(
-                new IdentifierNode("options"),
-                new SimpleTypeNode(new IdentifierNode("object"), isPrimitive: true),
-                isRequired: false)),
+            parameters: [new ParameterDeclarationNode(new("options"), Simple("object", isPrimitive: true), isRequired: false),
+                .. client.Parameters()],
             body: new BlockNode(ImmutableList.Create<StatementNode>(new ReturnStatementNode(injectCall))),
             isArrowFunction: true,
             isExported: true);

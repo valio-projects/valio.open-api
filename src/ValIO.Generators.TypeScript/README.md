@@ -38,9 +38,19 @@ remain under the caller's control.
 
 ## Date-time models
 
-Set `dateTimeAdapter` to `"dayjs"` or `"date"` to generate opt-in decoded models alongside the original wire types.
-Install Zod 4.1 or later and, for the Day.js adapter, `dayjs`. The adapter defaults to `"none"` and selects
-`"zod4"` when validation is unspecified. The HTTP client continues to use strings.
+Choose each provider independently. All three options default to `"none"`. An enabled provider selects
+`"zod4"` when validation is unspecified. Install Zod 4.1 or later and the packages for your providers.
+The HTTP client and original schemas continue to use strings. Each affected model gets a companion
+type and a bidirectional codec, including models that reach time fields through collections or cycles.
+
+| Option | Value | Decoded type | Package |
+|---|---|---|---|
+| `dateTimeAdapter` | `"date"` | `Date` | Built in |
+| `dateTimeAdapter` | `"dayjs"` | `Dayjs` | `dayjs` |
+| `dateTimeAdapter` | `"luxon"` | `DateTime` | `luxon` and `@types/luxon` |
+| `dateTimeAdapter` | `"temporal"` | `Temporal.Instant` | `@js-temporal/polyfill` |
+| `calendarAdapter` | `"temporal"` | `Temporal.PlainDate` and `Temporal.PlainTime` | `@js-temporal/polyfill` |
+| `durationAdapter` | `"temporal"` | `Temporal.Duration` | `@js-temporal/polyfill` |
 
 ```ts
 import { z } from "zod/v4";
@@ -56,11 +66,22 @@ function writeEvent(view: EventWithTime): Event {
 }
 ```
 
-Only `date-time` values are converted. The companion follows nested models, collections and cycles.
-Date-only values and times of day stay strings. Unchanged instant objects retain their original
-offset and fractional precision. New or edited instants are written as UTC ISO strings with
-millisecond precision. Keep wire strings when comparing sub-millisecond instants.
-Use `parseValioDateTime` from `runtime/date-time-adapter` to read a single instant without importing Zod.
+`dateTimeAdapter` requires a `date-time` with an explicit UTC offset. Unchanged instants retain the original
+offset and fractional digits on encode. New instants are written in UTC. Temporal works with nanoseconds.
+Date, Day.js and Luxon work with milliseconds. For a single instant, `parseValioDateTime` from
+`runtime/date-time-adapter` works without importing Zod.
+
+`calendarAdapter` keeps `date` and `time` fields independent of the host time zone. It accepts a time with
+seconds, an optional fractional part and an optional offset. An unchanged time retains its original offset
+and digits on encode. A new `Temporal.PlainTime` has no offset and supports up to nine fractional digits.
+
+`durationAdapter` converts only strings with `format: duration`. Use `valioDurationCodec` for one value
+or `ValioDuration` for its decoded type. The existing wire profile accepts unsigned whole units such as
+`P1Y2M3DT4H5M6S` or weeks on their own (`P2W`). Signed durations, fractions and mixed weeks such as
+`P1W2D` are outside this profile. Strings with `format: time-span` or `format: timespan` stay strings.
+Unchanged durations retain their original spelling, including leading zeros. New durations use
+`Temporal.Duration.toString()` and must satisfy the same wire rules. For values outside Temporal's range
+or the wire profile, `safeParse` and `z.safeEncode` report an issue at the affected field without rounding.
 
 ## Detailed validation
 

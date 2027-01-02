@@ -100,10 +100,19 @@ public sealed class TanStackQueryTypeBuilder
             SimpleType(_hookUsesAxios ? "AxiosRequestConfig" : "RequestInit"),
             SimpleType("undefined", isPrimitive: true));
 
+    /// <summary>Declares native request and operation-specific options alongside mutation callbacks.</summary>
+    /// <param name="hookBaseName">The generated operation name.</param>
+    /// <param name="dataType">The resolved mutation value.</param>
+    /// <param name="variablesType">The parameter object type or void.</param>
+    /// <param name="requestType">The exact client request type for hooks with callbacks.</param>
+    /// <param name="callOptionsType">The separate observer argument for native Ky operations.</param>
+    /// <returns>The mutation options accepted by the generated factory.</returns>
     public InterfaceDeclarationNode BuildMutationOptionsParamsInterface(
         string hookBaseName,
         TypeNode dataType,
-        TypeNode variablesType)
+        TypeNode variablesType,
+        TypeNode? requestType = null,
+        TypeNode? callOptionsType = null)
     {
         // UseMutationOptions<TData, TError, TVariables, TOnMutateResult>
         var mutationOptionsType = GenericType("UseMutationOptions", dataType, SimpleType("Error"), variablesType);
@@ -111,17 +120,25 @@ public sealed class TanStackQueryTypeBuilder
             name: new IdentifierNode($"Get{hookBaseName}MutationOptionsParams"),
             accessModifier: AccessModifier.Public,
             baseTypes: ImmutableList<TypeNode>.Empty,
-            members: new List<DeclarationNode>
-            {
+            members: [
                 new PropertySignatureNode(
                     new IdentifierNode("mutation"),
                     mutationOptionsType,
                     isRequired: false),
-                new PropertySignatureNode(
-                    new IdentifierNode("request"),
-                    SimpleType(_hookUsesAxios ? "AxiosRequestConfig" : "RequestInit"),
-                    isRequired: false)
-            }.ToImmutableList());
+                .. RequestMembers(requestType, callOptionsType)
+            ]);
+    }
+
+    /// <summary>Shares the transport argument declarations across ordinary, infinite and mutation options.</summary>
+    /// <param name="requestType">The client request type, if it extends the default options.</param>
+    /// <param name="callOptionsType">The separate Ky diagnostic options, when enabled.</param>
+    /// <returns>The optional request and observer properties in client order.</returns>
+    private IEnumerable<DeclarationNode> RequestMembers(TypeNode? requestType, TypeNode? callOptionsType)
+    {
+        yield return new PropertySignatureNode(new("request"),
+            requestType ?? SimpleType(_hookUsesAxios ? "AxiosRequestConfig" : "RequestInit"), isRequired: false);
+        if (callOptionsType != null)
+            yield return new PropertySignatureNode(new("callOptions"), callOptionsType, isRequired: false);
     }
 
     /// <summary>
@@ -155,23 +172,24 @@ public sealed class TanStackQueryTypeBuilder
     /// <param name="dataType">The wire response envelope.</param>
     /// <param name="isInfinite">Whether the observer reads accumulated pages.</param>
     /// <param name="additionalMembers">Operation-specific options beside the query and request options.</param>
+    /// <param name="requestType">The exact client request type for hooks with callbacks.</param>
+    /// <param name="callOptionsType">The separate observer argument for native Ky operations.</param>
     /// <returns>The options interface with its default observer data type.</returns>
     public InterfaceDeclarationNode BuildQueryOptionsParamsInterface(
         string hookBaseName,
         TypeNode dataType,
         bool isInfinite,
-        IReadOnlyList<DeclarationNode>? additionalMembers = null)
+        IReadOnlyList<DeclarationNode>? additionalMembers = null,
+        TypeNode? requestType = null,
+        TypeNode? callOptionsType = null)
     {
         var selectedData = SimpleType("TData");
         var queryType = isInfinite ? BuildUseInfiniteQueryOptionsType(dataType, selectedData) : BuildUseQueryOptionsType(dataType, selectedData);
-        var members = new List<DeclarationNode>
-        {
+        List<DeclarationNode> members =
+        [
             new PropertySignatureNode(new IdentifierNode("query"), Partial(queryType), isRequired: false),
-            new PropertySignatureNode(
-                new IdentifierNode("request"),
-                SimpleType(_hookUsesAxios ? "AxiosRequestConfig" : "RequestInit"),
-                isRequired: false)
-        };
+            .. RequestMembers(requestType, callOptionsType)
+        ];
         if (additionalMembers != null)
             members.AddRange(additionalMembers);
 

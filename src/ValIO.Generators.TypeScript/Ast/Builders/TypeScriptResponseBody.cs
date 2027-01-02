@@ -20,9 +20,10 @@ public static class TypeScriptResponseBody
     /// <param name="signal">The effective abort signal passed to the Fetch implementation.</param>
     /// <param name="preserveFailureMetadata">Whether unavailable failure bodies leave status and headers accessible.</param>
     /// <param name="preserveParseErrors">Whether configured parse policy decisions must reach the result boundary.</param>
+    /// <param name="diagnostics">Whether to report interrupted failure bodies before returning the original HTTP status.</param>
     /// <returns>A bodyless, text, binary or JSON expression selected from the response contract.</returns>
     internal static ExpressionNode ReadFetch(IrOperation operation, ExpressionNode response, ExpressionNode decoder,
-        ExpressionNode? fallback, ExpressionNode signal, bool preserveFailureMetadata, bool preserveParseErrors = false)
+        ExpressionNode? fallback, ExpressionNode signal, bool preserveFailureMetadata, bool preserveParseErrors = false, bool diagnostics = false)
     {
         var status = new MemberAccessExpressionNode(response, new IdentifierNode("status"));
         var text = new AwaitExpressionNode(Call(Member(response, "text")));
@@ -63,12 +64,16 @@ public static class TypeScriptResponseBody
         var propagate = Or(Member(response, "ok"), Or(aborted, abortError));
         if (preserveParseErrors)
             propagate = Or(propagate, Call(Id("isValioResponseParseFailure"), error));
+        var onFailure = new List<StatementNode>
+        {
+            new IfStatementNode(propagate, new BlockNode([new ThrowStatementNode(error)]))
+        };
+        if (diagnostics)
+            onFailure.Add(TypeScriptCallDiagnostics.Mark("failure", error));
+        onFailure.Add(new ReturnStatementNode(Id("undefined")));
         var decode = new ArrowFunctionExpressionNode([], new BlockNode([
             new TryCatchStatementNode(new BlockNode([new ReturnStatementNode(read)]), [
-                new CatchClauseNode(new BlockNode([
-                    new IfStatementNode(propagate, new BlockNode([new ThrowStatementNode(error)])),
-                    new ReturnStatementNode(Id("undefined"))
-                ]), exceptionVariable: new IdentifierNode("error"))
+                new CatchClauseNode(new BlockNode(onFailure), exceptionVariable: new IdentifierNode("error"))
             ])
         ]), isAsync: true);
         return new AwaitExpressionNode(Call(decode));

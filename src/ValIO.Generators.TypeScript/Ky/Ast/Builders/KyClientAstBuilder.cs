@@ -37,6 +37,9 @@ public sealed class KyClientAstBuilder : AstBuilderBase
     /// <summary>Настроенный режим проверки UUID.</summary>
     private readonly string? _uuidFormat;
 
+    /// <summary>Enables per-call observation without modifying native request options.</summary>
+    private readonly bool _diagnostics;
+
 
     /// <summary>Creates a KyClientAstBuilder for one finalized IR document.</summary>
     /// <param name="documentContext">The shared immutable indexes of the finalized IR document.</param>
@@ -50,6 +53,7 @@ public sealed class KyClientAstBuilder : AstBuilderBase
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
         _validation = Validation.ClientValidationStrategyFactory.Create(options);
         _uuidFormat = options?.UuidFormat;
+        _diagnostics = options?.UsesTransportDiagnostics(TypeScriptOptionIds.Transport.Ky) == true;
 
         var typeBuilder = new TypeScriptAstBuilder(documentContext, namingConverter, options);
         _paramsBuilder = new TypeScriptParamsAstBuilder(documentContext, namingConverter, typeBuilder.BuildType);
@@ -104,6 +108,9 @@ public sealed class KyClientAstBuilder : AstBuilderBase
 
         // Runtime-импорты библиотеки (z / v / Type / Value) — зависят от генерируемых выражений.
         imports.AddRange(TypeScriptClientValidation.Imports(_validation, fileOrganization, operation));
+        if (_diagnostics)
+            imports.AddRange(TypeScriptCallDiagnostics.Imports(
+                TypeScriptResponseParsing.RelativeModule(fileOrganization, TypeScriptCallDiagnostics.ModulePath), stripObserver: true));
         imports.AddRange(_validation.RuntimeImports(
             ClientInlineConstructedTypes(operation),
             hasParams: operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0,
@@ -199,12 +206,15 @@ public sealed class KyClientAstBuilder : AstBuilderBase
             isRequired: false));
 
         parameters.Add(TypeScriptHttpClientInjection.Parameter(Simple("KyInstance")));
+        if (_diagnostics)
+            parameters.Add(TypeScriptNativeCall.CallOptions());
 
+        var body = BuildOperationFunctionBody(operation, hasResultType);
         return new FunctionDeclarationNode(
             name: new IdentifierNode(operation.MethodName),
             returnType: new GenericTypeNode(new IdentifierNode("Promise"), ImmutableList.Create(returnType)),
             parameters: parameters.ToImmutable(),
-            body: BuildOperationFunctionBody(operation, hasResultType),
+            body: _diagnostics ? TypeScriptCallDiagnostics.Guard(operation, TypeScriptOptionIds.Transport.Ky, body, "callOptions") : body,
             isAsync: true,
             documentation: BuildDocumentation(operation),
             isExported: true);
@@ -225,6 +235,9 @@ public sealed class KyClientAstBuilder : AstBuilderBase
             TypeScriptClientValidation.AddRequest(_validation, operation, _namingConverter.ToPascalCase(operation.MethodName), sources, statements);
         }
 
+        if (_diagnostics)
+            statements.Add(TypeScriptCallDiagnostics.Mark("serializing"));
+
         if (operation.RequestBody is { IsForm: true } requestBody && sources.BodySource != null)
         {
             sources.BodySource = TypeScriptFormBody.Build(requestBody, sources.BodySource, ModelsByName, EnumNames, statements);
@@ -234,7 +247,7 @@ public sealed class KyClientAstBuilder : AstBuilderBase
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("requestUrl"),
             type: null,
-            initializer: TypeScriptRequestPath.BuildUrl(operation, sources.RouteSource)));
+            initializer: TypeScriptQueryString.BuildNativeUrl(operation, sources, statements)));
         statements.Add(new BlankLineStatementNode());
 
         statements.Add(new VariableDeclarationStatementNode(
@@ -245,16 +258,10 @@ public sealed class KyClientAstBuilder : AstBuilderBase
 
         var kyCall = BuildKyCallExpression(operation);
 
+        TypeScriptNativeCall.Dispatch(statements, kyCall, hasResultType, _diagnostics, "status",
+            Member(Id("kyOptions"), "headers"), Member(Id("kyOptions"), "signal"));
         if (!hasResultType)
-        {
-            statements.Add(new ExpressionStatementNode(new AwaitExpressionNode(kyCall)));
             return new BlockNode(statements.ToImmutableList());
-        }
-
-        statements.Add(new VariableDeclarationStatementNode(
-            new IdentifierNode("response"),
-            type: null,
-            initializer: new AwaitExpressionNode(kyCall)));
 
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("responseData"),
@@ -265,6 +272,8 @@ public sealed class KyClientAstBuilder : AstBuilderBase
                     genericTypeArgument: new SimpleTypeNode(new IdentifierNode("unknown")))))));
         statements.Add(new BlankLineStatementNode());
 
+        if (_diagnostics)
+            TypeScriptNativeCall.Decoded(statements, Id("responseData"), _validation.IsEnabled);
         AddStatusResultBranches(operation, statements);
         statements.Add(BuildFallbackResult(operation));
 
@@ -334,7 +343,8 @@ public sealed class KyClientAstBuilder : AstBuilderBase
             }
         }
 
-        properties.Add(SpreadProperty(new BinaryExpressionNode(Id("options"), BinaryOperator.NullishCoalescing, EmptyObject())));
+        var nativeOptions = _diagnostics ? TypeScriptCallDiagnostics.StripObserver(Id("options")) : Id("options");
+        properties.Add(SpreadProperty(new BinaryExpressionNode(nativeOptions, BinaryOperator.NullishCoalescing, EmptyObject())));
 
         if (hasResultType)
             properties.Add(new PropertyAssignmentNode(new IdentifierNode("throwHttpErrors"), Bool(false)));
@@ -359,11 +369,8 @@ public sealed class KyClientAstBuilder : AstBuilderBase
             sources.QuerySourceMayBeUndefined,
             omitUndefinedValues: true);
 
-        // Ky's SearchParamsOption — это `string | object | URLSearchParams | Array<[string, ...]>`,
-        // но конкретный object‑тип допускает только примитивы. Массивные query‑параметры
-        // (например, `tags: string[]`) сериализуются ky в runtime через String(), поэтому
-        // приводим через `unknown` к Options["searchParams"] чтобы избежать жёсткой
-        // проверки пересечения.
+        // The URL builder already consumed queries needing repeated keys.
+        // Retain Ky's native option for ordinary scalar parameters.
         var unknownCast = new CastExpressionNode(
             new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true),
             literal,

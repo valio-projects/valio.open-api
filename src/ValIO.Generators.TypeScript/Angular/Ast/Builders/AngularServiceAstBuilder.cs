@@ -34,6 +34,13 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
     /// <summary>Whether generated methods adapt the HTTP observable to a promise.</summary>
     private readonly bool _promiseMode;
 
+    /// <summary>Identifies the selected Angular return style in call diagnostics.</summary>
+    /// <value>The canonical transport identifier.</value>
+    private string Transport => _promiseMode ? TypeScriptOptionIds.Transport.AngularPromise : TypeScriptOptionIds.Transport.AngularRxjs;
+
+    /// <summary>Enables per-invocation diagnostics for the selected Angular transport.</summary>
+    private readonly bool _diagnostics;
+
     /// <summary>The configured request and response validation strategy.</summary>
     private readonly IClientValidationStrategy _validation;
 
@@ -56,6 +63,7 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
         _promiseMode = promiseMode;
+        _diagnostics = options?.UsesTransportDiagnostics(Transport) == true;
         _validation = ClientValidationStrategyFactory.Create(options);
         _uuidFormat = options?.UuidFormat;
         var typeBuilder = new TypeScriptAstBuilder(documentContext, namingConverter, options);
@@ -159,10 +167,11 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
         var hasResultType = _resultsBuilder.HasResponsesWithBody(operation);
         var resultTypeName = _resultsBuilder.ResultTypeName(operation.MethodName);
 
-        // Return type: Observable<{Op}Result> when there is a body, otherwise Observable<void>.
-        var resultTypeNode = hasResultType
+        TypeNode resultTypeNode = hasResultType
             ? new SimpleTypeNode(new IdentifierNode(resultTypeName), isPrimitive: false)
             : new SimpleTypeNode(new IdentifierNode("void"), isPrimitive: true);
+        if (_diagnostics && !_promiseMode && (!hasResultType || !MapsResponse(operation)))
+            resultTypeNode = new NullableTypeNode(hasResultType ? SuccessBodyType(resultTypeNode) : resultTypeNode);
         var returnType = new GenericTypeNode(
             new IdentifierNode(_promiseMode ? "Promise" : "Observable"),
             ImmutableList.Create<TypeNode>(resultTypeNode));
@@ -183,6 +192,8 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             parameters.Add(new ParameterDeclarationNode(
                 new IdentifierNode("signal"), new SimpleTypeNode(new IdentifierNode("AbortSignal")), isRequired: false,
                 documentation: new CommentNode("Optional AbortSignal; abort unsubscribes the active HttpClient request.", CommentKind.JSDoc)));
+        if (_diagnostics)
+            parameters.Add(TypeScriptNativeCall.CallOptions());
 
         return new MethodDeclarationNode(
             name: new IdentifierNode(operation.MethodName),
@@ -192,6 +203,23 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             isAsync: false,
             accessModifier: AccessModifier.Public,
             documentation: BuildDocumentation(operation));
+    }
+
+    /// <summary>Identifies operations that map Angular responses into a result union.</summary>
+    /// <param name="operation">The operation to check for raw media.</param>
+    /// <returns>Whether the existing transport maps responses rather than forwarding the body.</returns>
+    private bool MapsResponse(IrOperation operation) =>
+        _promiseMode || _validation.DetailedValidation || TypeScriptNativePayload.IsRaw(operation);
+
+    /// <summary>Types a direct RxJS body using documented successes without the catch-all failure payload.</summary>
+    /// <param name="result">The operation's complete result union.</param>
+    /// <returns>The body type of the successful result variants.</returns>
+    private static TypeNode SuccessBodyType(TypeNode result)
+    {
+        var success = new TypeLiteralNode([new TypeLiteralMember("isSuccessful",
+            new SimpleTypeNode(new IdentifierNode("boolean"), isPrimitive: true, literalValue: true))]);
+        return new IndexedAccessTypeNode(new GenericTypeNode(new IdentifierNode("Extract"), [result, success]),
+            new SimpleTypeNode(new IdentifierNode("string"), literalValue: "body"));
     }
 
     /// <summary>Builds an Angular request with serialized form data and wire parameter names.</summary>
@@ -204,10 +232,13 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
         var statements = new List<StatementNode>();
         var sources = TypeScriptParameterSources.Create(operation);
 
-        var observe = _promiseMode || _validation.DetailedValidation || TypeScriptNativePayload.IsRaw(operation);
+        var observe = MapsResponse(operation);
         if (observe && _validation.IsEnabled)
             TypeScriptClientValidation.AddRequest(_validation, operation, _namingConverter.ToPascalCase(operation.MethodName),
                 sources, statements, appendBlankLine: false);
+
+        if (_diagnostics)
+            statements.Add(TypeScriptCallDiagnostics.Mark("serializing"));
 
         if (operation.RequestBody is { IsForm: true } requestBody && sources.BodySource != null)
         {
@@ -219,10 +250,10 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("url"),
             type: null,
-            initializer: TypeScriptRequestPath.BuildUrl(operation, sources.RouteSource)));
+            initializer: TypeScriptQueryString.BuildNativeUrl(operation, sources, statements)));
 
         // Build HttpParams + HttpHeaders only if relevant.
-        var hasOptionsObject = observe && hasResultType;
+        var hasOptionsObject = _diagnostics || (observe && hasResultType);
         var optionsProperties = new List<PropertyAssignmentNode>();
         if (hasOptionsObject)
             optionsProperties.Add(new PropertyAssignmentNode(new IdentifierNode("observe"), new LiteralExpressionNode("response", LiteralKind.String)));
@@ -243,21 +274,22 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             statements.Add(new VariableDeclarationStatementNode(
                 new IdentifierNode("queryParams"),
                 type: null,
-                initializer: BuildHttpParamsChain(operation, sources)));
+                initializer: BuildHttpParamsChain(operation, sources, statements)));
             optionsProperties.Add(new PropertyAssignmentNode(
                 new IdentifierNode("params"),
                 Id("queryParams")));
             hasOptionsObject = true;
         }
 
-        if ((operation.HeaderParameters.Count > 0 && sources.HeadersSource != null) ||
-            TypeScriptWireParameterObject.DefaultContentType(operation.RequestBody, includeJson: false) != null)
+        var hasHeaders = (operation.HeaderParameters.Count > 0 && sources.HeadersSource != null) ||
+            TypeScriptWireParameterObject.DefaultContentType(operation.RequestBody, includeJson: false) != null;
+        if (hasHeaders)
         {
             statements.Add(new BlankLineStatementNode());
             statements.Add(new VariableDeclarationStatementNode(
                 new IdentifierNode("headers"),
                 type: null,
-                initializer: BuildHttpHeadersChain(operation, sources)));
+                initializer: BuildHttpHeadersChain(operation, sources, statements)));
             optionsProperties.Add(new PropertyAssignmentNode(
                 new IdentifierNode("headers"),
                 Id("headers")));
@@ -276,6 +308,14 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
 
         // return this.http.{verb}<T>(url, body?, options?);
         var httpCall = BuildHttpCall(operation, sources, hasResultType, resultTypeName, optionsObject);
+        if (_diagnostics)
+        {
+            statements.Add(_promiseMode
+                ? TypeScriptCallDiagnostics.Mark("sending", Id(hasHeaders ? "headers" : "undefined"), Id("signal"))
+                : TypeScriptCallDiagnostics.Mark("sending", hasHeaders ? [Id("headers")] : []));
+            statements.Add(new ReturnStatementNode(httpCall));
+            return BuildDiagnosticBody(operation, new BlockNode(statements), hasResultType, resultTypeName);
+        }
         statements.Add(new ReturnStatementNode(_promiseMode || (observe && hasResultType)
             ? BuildResponseCall(operation, hasResultType, resultTypeName, httpCall)
             : httpCall));
@@ -324,6 +364,8 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
         var genericTypeArg = hasResultType
             ? (TypeNode)new SimpleTypeNode(new IdentifierNode(observeResponse ? "unknown" : resultTypeName), isPrimitive: observeResponse)
             : new SimpleTypeNode(new IdentifierNode("void"), isPrimitive: true);
+        if (_diagnostics && hasResultType && !MapsResponse(operation))
+            genericTypeArg = SuccessBodyType(genericTypeArg);
 
         return new CallExpressionNode(
             target: new MemberAccessExpressionNode(
@@ -349,13 +391,67 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             return new CallExpressionNode(Member(promise, "then"), ImmutableList.Create<ExpressionNode>(
                 new ArrowFunctionExpressionNode([], Id("undefined"))));
 
+        var callback = BuildResponseMapper(operation, hasResultType, resultTypeName);
+        return _promiseMode
+            ? new CallExpressionNode(Member(promise, "then"), ImmutableList.Create<ExpressionNode>(callback))
+            : new CallExpressionNode(Member(httpCall, "pipe"), [new CallExpressionNode(Id("map"), [callback])]);
+    }
+
+    /// <summary>Scopes diagnostics to a single subscription and captures synchronous and asynchronous failures.</summary>
+    /// <remarks>Subscribing to the abort source first prevents a pre-aborted promise from dispatching a request.</remarks>
+    /// <param name="operation">The operation whose diagnostic metadata is emitted.</param>
+    /// <param name="request">The deferred request preparation and HTTP invocation.</param>
+    /// <param name="hasResultType">Whether the operation has any documented response payloads.</param>
+    /// <param name="resultTypeName">The operation result union name.</param>
+    /// <returns>The generated observable or promise method body.</returns>
+    private BlockNode BuildDiagnosticBody(IrOperation operation, BlockNode request, bool hasResultType, string resultTypeName)
+    {
+        var start = TypeScriptCallDiagnostics.Start(operation, Transport, "callOptions");
+        var source = new CallExpressionNode(Id("defer"), [new ArrowFunctionExpressionNode([], request)]);
+        if (_promiseMode)
+            source = new CallExpressionNode(Id("race"), [BuildAbortObservable(diagnostics: true), source]);
+        var failure = new ArrowFunctionExpressionNode([new ParameterDeclarationNode(new IdentifierNode("cause"), type: null)],
+            new BlockNode([new ThrowStatementNode(new CallExpressionNode(Member(Id("valioCall"), "failure"), [Id("cause")]))]));
+        var response = new CallExpressionNode(Member(source, "pipe"), [
+            new CallExpressionNode(Id("map"), [BuildResponseMapper(operation, hasResultType, resultTypeName)]),
+            new CallExpressionNode(Id("catchError"), [failure])
+        ]);
+        if (_promiseMode)
+            return new BlockNode([start, new ReturnStatementNode(new CallExpressionNode(Id("firstValueFrom"), [response]))]);
+
+        var subscribe = new ArrowFunctionExpressionNode([], new BlockNode([start, new ReturnStatementNode(response)]));
+        return new BlockNode([new ReturnStatementNode(new CallExpressionNode(Id("defer"), [subscribe]))]);
+    }
+
+    /// <summary>Decodes a single response while preserving the original Angular result shape.</summary>
+    /// <param name="operation">The declared operation and supported media.</param>
+    /// <param name="hasResultType">Whether any response body is declared.</param>
+    /// <param name="resultTypeName">The generated result union name.</param>
+    /// <returns>The response projection for a promise continuation or RxJS map.</returns>
+    private ArrowFunctionExpressionNode BuildResponseMapper(IrOperation operation, bool hasResultType, string resultTypeName)
+    {
         var responseStatements = new List<StatementNode>();
         var status = Member(Id("response"), "status");
         var data = Member(Id("response"), "body");
+        var parameter = new ParameterDeclarationNode(new IdentifierNode("response"), type: null);
+        if (_diagnostics)
+        {
+            responseStatements.Add(TypeScriptCallDiagnostics.Mark("received", status, Member(Id("response"), "headers")));
+            if (!hasResultType || !MapsResponse(operation))
+            {
+                responseStatements.Add(TypeScriptCallDiagnostics.Mark("decoded", data));
+                responseStatements.Add(new ReturnStatementNode(_promiseMode ? Id("undefined") : data));
+                return new ArrowFunctionExpressionNode([parameter], new BlockNode(responseStatements));
+            }
+            responseStatements.Add(TypeScriptCallDiagnostics.Mark("reading"));
+        }
         var decoded = TypeScriptNativePayload.Read(operation, responseStatements, data, buffered: "body");
         if (TypeScriptNativePayload.IsRaw(operation))
             responseStatements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseData"), type: null,
                 initializer: new CastExpressionNode(new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true), decoded, useAsOperator: true)));
+        ExpressionNode payload = TypeScriptNativePayload.IsRaw(operation) ? Id("responseData") : data;
+        if (_diagnostics)
+            TypeScriptNativeCall.Decoded(responseStatements, payload, _validation.IsEnabled);
         foreach (var response in operation.Responses.Where(response => int.TryParse(response.StatusCode, out _)))
         {
             var statusCode = int.Parse(response.StatusCode);
@@ -365,7 +461,6 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
                 ? Id("undefined")
                 : TypeScriptResponseMedia.SelectBody(operation, response, variant =>
                 {
-                    ExpressionNode payload = TypeScriptNativePayload.IsRaw(operation) ? Id("responseData") : data;
                     if (_validation.IsEnabled && ValidationTypes.IsValidatable(variant.Type!))
                     {
                         var schemaName = ClientResponseSchemas.SchemaName(_namingConverter, operation, variant);
@@ -379,19 +474,17 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
                     new LiteralExpressionNode(statusCode, LiteralKind.Number), body, successful))))));
         }
         responseStatements.Add(new ReturnStatementNode(BuildResultObject(status, Member(Id("response"), "body"), successful: false)));
-        var callback = new ArrowFunctionExpressionNode(
-            [new ParameterDeclarationNode(new IdentifierNode("response"), type: null)],
+        return new ArrowFunctionExpressionNode(
+            [parameter],
             new BlockNode(responseStatements.ToImmutableList()),
             returnType: new SimpleTypeNode(new IdentifierNode(resultTypeName)));
-        return _promiseMode
-            ? new CallExpressionNode(Member(promise, "then"), ImmutableList.Create<ExpressionNode>(callback))
-            : new CallExpressionNode(Member(httpCall, "pipe"), [new CallExpressionNode(Id("map"), [callback])]);
     }
 
     /// <summary>Creates an abort-only observable whose teardown removes its listener after the HTTP request settles.</summary>
     /// <remarks>The abort source is subscribed first so a pre-aborted signal never subscribes the HTTP request.</remarks>
+    /// <param name="diagnostics">Whether pre-dispatch cancellation must be classified before a request exists.</param>
     /// <returns>An observable that errors with the signal reason and never emits a response value.</returns>
-    private static ExpressionNode BuildAbortObservable()
+    private static ExpressionNode BuildAbortObservable(bool diagnostics = false)
     {
         var abortReason = new BinaryExpressionNode(
             Member(Id("signal"), "reason", optional: true), BinaryOperator.NullishCoalescing,
@@ -399,14 +492,21 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
                 [new LiteralExpressionNode("The operation was aborted", LiteralKind.String), new LiteralExpressionNode("AbortError", LiteralKind.String)],
                 isNewExpression: true));
         var onAbort = new ArrowFunctionExpressionNode([], new CallExpressionNode(Member(Id("subscriber"), "error"), [abortReason]));
+        var preAborted = new List<StatementNode>();
+        if (diagnostics)
+        {
+            preAborted.Add(TypeScriptCallDiagnostics.Mark("setPhase", new ObjectLiteralExpressionNode([
+                new PropertyAssignmentNode(new IdentifierNode("stage"), new LiteralExpressionNode("transport", LiteralKind.String)),
+                new PropertyAssignmentNode(new IdentifierNode("code"), new LiteralExpressionNode("cancelled", LiteralKind.String))
+            ])));
+        }
+        preAborted.Add(new ExpressionStatementNode(new CallExpressionNode(Id("onAbort"))));
+        preAborted.Add(new ReturnStatementNode());
         var subscribe = new ArrowFunctionExpressionNode(
             [new ParameterDeclarationNode(new IdentifierNode("subscriber"), type: null)],
             new BlockNode([
                 new VariableDeclarationStatementNode(new IdentifierNode("onAbort"), type: null, initializer: onAbort),
-                new IfStatementNode(Member(Id("signal"), "aborted", optional: true), new BlockNode([
-                    new ExpressionStatementNode(new CallExpressionNode(Id("onAbort"))),
-                    new ReturnStatementNode(),
-                ])),
+                new IfStatementNode(Member(Id("signal"), "aborted", optional: true), new BlockNode(preAborted)),
                 new ExpressionStatementNode(new CallExpressionNode(Member(Id("signal"), "addEventListener", optional: true),
                     [new LiteralExpressionNode("abort", LiteralKind.String), Id("onAbort"),
                         new ObjectLiteralExpressionNode([new PropertyAssignmentNode(new IdentifierNode("once"), new LiteralExpressionNode(true, LiteralKind.Boolean))])])),
@@ -432,20 +532,21 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
     /// <summary>Builds immutable Angular query parameters preserving original wire keys.</summary>
     /// <param name="operation">The operation query declarations.</param>
     /// <param name="sources">The validated or raw query parameter source.</param>
+    /// <param name="statements">The operation scope receiving reusable immutable parameter prefixes.</param>
     /// <returns>The Angular HTTP parameter expression.</returns>
-    private ExpressionNode BuildHttpParamsChain(IrOperation operation, TypeScriptParameterSources sources)
+    private static ExpressionNode BuildHttpParamsChain(IrOperation operation, TypeScriptParameterSources sources, List<StatementNode> statements)
     {
-        // Start with `new HttpParams()` then chain `.set('a', String(params.query.a))`
-        // for each query parameter. Conditional sets for optional params via
-        // `someOptional !== undefined ? base.set(...) : base` — but to keep the
-        // chain readable we always coerce the value.
         ExpressionNode chain = new CallExpressionNode(
             new IdentifierExpressionNode(new IdentifierNode("HttpParams")),
             ImmutableList<ExpressionNode>.Empty,
             isNewExpression: true);
 
-        foreach (var parameter in operation.QueryParameters)
+        for (var index = 0; index < operation.QueryParameters.Count; index++)
         {
+            var parameter = operation.QueryParameters[index];
+            var optional = sources.QuerySourceMayBeUndefined || TypeScriptParameterModel.IsOptional(parameter);
+            if (optional && index > 0)
+                chain = BindPrefix(statements, $"queryParams{index}", chain);
             var access = TypeScriptRequestPath.BuildParameterAccess(sources.QuerySource!, parameter.Name, sources.QuerySourceMayBeUndefined);
             var coerced = new CallExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode("String")),
@@ -459,7 +560,7 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
                     new LiteralExpressionNode(parameter.OriginalName, LiteralKind.String),
                     coerced));
 
-            if (!parameter.IsRequired)
+            if (optional)
             {
                 // For optional params, skip `set` when the value is undefined so
                 // we don't send literal "undefined" strings on the wire.
@@ -483,8 +584,9 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
     /// <summary>Builds immutable Angular headers with original wire names and the request encoding default.</summary>
     /// <param name="operation">The operation whose header parameters and body encoding are serialized.</param>
     /// <param name="sources">The validated or raw operation parameter expressions.</param>
+    /// <param name="statements">The operation scope receiving reusable immutable header prefixes.</param>
     /// <returns>The expression constructing the Angular HTTP headers.</returns>
-    private ExpressionNode BuildHttpHeadersChain(IrOperation operation, TypeScriptParameterSources sources)
+    private static ExpressionNode BuildHttpHeadersChain(IrOperation operation, TypeScriptParameterSources sources, List<StatementNode> statements)
     {
         ExpressionNode chain = new CallExpressionNode(
             new IdentifierExpressionNode(new IdentifierNode("HttpHeaders")),
@@ -499,8 +601,12 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
                     new LiteralExpressionNode(contentType, LiteralKind.String)));
         }
 
-        foreach (var parameter in operation.HeaderParameters)
+        for (var index = 0; index < operation.HeaderParameters.Count; index++)
         {
+            var parameter = operation.HeaderParameters[index];
+            var optional = sources.HeadersSourceMayBeUndefined || TypeScriptParameterModel.IsOptional(parameter);
+            if (optional && index > 0)
+                chain = BindPrefix(statements, $"headers{index}", chain);
             var access = TypeScriptRequestPath.BuildParameterAccess(sources.HeadersSource!, parameter.Name, sources.HeadersSourceMayBeUndefined);
             var coerced = new CallExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode("String")),
@@ -514,7 +620,7 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
                     new LiteralExpressionNode(parameter.OriginalName, LiteralKind.String),
                     coerced));
 
-            if (!parameter.IsRequired)
+            if (optional)
             {
                 chain = new ConditionalExpressionNode(
                     new BinaryExpressionNode(
@@ -531,6 +637,17 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
         }
 
         return chain;
+    }
+
+    /// <summary>Shares the immutable prefix across both branches so optional fields produce linear output.</summary>
+    /// <param name="statements">The operation body receiving the immutable local.</param>
+    /// <param name="name">A group-specific name distinct from the final request option.</param>
+    /// <param name="prefix">The preceding chain of Angular setters.</param>
+    /// <returns>A local reference reusable by the serializer and omission branch.</returns>
+    private static ExpressionNode BindPrefix(List<StatementNode> statements, string name, ExpressionNode prefix)
+    {
+        statements.Add(new VariableDeclarationStatementNode(new IdentifierNode(name), initializer: prefix));
+        return Id(name);
     }
 
     /// <summary>Builds a member access expression.</summary>
@@ -563,7 +680,7 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
 
         // HttpClient + co. Only include HttpHeaders/HttpParams when used.
         var commonHttpItems = new List<IdentifierNode> { new("HttpClient") };
-        var anyQuery = client.Operations.Any(op => op.QueryParameters.Count > 0);
+        var anyQuery = client.Operations.Any(op => op.QueryParameters.Count > 0 && !TypeScriptQueryString.RequiresInlineQuery(op));
         var anyHeaders = client.Operations.Any(op => op.HeaderParameters.Count > 0 ||
             TypeScriptWireParameterObject.DefaultContentType(op.RequestBody, includeJson: false) != null);
         if (anyHeaders) commonHttpItems.Add(new IdentifierNode("HttpHeaders"));
@@ -602,9 +719,14 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             }
         }
 
-        var observed = client.Operations.Where(operation => _promiseMode || _validation.DetailedValidation ||
-            TypeScriptNativePayload.IsRaw(operation)).ToArray();
-        if (!_promiseMode && observed.Any(_resultsBuilder.HasResponsesWithBody))
+        var observed = client.Operations.Where(MapsResponse).ToArray();
+        if (_diagnostics)
+        {
+            var module = Path.GetRelativePath(fileOrganization?.ClientsPath ?? "api", TypeScriptCallDiagnostics.ModulePath).Replace('\\', '/');
+            imports.AddRange(TypeScriptCallDiagnostics.Imports(module.StartsWith('.') ? module : $"./{module}"));
+            imports.Add(new ImportNode([new IdentifierNode("defer"), new IdentifierNode("map"), new IdentifierNode("catchError")], "rxjs"));
+        }
+        else if (!_promiseMode && observed.Any(_resultsBuilder.HasResponsesWithBody))
             imports.Add(new ImportNode([new IdentifierNode("map")], "rxjs"));
         if (observed.Length > 0 && !_validation.IsEnabled)
         {

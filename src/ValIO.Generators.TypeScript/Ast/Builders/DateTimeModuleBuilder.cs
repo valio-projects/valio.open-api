@@ -24,7 +24,7 @@ internal sealed class DateTimeModuleBuilder
     /// <summary>The TypeScript type builder reserved for projected declarations.</summary>
     private readonly TypeScriptAstBuilder _types;
 
-    /// <summary>The Zod builder that inserts codecs at instant leaves.</summary>
+    /// <summary>The Zod builder that inserts codecs at selected time fields.</summary>
     private readonly ZodAstBuilder _schemas;
 
     /// <summary>Maps exported identifiers to extensionless SDK module paths, including forward references.</summary>
@@ -38,20 +38,36 @@ internal sealed class DateTimeModuleBuilder
     internal DateTimeModuleBuilder(GenerationContext context, INamingConverter naming, TypeScriptGenerationOptions options)
     {
         var document = context.DocumentContext;
-        _projection = new DateTimeProjection(document);
+        _projection = new DateTimeProjection(document, options.UsesDateTimeAdapter, options.UsesCalendarAdapter,
+            options.UsesDurationAdapter);
         _types = new TypeScriptAstBuilder(document, naming, options) { TimeProjection = _projection };
         // An exclusive union counts matches on the wire value before its selected arm decodes timestamps.
         var wireTypes = new TypeScriptAstBuilder(document, naming, options);
         _schemas = new ZodAstBuilder(document, naming, wireTypes.BuildType, uuidFormat: options.UuidFormat,
             exactJsonNumbers: options.ExactJsonNumbers, detailedValidation: options.DetailedValidation)
-            { TimeProjection = _projection };
+            { TimeProjection = _projection, AllowLocalTime = options.UsesCalendarAdapter };
         foreach (var (path, exports) in TypeScriptModuleFiles.Exports(context))
             foreach (var export in exports)
                 _modules.TryAdd(export.Name, path[..^3]);
 
-        Reserve(DateTimeProjection.Instant, "runtime/date-time-adapter");
-        Reserve(DateTimeProjection.InstantCodec, "runtime/date-time-codec");
-        Reserve(DateTimeProjection.WireCodec, "runtime/date-time-codec");
+        Reserve(DateTimeProjection.WireCodec, "runtime/wire-codec");
+        if (options.UsesDateTimeAdapter)
+        {
+            Reserve(DateTimeProjection.Instant, "runtime/date-time-adapter");
+            Reserve(DateTimeProjection.InstantCodec, "runtime/date-time-codec");
+        }
+        if (options.UsesCalendarAdapter)
+        {
+            Reserve(DateTimeProjection.Date, "runtime/calendar-adapter");
+            Reserve(DateTimeProjection.Time, "runtime/calendar-adapter");
+            Reserve(DateTimeProjection.DateCodec, "runtime/calendar-adapter");
+            Reserve(DateTimeProjection.TimeCodec, "runtime/calendar-adapter");
+        }
+        if (options.UsesDurationAdapter)
+        {
+            Reserve(DateTimeProjection.Duration, "runtime/duration-adapter");
+            Reserve(DateTimeProjection.DurationCodec, "runtime/duration-adapter");
+        }
         var files = context.Configuration.FileOrganization;
         var root = files.ModelsPath ?? "models";
         foreach (var model in document.ModelsInDependencyOrder.Where(HasCompanion))
@@ -63,13 +79,13 @@ internal sealed class DateTimeModuleBuilder
         }
     }
 
-    /// <summary>Checks whether the model contains an instant directly or through any nested value.</summary>
+    /// <summary>Checks whether a model or a nested value uses any selected time format.</summary>
     /// <param name="model">The wire model.</param>
     /// <returns>True when a companion must be emitted.</returns>
     internal bool HasCompanion(IrModel model) => _projection.Contains(model.Name);
 
     /// <summary>Locates the module where the decoded declaration and its codec are exported together.</summary>
-    /// <param name="model">A model with an instant projection.</param>
+    /// <param name="model">A model with a time projection.</param>
     /// <returns>The extensionless module path relative to the SDK root.</returns>
     internal string Module(IrModel model) => _modules[DateTimeProjection.View(model.Name)];
 
@@ -83,7 +99,7 @@ internal sealed class DateTimeModuleBuilder
         var type = new GenericTypeNode(new("ZodType"), [new SimpleTypeNode(view.Name), new SimpleTypeNode(new(model.Name))]);
         var codec = new VariableDeclarationNode(new(DateTimeProjection.Codec(model.Name)), type: type, initializer: schema,
             isExported: true, documentation: new CommentNode(
-                $"Decodes {model.Name} instants. Use z.encode to restore the wire contract.", CommentKind.JSDoc));
+                $"Decodes {model.Name} time fields. Use z.encode to restore the wire contract.", CommentKind.JSDoc));
         var path = Module(model);
         var header = TypeScriptDoc.FileHeader(Path.GetFileName(path) + ".ts", Path.GetDirectoryName(path)!.Replace('\\', '/'),
             $"Time-aware model and bidirectional Zod codec for {model.Name}.");
@@ -97,7 +113,7 @@ internal sealed class DateTimeModuleBuilder
     private void Reserve(string symbol, string path)
     {
         if (!_modules.TryAdd(symbol, path))
-            throw new InvalidOperationException($"dateTimeAdapter symbol '{symbol}' conflicts with '{_modules[symbol]}'.");
+            throw new InvalidOperationException($"Time adapter symbol '{symbol}' conflicts with '{_modules[symbol]}'.");
     }
 
     /// <summary>Imports only symbols used in the rendered tree, excluding inherited members and local recursive names.</summary>

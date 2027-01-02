@@ -21,11 +21,12 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         new("nextjs",           "Next.js fetch",        "ts.transports.nextjs.desc"),
     ];
 
+    /// <summary>Representations supported by the enum builder, shared by the editor and the profile validator.</summary>
     private static readonly OptionChoice[] EnumFormatChoices =
     [
-        new("union",       "String union",   "ts.enumFormat.union.desc"),
-        new("enum",        "TS enum",        "ts.enumFormat.enum.desc"),
-        new("constObject", "const object",   "ts.enumFormat.constObject.desc"),
+        new(TypeScriptOptionIds.EnumFormat.Union, "Literal union",   "ts.enumFormat.union.desc"),
+        new(TypeScriptOptionIds.EnumFormat.Native, "TS enum",        "ts.enumFormat.enum.desc"),
+        new(TypeScriptOptionIds.EnumFormat.ConstantObject, "const object",   "ts.enumFormat.constObject.desc"),
     ];
 
     private static readonly OptionChoice[] ValidationChoices =
@@ -42,6 +43,22 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         new(TypeScriptOptionIds.DateTimeAdapter.None, "String contracts only"),
         new(TypeScriptOptionIds.DateTimeAdapter.Dayjs, "Day.js"),
         new(TypeScriptOptionIds.DateTimeAdapter.Date, "JavaScript Date"),
+        new(TypeScriptOptionIds.DateTimeAdapter.Luxon, "Luxon DateTime"),
+        new(TypeScriptOptionIds.DateTimeAdapter.Temporal, "Temporal.Instant"),
+    ];
+
+    /// <summary>Calendar-only providers exposed to CLI and graphical configuration tools.</summary>
+    private static readonly OptionChoice[] CalendarAdapterChoices =
+    [
+        new(TypeScriptOptionIds.CalendarAdapter.None, "String contracts only"),
+        new(TypeScriptOptionIds.CalendarAdapter.Temporal, "Temporal.PlainDate and Temporal.PlainTime"),
+    ];
+
+    /// <summary>Duration providers selectable independently of timestamps and wall-clock readings.</summary>
+    private static readonly OptionChoice[] DurationAdapterChoices =
+    [
+        new(TypeScriptOptionIds.DurationAdapter.None, "String contracts only"),
+        new(TypeScriptOptionIds.DurationAdapter.Temporal, "Temporal.Duration"),
     ];
 
     private static readonly OptionChoice[] QueryWrapperChoices =
@@ -114,52 +131,46 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
 
         opts.DetailedValidation = ReadBoolean(rawOptions, "detailedValidation", errorList);
         opts.AxiosDiagnostics = ReadBoolean(rawOptions, "axiosDiagnostics", errorList);
+        opts.TransportDiagnostics = ReadBoolean(rawOptions, "transportDiagnostics", errorList);
+        opts.TransportOpenTelemetry = ReadBoolean(rawOptions, "transportOpenTelemetry", errorList);
+        opts.SignalRDiagnostics = ReadBoolean(rawOptions, "signalRDiagnostics", errorList);
+        opts.SignalRValidation = ReadBoolean(rawOptions, "signalRValidation", errorList);
+        opts.SignalROpenTelemetry = ReadBoolean(rawOptions, "signalROpenTelemetry", errorList);
+        opts.SignalRFrameworks = TypeScriptSignalRFrameworks.Parse(rawOptions, errorList);
         opts.ThrowOnResponseParseError = ReadBoolean(rawOptions, "throwOnResponseParseError", errorList);
         opts.EmitResponseParseErrorHook = ReadBoolean(rawOptions, "emitResponseParseErrorHook", errorList);
 
         if (rawOptions.TryGetValue("transports", out var transports))
+            opts.Transports = ReadTransports(transports, errorList);
+
+        if (rawOptions.TryGetValue("enumFormat", out var enumFmt))
         {
-            if (transports.ValueKind == JsonValueKind.Array)
-                opts.Transports =
-                [
-                    .. transports.EnumerateArray()
-                        .Select(t => NormalizeTransport(t.GetString(), errorList))
-                        .Where(t => t != null)
-                        .Cast<string>()
-                ];
-            else if (transports.ValueKind == JsonValueKind.String)
-            {
-                var transport = NormalizeTransport(transports.GetString(), errorList);
-                opts.Transports = transport != null ? [transport] : [];
-            }
+            if (enumFmt.ValueKind == JsonValueKind.String)
+                opts.EnumFormat = enumFmt.GetString()!;
             else
-            {
-                errorList.Add("Option 'transports' must be a string or array of strings");
-            }
+                errorList.Add("Option 'enumFormat' must be a string");
         }
 
-        if (rawOptions.TryGetValue("enumFormat", out var enumFmt) && enumFmt.ValueKind == JsonValueKind.String)
-            opts.EnumFormat = enumFmt.GetString() ?? "union";
-
-        if (rawOptions.TryGetValue("dateTimeAdapter", out var dateTimeAdapter))
-        {
-            if (dateTimeAdapter.ValueKind == JsonValueKind.String)
-                opts.DateTimeAdapter = dateTimeAdapter.GetString()!.Trim().ToLowerInvariant();
-            else
-                errorList.Add("Option 'dateTimeAdapter' must be a string");
-        }
+        opts.DateTimeAdapter = ReadProvider(rawOptions, "dateTimeAdapter", opts.DateTimeAdapter, errorList);
+        opts.CalendarAdapter = ReadProvider(rawOptions, "calendarAdapter", opts.CalendarAdapter, errorList);
+        opts.DurationAdapter = ReadProvider(rawOptions, "durationAdapter", opts.DurationAdapter, errorList);
 
         if (rawOptions.TryGetValue("validation", out var validation))
         {
             var validationName = validation.ValueKind == JsonValueKind.String ? validation.GetString() : null;
             // Only an omitted validation option can select the adapter's default library.
-            opts.ValidationLibrary = opts.UsesDateTimeAdapter
+            opts.ValidationLibrary = opts.UsesTimeProjection || opts.SignalRValidation
                 ? validationName?.Trim().ToLowerInvariant() ?? string.Empty
                 : NormalizeValidation(validationName, errorList);
         }
 
-        if (rawOptions.TryGetValue("queryWrapper", out var qw) && qw.ValueKind == JsonValueKind.String)
-            opts.QueryWrapper = NormalizeQueryWrapper(qw.GetString(), errorList);
+        if (rawOptions.TryGetValue("queryWrapper", out var qw))
+        {
+            if (qw.ValueKind == JsonValueKind.String)
+                opts.QueryWrapper = NormalizeQueryWrapper(qw.GetString(), errorList);
+            else if (qw.ValueKind != JsonValueKind.Null)
+                errorList.Add("Option 'queryWrapper' must be a string or null");
+        }
 
         // Which client transport the query hooks wrap (ky/axios/fetch). Accept "queryTransport" (primary) and
         // "hookTransport" (alias). Left null → resolved from the selected transports at generation time.
@@ -227,8 +238,60 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
 
         errorList.AddRange(ValidateExactJsonNumbers(opts));
         errorList.AddRange(ValidateDateTimeAdapter(opts));
+        ValidateSignalRValidation(opts, errorList);
+        ValidateEnumFormat(opts, errorList);
         errors = errorList.AsReadOnly();
         return opts;
+    }
+
+    /// <summary>Validates individual transport entries and collapses aliases before creating output modules.</summary>
+    /// <param name="value">One name or an ordered list of names supplied by a project.</param>
+    /// <param name="errors">Collects errors without losing other valid transports in the same profile.</param>
+    /// <returns>Distinct canonical transports preserving the first selection used by query hooks.</returns>
+    private static List<string> ReadTransports(JsonElement value, List<string> errors)
+    {
+        if (value.ValueKind is not (JsonValueKind.String or JsonValueKind.Array))
+        {
+            errors.Add("Option 'transports' must be a string or array of strings");
+            return [];
+        }
+
+        var entries = value.ValueKind == JsonValueKind.Array ? value.EnumerateArray().ToArray() : [value];
+        if (entries.Length == 0)
+            errors.Add("At least one transport must be specified");
+        var transports = new List<string>();
+        for (var index = 0; index < entries.Length; index++)
+        {
+            var item = entries[index];
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                errors.Add($"Option 'transports' at index {index} must be a string");
+                continue;
+            }
+
+            var canonical = NormalizeTransport(item.GetString(), errors);
+            if (canonical is null)
+                continue;
+            if (!transports.Contains(canonical, StringComparer.Ordinal))
+                transports.Add(canonical);
+        }
+        return transports;
+    }
+
+    /// <summary>Normalizes an explicit adapter name and reports a configuration error for other JSON kinds.</summary>
+    /// <param name="options">Profile settings as supplied by the caller.</param>
+    /// <param name="name">Name shown to the user on type mismatch.</param>
+    /// <param name="fallback">The provider selected when the option is absent.</param>
+    /// <param name="errors">Collects invalid settings before entering code generation.</param>
+    /// <returns>The requested name or the profile default when no valid string was supplied.</returns>
+    private static string ReadProvider(Dictionary<string, JsonElement> options, string name, string fallback, List<string> errors)
+    {
+        if (!options.TryGetValue(name, out var value))
+            return fallback;
+        if (value.ValueKind == JsonValueKind.String)
+            return value.GetString()!.Trim().ToLowerInvariant();
+        errors.Add($"Option '{name}' must be a string");
+        return fallback;
     }
 
     /// <summary>Reads an opt-in Boolean and records invalid configuration values.</summary>
@@ -252,10 +315,36 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         if (options is not TypeScriptGenerationOptions opts) return ["Invalid options type"];
         var errors = new List<string>();
         if (opts.Transports.Count == 0) errors.Add("At least one transport must be specified");
+        foreach (var name in opts.SignalRFrameworks)
+        {
+            if (!TypeScriptSignalRFrameworks.Bindings.ContainsKey(name))
+                errors.Add($"Unsupported 'signalRFrameworks' entry '{name}'.");
+        }
         errors.AddRange(ValidateExactJsonNumbers(opts));
         errors.AddRange(ValidateDateTimeAdapter(opts));
+        ValidateSignalRValidation(opts, errors);
+        ValidateEnumFormat(opts, errors);
         errors.AddRange(TypeScriptQueryPolicy.ShapeErrors(opts));
         return errors.AsReadOnly();
+    }
+
+    /// <summary>Rejects an unsupported enum representation before writing any generated model.</summary>
+    /// <param name="options">The canonical enum profile.</param>
+    /// <param name="errors">The profile validation issues in discovery order.</param>
+    private static void ValidateEnumFormat(TypeScriptGenerationOptions options, List<string> errors)
+    {
+        if (!EnumFormatChoices.Any(choice => choice.Id == options.EnumFormat))
+            errors.Add($"Unknown enumFormat: '{options.EnumFormat}'. Must be one of: {string.Join(", ", EnumFormatChoices.Select(choice => choice.Id))}.");
+    }
+
+    /// <summary>Rejects profiles that would emit SignalR checks without a compatible schema library.</summary>
+    /// <param name="options">The resolved typed options, including the default validator when omitted.</param>
+    /// <param name="errors">The shared collection for independent configuration issues.</param>
+    private static void ValidateSignalRValidation(TypeScriptGenerationOptions options, List<string> errors)
+    {
+        if (options.SignalRValidation &&
+            options.ValidationLibrary is not (TypeScriptOptionIds.Validation.Zod3 or TypeScriptOptionIds.Validation.Zod4))
+            errors.Add("Option 'signalRValidation' requires Zod 3 or Zod 4.");
     }
 
     /// <summary>Checks that the configured adapter and schema library support date-time codecs.</summary>
@@ -263,11 +352,25 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
     /// <returns>Diagnostics for unknown adapters or an incompatible schema library.</returns>
     private static IEnumerable<string> ValidateDateTimeAdapter(TypeScriptGenerationOptions options)
     {
-        if (options.DateTimeAdapter != TypeScriptOptionIds.DateTimeAdapter.None && !options.UsesDateTimeAdapter)
-            yield return $"Unknown dateTimeAdapter: '{options.DateTimeAdapter}'. Must be one of: none, dayjs, date.";
-
-        if (options.UsesDateTimeAdapter && options.ValidationLibrary != TypeScriptOptionIds.Validation.Zod4)
-            yield return "Option 'dateTimeAdapter' requires 'validation' to be 'zod4' (Zod 4.1 or later)";
+        var providers = new (string Name, string Value, OptionChoice[] Choices)[]
+        {
+            ("dateTimeAdapter", options.DateTimeAdapter, DateTimeAdapterChoices),
+            ("calendarAdapter", options.CalendarAdapter, CalendarAdapterChoices),
+            ("durationAdapter", options.DurationAdapter, DurationAdapterChoices),
+        };
+        foreach (var (name, value, choices) in providers)
+        {
+            if (value == TypeScriptOptionIds.DateTimeAdapter.None)
+                continue;
+            if (!choices.Any(choice => choice.Id == value))
+            {
+                var valid = string.Join(", ", choices.Select(choice => choice.Id));
+                yield return $"Unknown {name}: '{value}'. Must be one of: {valid}.";
+                continue;
+            }
+            if (options.ValidationLibrary != TypeScriptOptionIds.Validation.Zod4)
+                yield return $"Option '{name}' requires 'validation' to be 'zod4' (Zod 4.1 or later)";
+        }
     }
 
     /// <summary>Checks that every selected consumer can use lossless JSON.</summary>
@@ -299,6 +402,18 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
         new(Name: "includeResponseHeaders", Description: "Expose received headers on typed Axios, Fetch, and Next.js results using lowercase names.",
             DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
         new(Name: "detailedValidation", Description: "Report safe request and response validation issues. Defaults to Zod 4 when validation is unspecified.",
+            DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
+        new(Name: "signalRDiagnostics", Description: "Generate typed connection lifecycle events, protocol hooks and snapshots for declared hubs.",
+            DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
+        new(Name: "signalRValidation", Description: "Check hub method parameters, results and events with Zod 3 or 4. Defaults to Zod 4 and enables signalRDiagnostics.",
+            DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
+        new(Name: "signalROpenTelemetry", Description: "Include OpenTelemetry traces and metrics for SignalR. Implies signalRDiagnostics.",
+            DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
+        new(Name: "signalRFrameworks", Description: "Generate React, Vue, Angular, Solid and Svelte bindings for SignalR state. Implies signalRDiagnostics.",
+            DefaultValue: null, IsRequired: false, Kind: OptionKind.EnumMulti, Choices: TypeScriptSignalRFrameworks.Choices, Group: "Clients"),
+        new(Name: "transportOpenTelemetry", Description: "Generate an optional OpenTelemetry bridge for all selected HTTP clients. Enables HTTP diagnostics.",
+            DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
+        new(Name: "transportDiagnostics", Description: "Generate stage-specific diagnostics and safe correlation identifiers for all selected HTTP clients.",
             DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
         new(Name: "axiosDiagnostics", Description: "Expose typed Axios call stages, safe correlation metadata and exceptions with original causes.",
             DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool, Group: "Clients"),
@@ -338,11 +453,29 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
 
         new(
             Name:           "dateTimeAdapter",
-            Description:    "Generate date-time adapter schemas for Day.js or JavaScript Date alongside string-based HTTP contracts. Requires Zod 4.1 or later. Select zod4 or omit validation.",
+            Description:    "Generate date-time adapter schemas for Day.js, JavaScript Date, Luxon or Temporal.Instant alongside string-based HTTP contracts. Requires Zod 4.1 or later. Select zod4 or omit validation.",
             DefaultValue:   TypeScriptOptionIds.DateTimeAdapter.None,
             IsRequired:     false,
             Kind:           OptionKind.EnumSingle,
             Choices:        DateTimeAdapterChoices,
+            Group:          "Validation"),
+
+        new(
+            Name:           "calendarAdapter",
+            Description:    "Decode date and time fields as Temporal.PlainDate and Temporal.PlainTime. Requires Zod 4.1 or later and @js-temporal/polyfill.",
+            DefaultValue:   TypeScriptOptionIds.CalendarAdapter.None,
+            IsRequired:     false,
+            Kind:           OptionKind.EnumSingle,
+            Choices:        CalendarAdapterChoices,
+            Group:          "Validation"),
+
+        new(
+            Name:           "durationAdapter",
+            Description:    "Decode ISO 8601 durations as Temporal.Duration. Requires Zod 4.1 or later and @js-temporal/polyfill.",
+            DefaultValue:   TypeScriptOptionIds.DurationAdapter.None,
+            IsRequired:     false,
+            Kind:           OptionKind.EnumSingle,
+            Choices:        DurationAdapterChoices,
             Group:          "Validation"),
 
         new(
@@ -408,6 +541,10 @@ public sealed class TypeScriptOptionsDescriptor : IGeneratorOptionsDescriptor
             Group:          "Clients"),
     ];
 
+    /// <summary>Resolves published transport aliases to a stable per-client identifier.</summary>
+    /// <param name="value">Transport name from the selected profile.</param>
+    /// <param name="errors">Receives a diagnostic for an empty or unsupported value.</param>
+    /// <returns>The canonical transport name or null on invalid input.</returns>
     private static string? NormalizeTransport(string? value, List<string> errors)
     {
         if (string.IsNullOrWhiteSpace(value))

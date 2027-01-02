@@ -100,6 +100,19 @@ internal static class ConstraintPredicates
         if (!TypeScriptIdentifierUsage.References(file, Runtime))
             return file;
 
+        EmitRuntime(context);
+        var relative = Path.GetRelativePath(Path.GetDirectoryName(path)!, Module).Replace('\\', '/');
+        if (!relative.StartsWith('.'))
+            relative = "./" + relative;
+        var imports = file.Imports.Append(new ImportNode([new(Runtime)], relative, ImportKind.Namespace));
+        return new SourceFileNode(imports.ToList(), file.Exports, file.Declarations, file.Metadata, file.FileDocumentation);
+    }
+
+    /// <summary>Provides the shared predicates once for generated validators and standalone runtime adapters.</summary>
+    /// <param name="context">The active generation that owns the module registry.</param>
+    /// <exception cref="InvalidOperationException">The runtime resource is missing from the package.</exception>
+    internal static void EmitRuntime(GenerationContext context)
+    {
         if (context.StepData.TryAdd("typescript-constraint-runtime", true))
         {
             using var resource = typeof(ConstraintPredicates).Assembly.GetManifestResourceStream("ValIO.TypeScript.constraints.ts")
@@ -108,11 +121,5 @@ internal static class ConstraintPredicates
             // These utility names are private to the validators and can overlap user-defined operations.
             context.GeneratedFiles.Add(new GeneratedFile(Module + ".ts", reader.ReadToEnd()));
         }
-
-        var relative = Path.GetRelativePath(Path.GetDirectoryName(path)!, Module).Replace('\\', '/');
-        if (!relative.StartsWith('.'))
-            relative = "./" + relative;
-        var imports = file.Imports.Append(new ImportNode([new(Runtime)], relative, ImportKind.Namespace));
-        return new SourceFileNode(imports.ToList(), file.Exports, file.Declarations, file.Metadata, file.FileDocumentation);
     }
 }

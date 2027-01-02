@@ -21,7 +21,8 @@ internal static class ClientValidationStrategyFactory
                 new ZodValidationStrategy(new ZodSchemaExpressionBuilder(options.UuidFormat, detailedValidation: options.DetailedValidation), "zod")
                     { DetailedValidation = options.DetailedValidation },
             TypeScriptOptionIds.Validation.Zod4 =>
-                new ZodValidationStrategy(new ZodSchemaExpressionBuilder(options.UuidFormat, options.ExactJsonNumbers, options.DetailedValidation),
+                new ZodValidationStrategy(new ZodSchemaExpressionBuilder(options.UuidFormat, options.ExactJsonNumbers,
+                        options.DetailedValidation, allowLocalTime: options.UsesCalendarAdapter),
                     "zod/v4", options.ExactJsonNumbers) { DetailedValidation = options.DetailedValidation },
             TypeScriptOptionIds.Validation.Valibot =>
                 new ValibotValidationStrategy(new ValibotAstBuilder(options.UuidFormat)) { DetailedValidation = options.DetailedValidation },

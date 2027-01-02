@@ -16,7 +16,7 @@ namespace ValIO.Generators.TypeScript.Ast.Builders;
 /// transport client builder (fetch/nextjs/ky/got/ofetch/undici/angular/axios). The output is a plain string
 /// literal when the path has no parameters, or a template literal whose substituted values use
 /// <c>encodeURIComponent(String(params.route.id))</c> to preserve one path segment.
-/// otherwise. Placeholder matching uses <see cref="IrParameter.OriginalName"/> because sanitizing characters such
+/// Placeholder matching uses <see cref="IrParameter.OriginalName"/> because sanitizing characters such
 /// as dots or hyphens changes the TypeScript member name, while the path template remains an OpenAPI wire value.
 /// Matching prefers exact OpenAPI parameter identity and replaces repeated occurrences. A unique case-insensitive
 /// match supports documents whose path token casing differs from the parameter declaration; ambiguous matches

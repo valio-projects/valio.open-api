@@ -19,6 +19,30 @@ public static class TypeScriptOptionIds
         public const string Nextjs = "nextjs";
     }
 
+    /// <summary>Identifies the representation used for the declared wire enum values.</summary>
+    public static class EnumFormat
+    {
+        /// <summary>A union of the exact string or numeric literals.</summary>
+        public const string Union = "union";
+
+        /// <summary>A native TypeScript enum with explicit wire values.</summary>
+        public const string Native = "enum";
+
+        /// <summary>A constant object and a same-named type-only union.</summary>
+        public const string ConstantObject = "constObject";
+
+        /// <summary>Canonicalizes typed and JSON options without silently replacing unsupported alternatives.</summary>
+        /// <param name="value">Input supplied by the consuming application or editor.</param>
+        /// <returns>The canonical representation name or the supplied name for an actionable validation error.</returns>
+        public static string Normalize(string value) => value.Trim().ToLowerInvariant() switch
+        {
+            "union" => Union,
+            "enum" => Native,
+            "constobject" => ConstantObject,
+            _ => value
+        };
+    }
+
     public static class Validation
     {
         public const string Zod3 = "zod3";
@@ -38,8 +62,35 @@ public static class TypeScriptOptionIds
 
         /// <summary>Generates adapter schemas that decode date-time strings to JavaScript Date values.</summary>
         public const string Date = "date";
+
+        /// <summary>Decodes RFC 3339 timestamps to UTC Luxon DateTime instances.</summary>
+        public const string Luxon = "luxon";
+
+        /// <summary>Decodes instants with nanosecond precision using the Temporal polyfill.</summary>
+        public const string Temporal = "temporal";
     }
 
+    /// <summary>Calendar adapters never infer a time zone for a local date or wall-clock time.</summary>
+    public static class CalendarAdapter
+    {
+        /// <summary>Leaves OpenAPI date and time values as strings.</summary>
+        public const string None = "none";
+
+        /// <summary>Generates Temporal.PlainDate and Temporal.PlainTime codecs.</summary>
+        public const string Temporal = "temporal";
+    }
+
+    /// <summary>Providers for durations, which have neither an epoch nor an implicit time zone.</summary>
+    public static class DurationAdapter
+    {
+        /// <summary>Retains the ISO 8601 duration on the wire and in every generated model.</summary>
+        public const string None = "none";
+
+        /// <summary>Projects a duration into its calendar and time components without normalizing months to days.</summary>
+        public const string Temporal = "temporal";
+    }
+
+    /// <summary>Supported generated query libraries for TypeScript.</summary>
     public static class QueryWrapper
     {
         public const string TanStackReact = "tanstack-react";

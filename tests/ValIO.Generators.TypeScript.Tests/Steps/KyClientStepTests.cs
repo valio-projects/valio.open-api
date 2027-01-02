@@ -78,18 +78,18 @@ public class KyClientStepTests
         deletePet.Content.Should().Contain("Options[\"headers\"]");
     }
 
+    /// <summary>Ensures Ky receives exploded form arrays through the encoded request URL.</summary>
+    /// <returns>The asynchronous source contract assertions.</returns>
     [Test]
-    public async Task KyClient_ArrayQueryParams_CastToOptionsSearchParams()
+    public async Task KyClient_ArrayQueryParams_PreserveRepeatedWireKeys()
     {
         var doc = await OpenApiFixture.LoadAsync("Examples/petstore.json");
         var ctx = await _harness.RunAsync(doc, new TypeScriptGenerationOptions { Transports = ["ky"] });
 
-        // findPetsByTags accepts tags as a string[]. Ky's SearchParamsObject
-        // only accepts scalar values, so the searchParams literal is cast
-        // through unknown to Options["searchParams"].
         var findByTags = ctx.GeneratedFiles.First(f =>
             f.RelativePath.EndsWith("findPetsByTags.ky.ts", StringComparison.Ordinal));
-        findByTags.Content.Should().Contain("Options[\"searchParams\"]");
+        findByTags.Content.Should().Contain("new URLSearchParams()").And.Contain("query.append(")
+            .And.Contain("\"tags\"").And.NotContain("searchParams:");
     }
 
     [Test]

@@ -449,9 +449,14 @@ public class TypeScriptAstRenderer : TypeScriptAstVisitorBase<string>, ITypeScri
         return $"{asyncKw}({parameters}){returnType} => {block}";
     }
 
+    /// <summary>Escapes literal URL and cache key fragments while keeping AST substitutions executable.</summary>
+    /// <param name="node">The literal text and generated expressions in template order.</param>
+    /// <returns>A TypeScript template with interpolation restricted to expression nodes.</returns>
     public override string VisitTemplateLiteralExpression(TemplateLiteralExpressionNode node)
     {
-        var parts = string.Join("", node.Parts.Select(p => p.IsExpression ? $"${{{Visit(p.Expression!)}}}" : p.Text));
+        var parts = string.Concat(node.Parts.Select(part => part.IsExpression
+            ? $"${{{Visit(part.Expression!)}}}"
+            : CodeEscapeHelper.EscapeTypeScriptString(part.Text).Replace("${", "\\${", StringComparison.Ordinal)));
         return $"`{parts}`";
     }
 

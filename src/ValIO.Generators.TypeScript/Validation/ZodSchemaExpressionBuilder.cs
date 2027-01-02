@@ -16,14 +16,14 @@ using static ValIO.Generators.TypeScript.Validation.ValidationAst;
 namespace ValIO.Generators.TypeScript.Validation;
 
 /// <summary>
-/// Строит выражение Zod-схемы (<see cref="ExpressionNode"/>) из <see cref="IrType"/>:
-/// ссылки на модель → <c>{Model}Schema</c>, union → <c>z.union([...])</c>, array → <c>z.array(...)</c> и т.д.
-/// Член-схемы ссылаются по имени <c>{Model}Schema</c> и импортируются отдельно.
+/// Builds Zod schema expressions from IR types and refers to imported model validators by name.
 /// </summary>
 /// <param name="uuidFormat">The UUID validation mode, or the default when absent.</param>
 /// <param name="exactJsonNumbers">Whether schemas receive tokens from the lossless JSON codec.</param>
 /// <param name="detailedValidation">Whether to require real JSON values in untyped parameter and record positions.</param>
-internal sealed class ZodSchemaExpressionBuilder(string? uuidFormat = null, bool exactJsonNumbers = false, bool detailedValidation = false)
+/// <param name="allowLocalTime">Whether the calendar profile accepts local times in request and response schemas.</param>
+internal sealed class ZodSchemaExpressionBuilder(string? uuidFormat = null, bool exactJsonNumbers = false,
+    bool detailedValidation = false, bool allowLocalTime = false)
 {
     /// <summary>The configured UUID validation mode shared by parameter and response schemas.</summary>
     private readonly string _uuidFormat = TypeScriptOptionIds.UuidFormat.Resolve(uuidFormat);
@@ -157,7 +157,7 @@ internal sealed class ZodSchemaExpressionBuilder(string? uuidFormat = null, bool
             IrPrimitiveKind.Any => detailedValidation ? ZodJsonValue.Schema() : Call(Member(Id("z"), "unknown")),
             _ => ZodExpressionBuilder.BuildPrimitiveExpression(primitive.PrimitiveKind, useBigInt: false,
                 constraints, constraintsRef, _uuidFormat, coerceNumbers: coerce,
-                exactJsonType: exactJsonNumbers ? primitive : null, format: primitive.Format).Expression
+                exactJsonType: exactJsonNumbers ? primitive : null, format: primitive.Format, allowLocalTime: allowLocalTime).Expression
         };
 
     /// <summary>Parses OpenAPI boolean strings without treating the nonempty string "false" as true.</summary>

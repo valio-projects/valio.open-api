@@ -151,7 +151,7 @@ internal static class TypeScriptExactJson
     };
 
     /// <summary>The largest integer that the native JavaScript JSON protocol can always represent exactly.</summary>
-    private const decimal MaximumSafeInteger = 9007199254740991m;
+    internal const long MaximumSafeInteger = 9_007_199_254_740_991L;
 
     /// <summary>Records which sides of an integer range have an explicit safe bound.</summary>
     [Flags]

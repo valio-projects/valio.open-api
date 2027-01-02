@@ -33,6 +33,7 @@ public static class ZodExpressionBuilder
     /// <param name="coerceNumbers">Whether numeric input may be coerced to its runtime representation.</param>
     /// <param name="exactJsonType">The original primitive type when exact JSON numbers are enabled.</param>
     /// <param name="format">The normalized wire format, independent of the selected numeric codec.</param>
+    /// <param name="allowLocalTime">Whether the calendar adapter accepts offset-free time values.</param>
     /// <returns>The complete schema expression.</returns>
     public static ZodExpressionSchemaNode BuildPrimitiveExpression(
         IrPrimitiveKind primitiveKind,
@@ -43,7 +44,8 @@ public static class ZodExpressionBuilder
         string? description = null,
         bool coerceNumbers = false,
         IrPrimitiveType? exactJsonType = null,
-        string? format = null)
+        string? format = null,
+        bool allowLocalTime = false)
     {
         ExpressionNode expr;
         if (exactJsonType is not null && TypeScriptExactJson.IsExact(exactJsonType))
@@ -64,7 +66,7 @@ public static class ZodExpressionBuilder
                 expr = Chain(expr, "min", [Lit((decimal)range.Minimum)]);
                 expr = Chain(expr, "max", [Lit((decimal)range.Maximum)]);
             }
-            expr = ApplyFormatRefinements(expr, primitiveKind, TypeScriptOptionIds.UuidFormat.Resolve(uuidFormat));
+            expr = ApplyFormatRefinements(expr, primitiveKind, TypeScriptOptionIds.UuidFormat.Resolve(uuidFormat), allowLocalTime);
             if (primitiveKind == IrPrimitiveKind.String && format is "email" or "uri" or "ipv4" or "ipv6" or "hostname" or "duration" or "byte")
                 expr = Check(expr, format, null, "FORMAT");
             expr = ApplyConstraints(expr, primitiveKind, constraints, constraintsRef, bigint);
@@ -147,8 +149,9 @@ public static class ZodExpressionBuilder
     /// <param name="expr">The constrained primitive schema.</param>
     /// <param name="kind">The primitive kind.</param>
     /// <param name="uuidFormat">The normalized UUID policy.</param>
+    /// <param name="allowLocalTime">Whether to allow a local clock time without an offset.</param>
     /// <returns>The schema with consistent format validation across validator libraries.</returns>
-    private static ExpressionNode ApplyFormatRefinements(ExpressionNode expr, IrPrimitiveKind kind, string uuidFormat)
+    private static ExpressionNode ApplyFormatRefinements(ExpressionNode expr, IrPrimitiveKind kind, string uuidFormat, bool allowLocalTime)
     {
         return kind switch
         {
@@ -161,7 +164,7 @@ public static class ZodExpressionBuilder
             },
             IrPrimitiveKind.DateTime => Chain(expr, "refine", [StandardStringFormatAst.Build("date-time")]),
             IrPrimitiveKind.Date => Chain(expr, "refine", [StandardStringFormatAst.Build("date")]),
-            IrPrimitiveKind.Time => Chain(expr, "refine", [StandardStringFormatAst.Build("time")]),
+            IrPrimitiveKind.Time => Chain(expr, "refine", [StandardStringFormatAst.Build("time", allowLocalTime)]),
             _ => expr
         };
     }

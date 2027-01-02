@@ -37,6 +37,7 @@ public sealed class TanStackVueStep : ICodeGenerationStep
         return opts?.QueryWrapper?.Equals(TypeScriptOptionIds.QueryWrapper.TanStackVue, StringComparison.OrdinalIgnoreCase) == true;
     }
 
+    /// <inheritdoc/>
     public Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
     {
         var opts = context.PluginOptions as TypeScriptGenerationOptions;
@@ -55,7 +56,8 @@ public sealed class TanStackVueStep : ICodeGenerationStep
 
                 var isMutation = operation.HttpMethod is "POST" or "PUT" or "PATCH" or "DELETE";
                 var fileName = _namingConverter.ToCamelCase(operation.OriginalMethodName);
-                var sourceFile = hookBuilder.BuildHookSourceFile(operation, fileName, clientSuffix, isMutation);
+                var sourceFile = hookBuilder.BuildHookSourceFile(operation, fileName, clientSuffix, isMutation,
+                    TanStackClientCall.HasCallbacks(opts, clientSuffix));
                 var relativePath = $"{clientsPath}/{fileName}/{fileName}.query.ts";
                 TypeScriptModuleFiles.Emit(context, relativePath, sourceFile, _renderer.Render);
             }

@@ -44,7 +44,8 @@ public sealed class ZodSchemasStep : ICodeGenerationStep
 
         var renderer = new ZodSchemaRenderer(documentContext, _namingConverter, astBuilder.BuildType, zodVersion: zodVersion,
             modelsPath: modelsPath, uuidFormat: opts?.UuidFormat, exactJsonNumbers: opts?.ExactJsonNumbers == true,
-            detailedValidation: opts?.DetailedValidation == true);
+            detailedValidation: opts?.DetailedValidation == true)
+            { AllowLocalTime = opts?.UsesCalendarAdapter == true, SeparateModels = fileOrg.SeparateModels };
 
         if (ZodJsonValue.Enabled(opts))
         {

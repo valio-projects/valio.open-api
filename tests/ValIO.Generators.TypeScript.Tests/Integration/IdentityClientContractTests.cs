@@ -5,6 +5,7 @@ using ValIO.Core.IR;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Core.Services;
+using ValIO.Core.Plugins;
 using ValIO.Generators.TypeScript.Ast.Builders;
 using ValIO.Generators.TypeScript.Ast.Renderers;
 using ValIO.Generators.TypeScript.Axios.Ast.Renderers;
@@ -55,6 +56,73 @@ public sealed class IdentityClientContractTests
         var paramsCode = renderer.Render(paramsBuilder.BuildParamsSourceFile(operation, null, null, operation.MethodName));
         paramsCode.Should().Contain("requiredNullable: string | null;");
         paramsCode.Should().Contain("optionalValue?: string;");
+    }
+
+    /// <summary>Compiles conflicting parent declarations and verifies that the generated schema still enforces both.</summary>
+    /// <returns>Completion after the type checker and Zod have exercised the same fixture.</returns>
+    [Test]
+    [Category("NodeIntegration")]
+    public async Task MultipleBasesKeepBothConstraintsAndTheRequiredLocalShape()
+    {
+        // Arrange
+        using var harness = new PipelineTestHarness();
+        var document = await OpenApiFixture.LoadAsync("TypeScript/allof-multiple-bases.json");
+        var consumer = new GeneratedFile("multiple-bases.ts", """
+            import type { Ticket } from "./models/ticket/ticket";
+            export const complete: Ticket = { id: "ab", label: "Example", active: true };
+            // @ts-expect-error The Identified base requires a non-null id.
+            export const absent: Ticket = { label: "Example", active: true };
+            // @ts-expect-error The nullable declaration in Labeled does not override Identified.
+            export const nullable: Ticket = { id: null, label: "Example", active: true };
+            // @ts-expect-error The intersection also keeps local constraints.
+            export const incomplete: Ticket = { id: "ab", label: "Example" };
+            """);
+
+        // Act
+        var context = await harness.RunAsync(document, new TypeScriptGenerationOptions { ValidationLibrary = "zod4" });
+
+        // Assert
+        var ticket = context.GeneratedFiles.Single(file => file.RelativePath == "models/ticket/ticket.ts");
+        ticket.Content.Should().Contain("Labeled & Identified").And.NotContain("extends Labeled, Identified");
+        await GeneratedTypeScriptCompiler.Compile([.. context.GeneratedFiles, consumer], "allOf parent intersection");
+        var output = await GeneratedTypeScriptRuntime.Run(context, """
+            const { TicketSchema } = require(path.join(root, "models/ticket/ticket.schema.js"));
+            const ticket = { id: "abc", label: "Example", active: true, revision: 1 };
+            assert.deepEqual(TicketSchema.parse(ticket), ticket);
+            for (const id of [null, undefined, "a", "abcde"]) {
+              assert.equal(TicketSchema.safeParse({ ...ticket, id }).success, false);
+            }
+            assert.equal(TicketSchema.safeParse({ id: "ab", label: "Example" }).success, false);
+            console.log("Intersected parent schemas passed");
+            """, "zod4");
+        output.Should().Contain("Intersected parent schemas passed");
+    }
+
+    /// <summary>Changing presence or repeating a base does not require a self-intersection in a client model.</summary>
+    [Test]
+    public void AllOfTightensPresenceWithoutRepeatingAnIdenticalType()
+    {
+        // Arrange
+        var text = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
+        var parent = new IrModel { Name = "Base", Properties = [Property("id", text, false)] };
+        var child = new IrModel
+        {
+            Name = "Child",
+            Properties = [Property("id", new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String }, true)],
+            Composition = new IrComposition
+            {
+                Kind = IrCompositionKind.AllOf,
+                Types = [new IrModelReference { ModelName = "Base" }, new IrModelReference { ModelName = "Base" }]
+            }
+        };
+        var builder = new TypeScriptAstBuilder(IrDocumentContexts.Create([parent, child]), new NamingConverter());
+
+        // Act
+        var code = new TypeScriptAstRenderer().Render(builder.BuildSourceFile(child));
+
+        // Assert
+        code.Should().Contain("interface Child extends Base").And.NotContain("extends Base, Base");
+        code.Should().Contain("id: string;").And.NotContain("id?:").And.NotContain("string & string");
     }
 
     /// <summary>AllOf сохраняет ограничение базового типа, когда локальное объявление менее строгое.</summary>

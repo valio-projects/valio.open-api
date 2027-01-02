@@ -28,7 +28,7 @@ internal static class TypeScriptResponseParsing
     /// <returns>True when a body-bearing operation opts into diagnostics or strict errors.</returns>
     internal static bool Enabled(IrOperation operation, TypeScriptGenerationOptions? options, bool axios = false) =>
         (options is { ThrowOnResponseParseError: true } or { EmitResponseParseErrorHook: true } or { DetailedValidation: true }
-            || axios && options?.AxiosDiagnostics == true)
+            || options?.UsesTransportDiagnostics(axios ? TypeScriptOptionIds.Transport.Axios : TypeScriptOptionIds.Transport.Fetch) == true)
         && !operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
         && operation.Responses.Any(response => response.Type is not null);
 
@@ -76,12 +76,16 @@ internal static class TypeScriptResponseParsing
         ])
     ]);
 
-    /// <summary>Removes the per-call hook before the request options are sent to the transport.</summary>
+    /// <summary>Removes the per-call callbacks before the request options are sent to the transport.</summary>
     /// <param name="options">The supplied request options.</param>
     /// <param name="emitHook">Whether the options type carries a hook.</param>
-    /// <returns>The options expression with no response parse callback in it.</returns>
-    internal static ExpressionNode RequestOptions(ExpressionNode options, bool emitHook) =>
-        emitHook ? Call(Id("withoutValioResponseParseHook"), options) : options;
+    /// <param name="stripObserver">Whether to remove the diagnostic observer from native options.</param>
+    /// <returns>The request options without locally handled callbacks.</returns>
+    internal static ExpressionNode RequestOptions(ExpressionNode options, bool emitHook, bool stripObserver = false)
+    {
+        var request = emitHook ? Call(Id("withoutValioResponseParseHook"), options) : options;
+        return stripObserver ? TypeScriptCallDiagnostics.StripObserver(request) : request;
+    }
 
     /// <summary>Initializes the parser with the actual Axios request and response.</summary>
     /// <param name="operation">The current operation contract.</param>
@@ -177,7 +181,7 @@ internal static class TypeScriptResponseParsing
         var args = new List<ExpressionNode> { context, Str(operation.OriginalMethodName), headerReader,
             new LiteralExpressionNode(options.ThrowOnResponseParseError || options.DetailedValidation, LiteralKind.Boolean) };
         var hook = new MemberAccessExpressionNode(Id("options"), new IdentifierNode("onResponseParseError"), useOptionalChaining: true);
-        if (transport == TypeScriptOptionIds.Transport.Axios && options.AxiosDiagnostics)
+        if (options.UsesTransportDiagnostics(transport))
             args.Add(Call(Member(Id("valioCall"), "parseHook"), options.EmitResponseParseErrorHook ? hook : Id("undefined")));
         else if (options.EmitResponseParseErrorHook)
             args.Add(hook);

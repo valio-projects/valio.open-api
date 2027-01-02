@@ -81,6 +81,10 @@ public class ZodAstBuilder : AstBuilderBase
     /// <value>The active companion model graph, or null for standard SDK generation.</value>
     internal DateTimeProjection? TimeProjection { get; init; }
 
+    /// <summary>Controls local time validation on both wire and companion schemas.</summary>
+    /// <value>True when the calendar adapter accepts time values without an offset.</value>
+    internal bool AllowLocalTime { get; init; }
+
     /// <summary>Builds the shape before applying any object-level property counts.</summary>
     /// <param name="model">The scalar, composed or object model.</param>
     /// <returns>The shape schema retaining all member rules.</returns>
@@ -426,7 +430,7 @@ public class ZodAstBuilder : AstBuilderBase
             return BuildZodInstanceOf("File");
 
         return ZodExpressionBuilder.BuildPrimitiveExpression(kind, _useBigInt, constraints, constraintsRef, _uuidFormat, description,
-            exactJsonType: _exactJsonNumbers ? primitiveType : null, format: primitiveType.Format);
+            exactJsonType: _exactJsonNumbers ? primitiveType : null, format: primitiveType.Format, allowLocalTime: AllowLocalTime);
     }
 
     /// <summary>Converts a validated wire primitive once, after all type and property assertions.</summary>
@@ -439,11 +443,11 @@ public class ZodAstBuilder : AstBuilderBase
             return wire;
         if (_exactJsonNumbers && TypeScriptExactJson.UsesNumberCodec(primitiveType))
             return WireCodec(wire);
-        if (primitiveType.PrimitiveKind != IrPrimitiveKind.DateTime)
+        if (TimeProjection.Primitive(primitiveType) is not { } projection)
             return wire;
 
         return new ZodExpressionSchemaNode(new CallExpressionNode(new MemberAccessExpressionNode(wire, new("pipe")),
-            [new IdentifierExpressionNode(new(DateTimeProjection.InstantCodec))]));
+            [new IdentifierExpressionNode(new(projection.Codec))]));
     }
 
     /// <summary>Builds an instance validator matching the generated runtime binary type.</summary>

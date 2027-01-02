@@ -22,23 +22,4 @@ export const valioDateTimeCodec = z.codec(
     },
 );
 
-/**
- * Checks the wire shape before decoding and after encoding. A validator may use
- * preprocessors (e.g. lossless JSON numbers) which cannot run backwards in Zod.
- * @param schema The generated wire validator.
- * @returns A codec whose input and output have the validated model type.
- */
-export function valioWireCodec<T>(schema: z.ZodType<T>): z.ZodType<T, T> {
-    const checked = (value: T, context: z.core.ParsePayload<T>): T => {
-        const result = schema.safeParse(value);
-        if (result.success) return result.data;
-        for (const issue of result.error.issues) {
-            context.issues.push({
-                code: "custom", input: value, path: issue.path, message: issue.message,
-                params: { wireCode: issue.code },
-            });
-        }
-        return z.NEVER;
-    };
-    return z.codec(z.custom<T>(), z.custom<T>(), { decode: checked, encode: checked });
-}
+export { valioWireCodec } from "./wire-codec";

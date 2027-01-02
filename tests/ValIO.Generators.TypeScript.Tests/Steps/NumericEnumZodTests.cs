@@ -34,7 +34,8 @@ public sealed class NumericEnumZodTests
               "components": { "schemas": {
                 "Role": { "type": "integer", "format": "int32", "enum": [-1, 2, 3] },
                 "OnlyRole": { "type": "integer", "enum": [7] },
-                "StringDigits": { "type": "string", "enum": ["1", "2"] }
+                "StringDigits": { "type": "string", "enum": ["1", "2"] },
+                "SignificantSpace": { "type": "string", "enum": [" 2", "2", "2 ", "", " "] }
               } }
             }
             """;
@@ -61,6 +62,10 @@ public sealed class NumericEnumZodTests
         stringDigits.Should().Contain("z.enum(StringDigitsValues)").And.NotContain("z.preprocess(");
         var stringModel = context.GeneratedFiles.Single(file => file.RelativePath == "models/stringDigits/stringDigits.ts").Content;
         stringModel.Should().Contain("type StringDigits = \"1\" | \"2\";");
+
+        var spaces = context.GeneratedFiles.Single(file => file.RelativePath == "models/significantSpace/significantSpace.ts").Content;
+        spaces.Should().Contain("type SignificantSpace = \" 2\" | \"2\" | \"2 \" | \"\" | \" \";");
+        spaces.Should().Contain("[\" 2\", \"2\", \"2 \", \"\", \" \"]");
 
         var numericModel = context.GeneratedFiles.Single(file => file.RelativePath == "models/role/role.ts").Content;
         numericModel.Should().Contain("type Role = -1 | 2 | 3;");

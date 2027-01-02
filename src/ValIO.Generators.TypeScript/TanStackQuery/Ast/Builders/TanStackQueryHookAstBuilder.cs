@@ -33,6 +33,8 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     private readonly string? _queryErrorMessage;
     /// <summary>Whether to keep structural validation failures through query policies and prefetch.</summary>
     private readonly bool _detailedValidation;
+    /// <summary>Whether the selected client exposes transport or parse observers.</summary>
+    private readonly bool _clientCallbacks;
     /// <summary>The output paths used by diagnostics imports.</summary>
     private readonly FileOrganization? _fileOrganization;
 
@@ -58,6 +60,7 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     /// </param>
     /// <param name="detailedValidation">Whether validation failures are safe to propagate through query policies.</param>
     /// <param name="fileOrganization">The output paths used for runtime imports.</param>
+    /// <param name="clientCallbacks">Whether hook options must include the selected client's diagnostic callbacks.</param>
     /// <exception cref="ArgumentNullException">A required context or collaborator is null.</exception>
     public TanStackQueryHookAstBuilder(IrDocumentContext documentContext,
         INamingConverter namingConverter,
@@ -69,7 +72,8 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         string? queryErrorMessage = null,
         TypeScriptTanStackOptions? tanStackOptions = null,
         bool detailedValidation = false,
-        FileOrganization? fileOrganization = null)
+        FileOrganization? fileOrganization = null,
+        bool clientCallbacks = false)
         : base(documentContext)
     {
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
@@ -80,6 +84,7 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         _pagination = pagination;
         _queryErrorMessage = queryErrorMessage;
         _detailedValidation = detailedValidation;
+        _clientCallbacks = clientCallbacks;
         _fileOrganization = fileOrganization;
         _typeBuilder = new TanStackQueryTypeBuilder(namingConverter, _hookUsesAxios, pagination != null);
         _resultUnwrap = ResultUnwrap.From(tanStackOptions);
@@ -134,7 +139,7 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         var variablesType = _typeBuilder.BuildVariablesType(paramsTypeName);
         var resultShape = BuildResultShape(operation, hookBaseName, resultTypeName, isMutation);
 
-        var imports = BuildImports(operation, operationFileName, hookBaseName, hasParams, paramsTypeName, resultTypeName, isMutation, _clientSuffix, _hookUsesAxios, resultShape.Unwrap);
+        var imports = BuildImports(operation, operationFileName, hookBaseName, hasParams, paramsTypeName, resultTypeName, isMutation, _clientSuffix, _hookUsesAxios && !_clientCallbacks, resultShape.Unwrap);
         if (_detailedValidation && !isMutation)
             imports = [.. imports, TypeScriptClientValidation.Import(_fileOrganization,
                 _queryErrorMessage == null ? ["valioPrefetchFailure"] : ["valioPrefetchFailure", "valioQueryFailure"])];
@@ -183,8 +188,8 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     /// The unwrap function runs first so HTTP failures still reject the query or mutation.
     /// </para>
     /// <para>
-    /// An operation without any response body has no result union — its client resolves to <c>void</c> — so there is
-    /// nothing to unwrap and its hooks stay unchanged.
+    /// Operations with no result union resolve to <c>void</c>. Queries map successful completion to
+    /// <c>null</c> because the TanStack cache rejects undefined data. Mutations retain void.
     /// </para>
     /// </remarks>
     /// <param name="operation">The operation the hook file wraps.</param>
@@ -194,6 +199,11 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     /// <returns>The resolved <see cref="HookResultShape"/>.</returns>
     private HookResultShape BuildResultShape(IrOperation operation, string hookBaseName, string? resultTypeName, bool isMutation)
     {
+        if (!isMutation && resultTypeName == null)
+        {
+            var empty = TanStackQueryTypeBuilder.SimpleType("null", isPrimitive: true);
+            return new HookResultShape(_typeBuilder.BuildDataType(null), empty, empty, null, null, TanStackClientCall.CacheEmpty);
+        }
         if (_resultUnwrap == null || resultTypeName == null)
         {
             var passThroughType = _typeBuilder.BuildDataType(resultTypeName);
@@ -351,6 +361,14 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         return items;
     }
 
+    /// <summary>Builds ordinary and infinite hooks with a common request and cache contract.</summary>
+    /// <param name="operation">The client operation to wrap.</param>
+    /// <param name="hookBaseName">The generated operation name.</param>
+    /// <param name="paramsTypeName">The parameter object type, if present.</param>
+    /// <param name="hasParams">Whether the operation takes parameters before native options.</param>
+    /// <param name="resultTypeName">The response union type, if present.</param>
+    /// <param name="resultShape">The client result and observer projections.</param>
+    /// <returns>The query factory, hooks and prefetch declarations.</returns>
     private IReadOnlyList<DeclarationNode> BuildQueryDeclarations(
         IrOperation operation,
         string hookBaseName,
@@ -365,9 +383,12 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         // shared {op}.query-keys.ts module (see BuildImports and TypeScriptQueryKeysAstBuilder).
         var decls = new List<DeclarationNode>();
 
-        decls.Add(_typeBuilder.BuildQueryOptionsParamsInterface(hookBaseName, dataType, isInfinite: false));
+        var client = new TanStackClientCall(operation.MethodName, hasParams, _clientSuffix, _clientCallbacks);
+        decls.Add(_typeBuilder.BuildQueryOptionsParamsInterface(hookBaseName, dataType, isInfinite: false,
+            requestType: client.RequestType, callOptionsType: client.CallOptionsType));
         decls.Add(_typeBuilder.BuildQueryOptionsParamsInterface(hookBaseName, dataType, isInfinite: true,
-            additionalMembers: BuildPageQueryMembers(operation, paramsTypeName)));
+            additionalMembers: BuildPageQueryMembers(operation, paramsTypeName),
+            requestType: client.RequestType, callOptionsType: client.CallOptionsType));
         decls.Add(_typeBuilder.BuildQueryOptionsResultTypeAlias(hookBaseName, dataType, isInfinite: false));
         decls.Add(_typeBuilder.BuildQueryOptionsResultTypeAlias(hookBaseName, dataType, isInfinite: true));
 
@@ -418,7 +439,9 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         var dataType = resultShape.DataType;
         var decls = new List<DeclarationNode>();
 
-        decls.Add(_typeBuilder.BuildMutationOptionsParamsInterface(hookBaseName, dataType, variablesType));
+        var client = new TanStackClientCall(operation.MethodName, hasParams, _clientSuffix, _clientCallbacks);
+        decls.Add(_typeBuilder.BuildMutationOptionsParamsInterface(hookBaseName, dataType, variablesType,
+            client.RequestType, client.CallOptionsType));
         decls.Add(_typeBuilder.BuildMutationOptionsResultTypeAlias(hookBaseName, dataType, variablesType));
 
         var optionsParamsType = new IdentifierNode($"Get{hookBaseName}MutationOptionsParams");
@@ -553,6 +576,11 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         }
         apiCallArgs.Add(new MemberAccessExpressionNode(optionsRef, new IdentifierNode("request"), useOptionalChaining: true));
         apiCallArgs.Add(new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("context")), new IdentifierNode("signal")));
+        if (_clientCallbacks && _clientSuffix == TypeScriptOptionIds.Transport.Ky)
+        {
+            apiCallArgs.Add(new IdentifierExpressionNode(new("undefined")));
+            apiCallArgs.Add(new MemberAccessExpressionNode(optionsRef, new("callOptions"), useOptionalChaining: true));
+        }
 
         ExpressionNode queryFnExpr = new CallExpressionNode(
             new IdentifierExpressionNode(new IdentifierNode(operation.MethodName)),
@@ -853,16 +881,16 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         // forward it to the client function, otherwise `void` lands in the client's options slot (TS2345).
         var contextParam = new ParameterDeclarationNode(new IdentifierNode("_context"), _typeBuilder.BuildMutationFunctionContextType(), isRequired: true);
         var variablesParamName = hasParams ? "variables" : "_variables";
-        var clientCallArgs = hasParams
-            ? new[]
-            {
-                new IdentifierExpressionNode(new IdentifierNode("variables")),
-                new IdentifierExpressionNode(new IdentifierNode("requestOptions")),
-            }
-            : new[]
-            {
-                new IdentifierExpressionNode(new IdentifierNode("requestOptions")),
-            };
+        var clientCallArgs = new List<ExpressionNode>();
+        if (hasParams)
+            clientCallArgs.Add(new IdentifierExpressionNode(new("variables")));
+        clientCallArgs.Add(new IdentifierExpressionNode(new("requestOptions")));
+        if (_clientCallbacks && _clientSuffix == TypeScriptOptionIds.Transport.Ky)
+        {
+            clientCallArgs.Add(new IdentifierExpressionNode(new("undefined")));
+            clientCallArgs.Add(new IdentifierExpressionNode(new("undefined")));
+            clientCallArgs.Add(new MemberAccessExpressionNode(new IdentifierExpressionNode(new("options")), new("callOptions"), useOptionalChaining: true));
+        }
         var mutationFn = new ArrowFunctionExpressionNode(
             new[] { new ParameterDeclarationNode(new IdentifierNode(variablesParamName), variablesType, isRequired: true), contextParam }.ToImmutableList(),
             finishClientCall(new CallExpressionNode(
@@ -886,7 +914,7 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         {
             new VariableDeclarationStatementNode(
                 new IdentifierNode("requestOptions"),
-                _typeBuilder.BuildRequestOptionsType(),
+                _clientCallbacks ? null : _typeBuilder.BuildRequestOptionsType(),
                 new MemberAccessExpressionNode(
                     new BinaryExpressionNode(
                         new IdentifierExpressionNode(new IdentifierNode("options")),

@@ -22,7 +22,11 @@ public sealed class TypeScriptUuidFormatsStep : ICodeGenerationStep
     public bool ShouldExecute(GenerationContext context) =>
         context.PluginOptions is TypeScriptGenerationOptions opts && !string.IsNullOrEmpty(opts.ValidationLibrary) &&
         TypeScriptOptionIds.UuidFormat.Resolve(opts.UuidFormat) == TypeScriptOptionIds.UuidFormat.Regex &&
-        UuidFormatSupport.DocumentUsesUuid(context.IrDocument);
+        (UuidFormatSupport.DocumentUsesUuid(context.IrDocument) ||
+         opts.SignalRValidation && context.Configuration.GenerateClients &&
+         context.IrDocument.SignalRHubs.Any(hub => hub.Methods.Concat(hub.Events).Any(call =>
+             UuidFormatSupport.ContainsUuid(call.Result) ||
+             call.Parameters.Any(parameter => UuidFormatSupport.ContainsUuid(parameter.Type)))));
 
     /// <inheritdoc />
     public Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)

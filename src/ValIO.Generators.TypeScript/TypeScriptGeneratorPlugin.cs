@@ -63,6 +63,7 @@ public sealed class TypeScriptGeneratorPlugin : IGeneratorPlugin
             new TanStackAngularStep(namingConverter, nodeRenderers),
             new TanStackSolidStep(namingConverter, nodeRenderers),
             new TanStackSvelteStep(namingConverter, nodeRenderers),
+            new SwrStep(namingConverter, nodeRenderers),
             new MswStep(namingConverter, nodeRenderers),
             new TypeScriptSignalRStep(namingConverter, nodeRenderers),
             new TypeScriptIndexStep(),

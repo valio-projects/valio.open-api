@@ -17,25 +17,41 @@ internal static class StandardStringFormatAst
     /// <summary>Matches an RFC 3339 full time, including an explicit offset and optional fractional seconds.</summary>
     private const string TimePattern = @"(?:[01]\d|2[0-3]):[0-5]\d:(?:[0-5]\d|60)(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)";
 
+    /// <summary>Matches a local clock value such as a serialized .NET TimeOnly, with no offset or leap second.</summary>
+    private const string LocalTimePattern = @"^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?$";
+
     /// <summary>Advances the leap-second boundary probe by one ordinary UTC day without changing the input.</summary>
     private const int MillisecondsPerDay = 86_400_000;
 
     /// <summary>Builds a complete standard format callback for registry-based validators.</summary>
     /// <param name="format">The standard format name.</param>
+    /// <param name="allowLocalTime">Whether the calendar adapter also accepts time values without an offset.</param>
     /// <returns>The inferred string predicate callback.</returns>
     /// <exception cref="ArgumentOutOfRangeException">The format is unsupported.</exception>
-    public static ArrowFunctionExpressionNode Build(string format)
+    public static ArrowFunctionExpressionNode Build(string format, bool allowLocalTime = false)
     {
         var value = Id("value");
         return Predicate(format switch
         {
             "uuid" => Matches(TypeScriptOptionIds.UuidFormat.Pattern, value),
             "date" => CalendarDate(value),
-            "time" => And(Matches($"^{TimePattern}$", value), LeapSecond(value, timestamp: false)),
+            "time" => TimeOfDay(value, allowLocalTime),
             "date-time" => And(Matches($"^\\d{{4}}-\\d{{2}}-\\d{{2}}[Tt]{TimePattern}$", value),
                 And(CalendarDate(Call(Member(value, "slice"), Number(0), Number(10))), LeapSecond(value, timestamp: true))),
             _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unsupported standard string format.")
         });
+    }
+
+    /// <summary>Extends full-time validation for calendar profiles without relaxing date-time validation.</summary>
+    /// <param name="value">The wire string to check.</param>
+    /// <param name="allowLocalTime">Whether to accept a local clock reading as well as an RFC 3339 time.</param>
+    /// <returns>The predicate for the selected time profile.</returns>
+    private static ExpressionNode TimeOfDay(ExpressionNode value, bool allowLocalTime)
+    {
+        var fullTime = And(Matches($"^{TimePattern}$", value), LeapSecond(value, timestamp: false));
+        return allowLocalTime
+            ? new BinaryExpressionNode(Matches(LocalTimePattern, value), BinaryOperator.LogicalOr, fullTime)
+            : fullTime;
     }
 
     /// <summary>Restricts second 60 to a possible UTC leap-second boundary, accounting for the supplied offset.</summary>

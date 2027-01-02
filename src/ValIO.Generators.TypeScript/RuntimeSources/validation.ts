@@ -56,16 +56,31 @@ function failure(issues: ValioValidationIssue[], message?: string): ValioValidat
     return Object.freeze(error);
 }
 
+/** Accepts an SDK-issued failure directly or one layer inside a diagnostic error, without invoking cause getters. */
+function validationFailure(error: unknown): ValioValidationError | undefined {
+    if (error === null || typeof error !== "object") return undefined;
+    try {
+        if (error instanceof ValioValidationError && issued.has(error)) return error;
+        const cause = Object.getOwnPropertyDescriptor(error, "cause")?.value;
+        return issued.has(cause) ? cause : undefined;
+    } catch {
+        // A transport may reject with a proxy that prevents property inspection.
+        return undefined;
+    }
+}
+
 /** Applies a configured query message without trusting transport-supplied exception fields. */
 export function valioQueryFailure(error: unknown, message: string): Error {
-    return error instanceof ValioValidationError && issued.has(error)
-        ? failure([...error.issues], message)
+    const validation = validationFailure(error);
+    return validation
+        ? failure([...validation.issues], message)
         : Object.assign(new Error(message), { status: 0 });
 }
 
 /** Preserve prefetch's ordinary error policy while exposing validation failures to the caller. */
 export function valioPrefetchFailure(error: unknown): void {
-    if (error instanceof ValioValidationError && issued.has(error)) throw error;
+    const validation = validationFailure(error);
+    if (validation) throw validation;
 }
 
 function record(value: unknown): Entry {
@@ -272,7 +287,8 @@ export function validateValioHeaders(operationId: string, checks: readonly {
 export function valioResponseFailure(error: unknown): unknown {
     const parsed = record(error);
     if (parsed.name !== "ValioResponseParseError") return error;
-    if (parsed.cause instanceof ValioValidationError && issued.has(parsed.cause)) return parsed.cause;
+    const validation = validationFailure(error);
+    if (validation) return validation;
     if (typeof parsed.operationId !== "string" || typeof parsed.status !== "number") return error;
     return failure([Object.freeze({
         operationId: parsed.operationId, stage: "response", status: parsed.status, path: "response.body",

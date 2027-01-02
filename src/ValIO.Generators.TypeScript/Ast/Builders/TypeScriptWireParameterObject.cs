@@ -3,6 +3,9 @@ using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.IR;
+using ValIO.Core.IR.Enums;
+using ValIO.Core.IR.Types;
+using ValIO.Core.IR.Utilities;
 using ValIO.Generators.TypeScript.Ast.Nodes;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
 
@@ -42,7 +45,16 @@ public static class TypeScriptWireParameterObject
             : headerParameters.Where(parameter => parameter != contentTypeParameter).ToList();
         var wireHeaders = source == null
             ? EmptyObject()
-            : BuildFromSource(remaining, source, sourceMayBeUndefined, omitUndefinedValues: true, exactJsonNumbers);
+            : Build(remaining, parameter =>
+            {
+                var access = TypeScriptRequestPath.BuildParameterAccess(source, parameter.Name, sourceMayBeUndefined);
+                // Axios treats a raw false as a disabled header. Node adapters also expect textual field values.
+                if (IrTypeQueries.UnwrapNullableOptional(parameter.Type) is
+                    IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Boolean or IrPrimitiveKind.Integer or IrPrimitiveKind.Long or IrPrimitiveKind.Number }
+                    or IrArrayType)
+                    return new CallExpressionNode(new MemberAccessExpressionNode(access, new IdentifierNode("toString"), useOptionalChaining: true));
+                return exactJsonNumbers ? TypeScriptExactJson.TextParameter(parameter.Type, access) : access;
+            }, sourceMayBeUndefined, omitUndefinedValues: true);
         if (contentType == null)
             return wireHeaders;
 

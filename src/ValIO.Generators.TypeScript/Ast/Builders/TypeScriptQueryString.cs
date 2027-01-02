@@ -7,12 +7,13 @@ using ValIO.Core.IR;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
 using ValIO.Core.IR.Utilities;
+using ValIO.Generators.TypeScript.Ast.Nodes;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
 
 namespace ValIO.Generators.TypeScript.Ast.Builders;
 
 /// <summary>
-/// Builds the query-string parameters of a request for Fetch, Next.js, and Axios using an explicit
+/// Builds the query-string parameters of a request for transports that need explicit
 /// <see cref="System.Collections.Specialized.NameValueCollection">URLSearchParams</see> builder with a presence
 /// check per optional parameter.
 /// </summary>
@@ -36,6 +37,30 @@ namespace ValIO.Generators.TypeScript.Ast.Builders;
 /// <seealso cref="TypeScriptRequestPath"/>
 public static class TypeScriptQueryString
 {
+    /// <summary>Detects query contracts that cannot be represented by a native scalar option dictionary.</summary>
+    /// <param name="operation">The endpoint and its declared HTTP parameters.</param>
+    /// <returns>True when the URL must preserve existing URI components or control query expansion.</returns>
+    internal static bool RequiresInlineQuery(IrOperation operation) =>
+        operation.Path.Contains('?') || operation.Path.Contains('#') ||
+        operation.QueryParameters.Any(parameter => IsFormArray(parameter) || parameter.Style == IrParameterStyle.DeepObject);
+
+    /// <summary>Builds a native URL and consumes query arguments only when the URL owns their serialization.</summary>
+    /// <param name="operation">The endpoint whose parameter wire names are preserved.</param>
+    /// <param name="sources">The active request values. A consumed query must not also be passed as a native option.</param>
+    /// <param name="statements">The operation body receiving the query construction statements.</param>
+    /// <returns>The encoded path, optionally including the serialized query.</returns>
+    internal static ExpressionNode BuildNativeUrl(IrOperation operation, TypeScriptParameterSources sources,
+        List<StatementNode> statements)
+    {
+        var path = TypeScriptRequestPath.BuildUrl(operation, sources.RouteSource);
+        if (sources.QuerySource == null || !RequiresInlineQuery(operation))
+            return path;
+
+        var url = AppendQueryToUrl(operation, path, sources.QuerySource, sources.QuerySourceMayBeUndefined, statements);
+        sources.QuerySource = null;
+        return url;
+    }
+
     /// <summary>
     /// Appends the query-string build for <paramref name="operation"/> to <paramref name="statements"/> and returns
     /// the full request-URL expression (<paramref name="urlExpr"/> plus the conditional <c>?query</c> tail).
@@ -78,15 +103,40 @@ public static class TypeScriptQueryString
         foreach (var parameter in operation.QueryParameters)
         {
             var access = TypeScriptRequestPath.BuildParameterAccess(querySource, parameter.Name, queryMayBeUndefined);
-            if (IsFormArray(parameter) && (parameter.Explode ?? true))
+            if (parameter.Style == IrParameterStyle.DeepObject)
             {
-                var items = new BinaryExpressionNode(access, BinaryOperator.NullishCoalescing, new ArrayLiteralExpressionNode([]));
-                statements.Add(new ForEachStatementNode(new IdentifierNode("item"), items,
-                    new BlockNode([WriteValue("append", parameter.OriginalName, Id("item"))])));
+                var source = new BinaryExpressionNode(access, BinaryOperator.NullishCoalescing, new ObjectLiteralExpressionNode([]));
+                var entries = new CallExpressionNode(Member(Id("Object"), "entries"), [source]);
+                var key = new TemplateLiteralExpressionNode([
+                    new TemplateLiteralPart(parameter.OriginalName + "["),
+                    new TemplateLiteralPart(new IndexAccessExpressionNode(Id("entry"), Num(0))),
+                    new TemplateLiteralPart("]")
+                ]);
+                var value = new IndexAccessExpressionNode(Id("entry"), Num(1));
+                statements.Add(new ForEachStatementNode(new IdentifierNode("entry"), entries, new BlockNode([
+                    new IfStatementNode(new BinaryExpressionNode(value, BinaryOperator.NotEqual, Id("undefined")),
+                        new BlockNode([WriteValue("append", key, value)]))
+                ])));
                 continue;
             }
 
-            var setCall = WriteValue("set", parameter.OriginalName, access);
+            if (IsFormArray(parameter))
+            {
+                if (parameter.Explode == false)
+                {
+                    var length = new MemberAccessExpressionNode(access, new IdentifierNode("length"), useOptionalChaining: true);
+                    statements.Add(new IfStatementNode(length, new BlockNode([WriteValue("set", Str(parameter.OriginalName), access)])));
+                }
+                else
+                {
+                    var items = new BinaryExpressionNode(access, BinaryOperator.NullishCoalescing, new ArrayLiteralExpressionNode([]));
+                    statements.Add(new ForEachStatementNode(new IdentifierNode("item"), items,
+                        new BlockNode([WriteValue("append", Str(parameter.OriginalName), Id("item"))])));
+                }
+                continue;
+            }
+
+            var setCall = WriteValue("set", Str(parameter.OriginalName), access);
             if (!queryMayBeUndefined && !TypeScriptParameterModel.IsOptional(parameter))
                 statements.Add(setCall);
             else
@@ -96,10 +146,16 @@ public static class TypeScriptQueryString
         }
         statements.Add(new BlankLineStatementNode());
 
+        var hash = operation.Path.IndexOf('#');
+        var beforeFragment = hash < 0 ? operation.Path : operation.Path[..hash];
+        var separator = !beforeFragment.Contains('?') ? "?"
+            : beforeFragment.EndsWith('?') || beforeFragment.EndsWith('&') ? string.Empty : "&";
         var queryTail = new ConditionalExpressionNode(
             new BinaryExpressionNode(Member(Id("query"), "size"), BinaryOperator.GreaterThan, Num(0)),
-            new TemplateLiteralExpressionNode(ImmutableList.Create(new TemplateLiteralPart("?"), new TemplateLiteralPart(Id("query")))),
+            new TemplateLiteralExpressionNode([new TemplateLiteralPart(separator), new TemplateLiteralPart(Id("query"))]),
             Str(string.Empty));
+        if (hash >= 0)
+            return new CallExpressionNode(Member(urlExpr, "replace"), [Str("#"), new BinaryExpressionNode(queryTail, BinaryOperator.Add, Str("#"))]);
         return new BinaryExpressionNode(urlExpr, BinaryOperator.Add, queryTail);
     }
 
@@ -115,9 +171,9 @@ public static class TypeScriptQueryString
     /// <param name="name">The parameter name on the wire.</param>
     /// <param name="value">The TypeScript expression containing the value to encode.</param>
     /// <returns>The statement writing the stringified value.</returns>
-    private static ExpressionStatementNode WriteValue(string method, string name, ExpressionNode value) => new(
+    private static ExpressionStatementNode WriteValue(string method, ExpressionNode name, ExpressionNode value) => new(
         new CallExpressionNode(Member(Id("query"), method),
-            [Str(name), new CallExpressionNode(Id("String"), [value])]));
+            [name, new CallExpressionNode(Id("String"), [value])]));
 
     /// <summary>Builds an identifier expression.</summary>
     /// <param name="name">The identifier name.</param>

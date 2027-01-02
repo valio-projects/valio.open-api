@@ -52,8 +52,10 @@ public sealed class OptionalParameterSerializationTests
               await load('axios.ts')(params,undefined,undefined,client);
               for(const object of [config.params,config.headers]){
                 assert.equal(Object.hasOwn(object,'Missing.Value'),false);
-                assert.equal(object.Flag,false);assert.equal(object.Count,0);assert.equal(object.Nullable,null);
+                assert.equal(object.Nullable,null);
               }
+              assert.strictEqual(config.params.Flag,false);assert.strictEqual(config.params.Count,0);
+              assert.strictEqual(config.headers.Flag,'false');assert.strictEqual(config.headers.Count,'0');
               await load('fetch.ts')(params);
               const query=new URL(url,'http://example.test').searchParams;
               assert.equal(query.has('Missing.Value'),false);assert.equal(query.get('Flag'),'false');assert.equal(query.get('Count'),'0');assert.equal(query.get('Nullable'),'null');

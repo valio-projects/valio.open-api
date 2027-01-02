@@ -29,13 +29,15 @@ internal sealed class TypeScriptDateTimeStep : ICodeGenerationStep
     /// <value>The relative order of this step.</value>
     public int Order => 31;
 
-    /// <summary>Checks whether the SDK requests date-time companions.</summary>
+    /// <summary>Checks whether the SDK requests instant, calendar or duration companions.</summary>
     /// <param name="context">The current generation profile.</param>
     /// <returns>True when the selected adapter needs validation and generation.</returns>
     public bool ShouldExecute(GenerationContext context) => context.PluginOptions is TypeScriptGenerationOptions options &&
-        options.DateTimeAdapter != TypeScriptOptionIds.DateTimeAdapter.None;
+        (options.DateTimeAdapter != TypeScriptOptionIds.DateTimeAdapter.None ||
+         options.CalendarAdapter != TypeScriptOptionIds.CalendarAdapter.None ||
+         options.DurationAdapter != TypeScriptOptionIds.DurationAdapter.None);
 
-    /// <summary>Emits one adapter and the models reachable from date-time fields.</summary>
+    /// <summary>Emits the selected adapters and the models that reach their formats.</summary>
     /// <param name="context">The SDK and the configuration of this invocation.</param>
     /// <param name="ct">The cancellation signal for loading and rendering.</param>
     /// <returns>A task completed after all module exports have been registered.</returns>
@@ -50,10 +52,10 @@ internal sealed class TypeScriptDateTimeStep : ICodeGenerationStep
         if (errors.Count > 0)
             throw new InvalidOperationException(string.Join("; ", errors));
         if (!context.Configuration.GenerateModels && context.IrDocument.Models.Count > 0)
-            throw new InvalidOperationException("The dateTimeAdapter option requires generated wire models.");
+            throw new InvalidOperationException("Time adapters require generated wire models.");
 
         var modules = new DateTimeModuleBuilder(context, _naming, options);
-        await EmitRuntime(context, options.DateTimeAdapter, ct);
+        await EmitRuntime(context, options, ct);
         var renderer = new TypeScriptAstRenderer([new ZodNodeRenderer()]);
         foreach (var model in context.DocumentContext.ModelsInDependencyOrder)
         {
@@ -63,19 +65,36 @@ internal sealed class TypeScriptDateTimeStep : ICodeGenerationStep
         }
     }
 
-    /// <summary>Emits one adapter and the shared parser and codec. No other adapter is bundled.</summary>
+    /// <summary>Emits the shared wire validator and only the runtime modules for enabled adapters.</summary>
     /// <param name="context">The current SDK output.</param>
-    /// <param name="adapter">The validated date-time adapter identifier.</param>
+    /// <param name="options">The validated time adapter selections.</param>
     /// <param name="ct">The generation cancellation signal.</param>
-    /// <returns>A task completed once the three embedded modules are registered.</returns>
+    /// <returns>A task completed once the selected embedded modules are registered.</returns>
     /// <exception cref="InvalidOperationException">A required embedded runtime is missing.</exception>
     /// <exception cref="OperationCanceledException">The caller cancelled generation.</exception>
-    private static async Task EmitRuntime(GenerationContext context, string adapter, CancellationToken ct)
+    private static async Task EmitRuntime(GenerationContext context, TypeScriptGenerationOptions options, CancellationToken ct)
     {
+        TypeScriptModuleFiles.EmitSource(context, "runtime/wire-codec.ts",
+            await ZodSchemasStep.ReadRuntimeAsync("wire-codec.ts", ct), []);
+        if (options.UsesCalendarAdapter)
+            TypeScriptModuleFiles.EmitSource(context, "runtime/calendar-adapter.ts",
+                await ZodSchemasStep.ReadRuntimeAsync("calendar-adapter.ts", ct),
+                [new(DateTimeProjection.Date, true), new(DateTimeProjection.Time, true),
+                    new(DateTimeProjection.DateCodec, false), new(DateTimeProjection.TimeCodec, false)]);
+        if (options.UsesDurationAdapter)
+        {
+            ConstraintPredicates.EmitRuntime(context);
+            TypeScriptModuleFiles.EmitSource(context, "runtime/duration-adapter.ts",
+                await ZodSchemasStep.ReadRuntimeAsync("duration-adapter.ts", ct),
+                [new(DateTimeProjection.Duration, true), new(DateTimeProjection.DurationCodec, false)]);
+        }
+        if (!options.UsesDateTimeAdapter)
+            return;
+
         TypeScriptModuleFiles.EmitSource(context, "runtime/date-time.ts",
             await ZodSchemasStep.ReadRuntimeAsync("date-time.ts", ct), []);
         TypeScriptModuleFiles.EmitSource(context, "runtime/date-time-adapter.ts",
-            await ZodSchemasStep.ReadRuntimeAsync($"date-time-{adapter}.ts", ct),
+            await ZodSchemasStep.ReadRuntimeAsync($"date-time-{options.DateTimeAdapter}.ts", ct),
             [new(DateTimeProjection.Instant, true), new("parseValioDateTime", false),
                 new("formatValioDateTime", false), new("isValioInstant", false)]);
         TypeScriptModuleFiles.EmitSource(context, "runtime/date-time-codec.ts",

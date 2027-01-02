@@ -2,6 +2,7 @@ using ValIO.Core.Interfaces;
 using ValIO.Core.Plugins;
 using ValIO.Generators.TypeScript.Ast.Builders;
 using ValIO.Generators.TypeScript.Ast.Renderers;
+using ValIO.Generators.TypeScript.Options;
 
 namespace ValIO.Generators.TypeScript.Steps;
 
@@ -25,8 +26,11 @@ internal sealed class TypeScriptSignalRStep(INamingConverter naming, IEnumerable
         context.Configuration.GenerateClients && context.IrDocument.SignalRHubs.Count > 0;
 
     /// <inheritdoc />
-    public Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
+    public async Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
     {
+        if (context.PluginOptions is TypeScriptGenerationOptions { UsesSignalRDiagnostics: true } options)
+            await EmitObservationRuntime(context, options, ct);
+
         var builder = new TypeScriptSignalRAstBuilder(naming);
         foreach (var hub in context.IrDocument.SignalRHubs)
         {
@@ -36,6 +40,49 @@ internal sealed class TypeScriptSignalRStep(INamingConverter naming, IEnumerable
             TypeScriptModuleFiles.Emit(context, $"signalr/{fileName}.ts", module, _renderer.Render);
         }
 
-        return Task.CompletedTask;
+    }
+
+    /// <summary>Emits one shared runtime per SDK and imports optional peers only for selected integrations.</summary>
+    /// <param name="context">Output files and barrel metadata for this generator run.</param>
+    /// <param name="options">Resolved opt-in settings for the TypeScript profile.</param>
+    /// <param name="ct">Cancels resource reads before the next generated file.</param>
+    /// <returns>A task completed when all selected modules have been registered.</returns>
+    private static async Task EmitObservationRuntime(GenerationContext context, TypeScriptGenerationOptions options, CancellationToken ct)
+    {
+        await EmitRuntime(context, "observation", [], ct);
+        await EmitRuntime(context, "lifecycle", [], ct);
+        await EmitRuntime(context, "protocol", [], ct);
+        await EmitRuntime(context, "contract", [], ct);
+        await EmitRuntime(context, "diagnostics", [
+            new("ValioSignalRDiagnostics", false), new("ValioSignalRError", false), new("ValioSignalRInvalidEventError", false),
+            new("ValioSignalRCode", true), new("ValioSignalRDiagnostic", true), new("ValioSignalROperation", true),
+            new("ValioSignalROptions", true), new("ValioSignalRSnapshot", true), new("ValioSignalRSpan", true),
+            new("ValioSignalRStage", true), new("ValioSignalRState", true), new("ValioSignalRTelemetry", true),
+        ], ct);
+        if (options.SignalROpenTelemetry)
+            await EmitRuntime(context, "telemetry", [new("createValioSignalRTelemetry", false)], ct);
+        foreach (var adapter in options.SignalRFrameworks.Distinct(StringComparer.Ordinal))
+        {
+            if (!TypeScriptSignalRFrameworks.Bindings.TryGetValue(adapter, out var binding))
+                throw new InvalidOperationException($"Unknown SignalR binding '{adapter}'.");
+            List<TypeScriptModuleFiles.Symbol> exports = [new(binding, false)];
+            if (adapter == "react")
+                exports.Add(new("useValioSignalRSelector", false));
+            await EmitRuntime(context, adapter, exports, ct);
+        }
+    }
+
+    /// <summary>Reads a fixed embedded implementation and registers only its public exports.</summary>
+    /// <param name="context">Generation state for the current SDK.</param>
+    /// <param name="suffix">Bundled SignalR component identifier.</param>
+    /// <param name="exports">Names exposed by the optional barrel module.</param>
+    /// <param name="ct">Cancellation token for the embedded source read.</param>
+    /// <returns>A task completed when the module has been emitted.</returns>
+    private static async Task EmitRuntime(GenerationContext context, string suffix,
+        IReadOnlyList<TypeScriptModuleFiles.Symbol> exports, CancellationToken ct)
+    {
+        var file = $"signalr-{suffix}.ts";
+        var source = await ZodSchemasStep.ReadRuntimeAsync(file, ct);
+        TypeScriptModuleFiles.EmitSource(context, $"runtime/{file}", source, exports);
     }
 }

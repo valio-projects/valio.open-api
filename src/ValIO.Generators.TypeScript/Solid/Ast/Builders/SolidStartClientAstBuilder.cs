@@ -44,6 +44,10 @@ public sealed class SolidStartClientAstBuilder : AstBuilderBase
     /// whose metadata carries <c>directive = "use server"</c> so the renderer emits the
     /// SolidStart server-function prologue.
     /// </summary>
+    /// <param name="operation">The endpoint implemented by the SolidStart server function.</param>
+    /// <param name="fileOrganization">The generated directory layout.</param>
+    /// <returns>The server module with a Fetch body and SolidStart diagnostic identity.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="operation"/> is null.</exception>
     public SourceFileNode BuildOperationClientSourceFile(IrOperation operation, FileOrganization fileOrganization)
     {
         ArgumentNullException.ThrowIfNull(operation);
@@ -52,7 +56,7 @@ public sealed class SolidStartClientAstBuilder : AstBuilderBase
             operation,
             importPath: null,
             fileOrganization: fileOrganization,
-            transport: "fetch");
+            transport: TypeScriptOptionIds.Transport.Solid);
 
         // Wrap with the "use server" directive. SourceFileNode is immutable; rebuild
         // with the same imports/exports/declarations and a metadata dictionary.

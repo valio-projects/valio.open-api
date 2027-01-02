@@ -73,6 +73,14 @@ public class ZodSchemaRenderer : AstBuilderBase
     /// <value>Whether UUID schemas refer to the generated formats module.</value>
     private bool UsesUuidRegex => _uuidFormat == TypeScriptOptionIds.UuidFormat.Regex;
 
+    /// <summary>Controls wire validation of local time strings in models.</summary>
+    /// <value>True when the calendar profile also admits offset-free time values.</value>
+    internal bool AllowLocalTime { get; init; }
+
+    /// <summary>Controls the location of sibling validator modules and shared format constants.</summary>
+    /// <value>True when each model and its schema share a dedicated subdirectory.</value>
+    internal bool SeparateModels { get; init; } = true;
+
     /// <summary>Renders a Zod schema for a model.</summary>
     /// <param name="model">The model whose schema is rendered.</param>
     /// <param name="importPath">An optional explicit model import base path.</param>
@@ -100,7 +108,7 @@ public class ZodSchemaRenderer : AstBuilderBase
         imports.Add(new ImportNode([new(model.Name)], modelImport, isTypeOnly: true));
 
         var builder = new ZodAstBuilder(DocumentContext, _namingConverter, _typeBuilder, _useBigInt, _uuidFormat, _exactJsonNumbers,
-            _detailedValidation);
+            _detailedValidation) { AllowLocalTime = AllowLocalTime };
         var schema = builder.BuildZodSchemaFromIrModel(model);
         var constraintsName = model.Name + "Constraints";
         if (TypeScriptIdentifierUsage.References(schema, constraintsName))
@@ -111,7 +119,8 @@ public class ZodSchemaRenderer : AstBuilderBase
         if (UsesUuidRegex && UuidFormatSupport.ModelUsesUuid(model))
         {
             var formats = TypeScriptOptionIds.UuidFormat.ConstFileName;
-            imports.Add(new ImportNode([new(TypeScriptOptionIds.UuidFormat.RegexConstName)], $"../{formats}"));
+            var relative = SeparateModels ? $"../{formats}" : $"./{formats}";
+            imports.Add(new ImportNode([new(TypeScriptOptionIds.UuidFormat.RegexConstName)], relative));
         }
         if (_exactJsonNumbers && ((model.ScalarType is { } scalar && TypeScriptExactJson.UsesNumberCodec(scalar))
             || model.Properties.Any(property => TypeScriptExactJson.UsesNumberCodec(property.Type))
@@ -305,12 +314,16 @@ public class ZodSchemaRenderer : AstBuilderBase
     private string BuildModelImportPathFromSchema(string? currentFileName, string? schemasPath, string modelFileName)
         => $"./{modelFileName}";
 
-    /// <summary>
-    /// Вычисляет относительный путь для импорта схемы.
-    /// При структуре models/modelName/ — из currentModel к depModel: ../depModel/depModel.schema
-    /// </summary>
+    /// <summary>Locates another schema stored beside its model in a flat or per-model directory.</summary>
+    /// <param name="currentFileName">The current model file stem.</param>
+    /// <param name="dependencyFileName">The referenced model file stem.</param>
+    /// <param name="schemasPath">The common base for relative schema paths.</param>
+    /// <param name="importPath">An explicit import base, if supplied by a standalone renderer.</param>
+    /// <returns>The relative module specifier for the referenced validator.</returns>
     private string CalculateImportPath(string? currentFileName, string dependencyFileName, string? schemasPath, string? importPath)
     {
+        if (!SeparateModels)
+            return $"./{dependencyFileName}.schema";
         if (!string.IsNullOrEmpty(importPath))
         {
             var normalizedPath = NormalizePath(importPath);

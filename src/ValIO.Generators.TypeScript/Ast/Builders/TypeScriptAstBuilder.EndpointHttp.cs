@@ -39,9 +39,9 @@ public partial class TypeScriptAstBuilder
 
     /// <summary>Prepares validated parameter groups and native multipart request data.</summary>
     /// <param name="operation">The operation whose request is generated.</param>
-    /// <param name="axiosDiagnostics">Whether to mark the serialization boundary before constructing a form.</param>
+    /// <param name="diagnostics">Whether to mark the serialization boundary before constructing a form.</param>
     /// <returns>The parameter sources and statements needed by the endpoint.</returns>
-    private HttpParamSourcesContext PrepareHttpParamSourcesWithOptionalZod(IrOperation operation, bool axiosDiagnostics = false)
+    private HttpParamSourcesContext PrepareHttpParamSourcesWithOptionalZod(IrOperation operation, bool diagnostics = false)
     {
         var ctx = new HttpParamSourcesContext();
 
@@ -57,8 +57,8 @@ public partial class TypeScriptAstBuilder
         if (_validation.IsEnabled)
             TypeScriptClientValidation.AddRequest(_validation, operation, _namingConverter.ToPascalCase(operation.MethodName),
                 sources, ctx.LeadingStatements);
-        if (axiosDiagnostics)
-            ctx.LeadingStatements.Add(new ExpressionStatementNode(new CallExpressionNode(Member(Id("valioCall"), "serializing"), [])));
+        if (diagnostics)
+            ctx.LeadingStatements.Add(TypeScriptCallDiagnostics.Mark("serializing"));
         var bodySource = sources.BodySource;
         if (rb is { IsForm: true } && bodySource != null)
         {
@@ -97,17 +97,28 @@ public partial class TypeScriptAstBuilder
     /// <returns>The string literal expression.</returns>
     private static LiteralExpressionNode Str(string value) => new(value, LiteralKind.String);
 
-    /// <summary>Builds the plain fetch client function body for an operation.</summary>
+    /// <summary>Builds the Fetch or SolidStart operation with its optional per-call error boundary.</summary>
     /// <param name="operation">The operation whose request and response flow is generated.</param>
+    /// <param name="transport">The transport reported by the generated diagnostic events.</param>
     /// <returns>The generated function body.</returns>
-    private BlockNode BuildFetchFunctionBody(IrOperation operation)
+    private BlockNode BuildFetchFunctionBody(IrOperation operation, string transport)
+    {
+        var diagnostics = _options?.UsesTransportDiagnostics(transport) == true;
+        var body = BuildFetchRequest(operation, diagnostics);
+        return diagnostics ? TypeScriptCallDiagnostics.Guard(operation, transport, body) : body;
+    }
+
+    /// <summary>Builds request serialization, native Fetch invocation and status-specific result dispatch.</summary>
+    /// <param name="operation">The operation contract.</param>
+    /// <param name="diagnostics">Whether the operation reports diagnostic events.</param>
+    /// <returns>The native request and response statements inside the optional error boundary.</returns>
+    private BlockNode BuildFetchRequest(IrOperation operation, bool diagnostics)
     {
         var statements = new List<StatementNode>();
-        var ctx = PrepareHttpParamSourcesWithOptionalZod(operation);
+        var ctx = PrepareHttpParamSourcesWithOptionalZod(operation, diagnostics);
         statements.AddRange(ctx.LeadingStatements);
 
-        var axiosBuilder = new Axios.Ast.Builders.AxiosAstBuilder(DocumentContext, _namingConverter, BuildType);
-        var pathUrlExpr = axiosBuilder.BuildUrlWithSource(operation, ctx.RouteSource);
+        var pathUrlExpr = TypeScriptRequestPath.BuildUrl(operation, ctx.RouteSource);
         // The URLSearchParams builder shared with Next.js skips absent optional params and handles encoding.
         var requestUrlExpr = TypeScriptQueryString.AppendQueryToUrl(
             operation, pathUrlExpr, ctx.QuerySource, ctx.QueryMayBeUndefined, statements);
@@ -174,7 +185,7 @@ public partial class TypeScriptAstBuilder
         var emptyObj = new ObjectLiteralExpressionNode(ImmutableList<PropertyAssignmentNode>.Empty);
         var parsingPolicy = TypeScriptResponseParsing.Enabled(operation, _options);
         var emitHook = parsingPolicy && _options!.EmitResponseParseErrorHook;
-        var optionsSpread = new BinaryExpressionNode(TypeScriptResponseParsing.RequestOptions(optionsRef, emitHook),
+        var optionsSpread = new BinaryExpressionNode(TypeScriptResponseParsing.RequestOptions(optionsRef, emitHook, diagnostics),
             BinaryOperator.NullishCoalescing, emptyObj);
         var placeholder = new IdentifierNode("_");
         var mergedProps = new List<PropertyAssignmentNode>
@@ -199,31 +210,14 @@ public partial class TypeScriptAstBuilder
 
         var fetchName = GetFetchImplementationName();
         statements.Add(TypeScriptHttpClientInjection.Declaration(fetchName));
-        var fetchCall = new CallExpressionNode(
-            Id("httpClient"),
-            new[]
-            {
-                new IdentifierExpressionNode(new IdentifierNode("requestUrl")),
-                new IdentifierExpressionNode(new IdentifierNode("init"))
-            }.ToImmutableList());
-
         var useResultType = operation.Responses.Any(response => response.Type != null);
         var operationReturnType = useResultType
             ? new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: false)
             : ExtractReturnType(operation.Responses);
-        statements.Add(new VariableDeclarationStatementNode(
-            new IdentifierNode("response"), type: null, initializer: new AwaitExpressionNode(fetchCall)));
-        if (!useResultType && operationReturnType is SimpleTypeNode { Name.Name: "void" })
-        {
-            var message = new TemplateLiteralExpressionNode([
-                new TemplateLiteralPart("HTTP "),
-                new TemplateLiteralPart(Member(Id("response"), "status"))
-            ]);
-            statements.Add(new IfStatementNode(
-                new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(Id("response"), "ok")),
-                new BlockNode([new ThrowStatementNode(new CallExpressionNode(Id("Error"), [message], isNewExpression: true))])));
+        var isVoid = !useResultType && operationReturnType is SimpleTypeNode { Name.Name: "void" };
+        AddFetchExchange(statements, Id("init"), diagnostics, isVoid);
+        if (isVoid)
             return new BlockNode(statements.ToImmutableList());
-        }
 
         statements.Add(CreateBlankLineStatement());
 
@@ -245,10 +239,14 @@ public partial class TypeScriptAstBuilder
         TypeScriptResponseMedia.AddContentTypeGuards(operation, responseRef,
             new CallExpressionNode(Member(Member(responseRef, "headers"), "get"), [Str("content-type")]), statements, preserveFailureMetadata);
         var failureFallback = preserveFailureMetadata ? TypeScriptResponseBody.AddFetchFailureFallback(operation, responseRef, statements) : null;
+        if (diagnostics)
+            statements.Add(TypeScriptCallDiagnostics.Mark("reading"));
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("responseData"), type: null,
             initializer: TypeScriptResponseBody.ReadFetch(operation, responseRef, decodeBody, failureFallback, Member(Id("init"), "signal"),
-                preserveFailureMetadata, preserveParseErrors: parsingPolicy)));
+                preserveFailureMetadata, preserveParseErrors: parsingPolicy, diagnostics: diagnostics)));
+        if (diagnostics)
+            statements.Add(TypeScriptCallDiagnostics.Mark("decoded", Id("responseData")));
         statements.Add(CreateBlankLineStatement());
 
         if (useResultType)
@@ -271,14 +269,16 @@ public partial class TypeScriptAstBuilder
                 var statusCode = int.Parse(resp.StatusCode);
                 var isSuccessful = statusCode >= 200 && statusCode < 300;
                 var parseCall = TypeScriptResponseMedia.SelectBody(operation, resp, variant => BuildStatusResultBody(operation, variant, responseDataRef));
+                var responseBranch = new List<StatementNode>();
                 if (_validation.IsEnabled && !ReferenceEquals(parseCall, responseDataRef))
                 {
+                    if (diagnostics && resp.Type != null)
+                        responseBranch.Add(TypeScriptCallDiagnostics.Mark("validating"));
                     if (parsingPolicy)
                         parseCall = TypeScriptResponseParsing.Parse("schema", parseCall);
                     else if (includeResponseHeaders)
                         parseCall = TypeScriptResponseBody.ValidateFailure(resp, parseCall);
                 }
-                var responseBranch = new List<StatementNode>();
                 parseCall = TypeScriptResponseBody.BindResultBody(parseCall, responseBranch);
 
                 var returnObj = new ObjectLiteralExpressionNode(new[]
@@ -343,6 +343,33 @@ public partial class TypeScriptAstBuilder
         }
 
         return new BlockNode(statements.ToImmutableList());
+    }
+
+    /// <summary>Emits one native request for Fetch, SolidStart or Next.js, preserving the void HTTP error contract.</summary>
+    /// <param name="statements">The operation statements receiving the native exchange.</param>
+    /// <param name="init">The effective request options after caller overrides and cancellation.</param>
+    /// <param name="diagnostics">Whether to observe the request and its response headers.</param>
+    /// <param name="isVoid">Whether to complete the operation without reading a response body.</param>
+    internal static void AddFetchExchange(List<StatementNode> statements, ExpressionNode init, bool diagnostics, bool isVoid)
+    {
+        if (diagnostics)
+            statements.Add(TypeScriptCallDiagnostics.Mark("sending", Member(init, "headers"), Member(init, "signal")));
+        var fetchCall = new CallExpressionNode(Id("httpClient"), [Id("requestUrl"), init]);
+        statements.Add(new VariableDeclarationStatementNode(
+            new IdentifierNode("response"), type: null, initializer: new AwaitExpressionNode(fetchCall)));
+        var response = Id("response");
+        var status = Member(response, "status");
+        if (diagnostics)
+            statements.Add(TypeScriptCallDiagnostics.Mark("received", status, Member(response, "headers")));
+        if (!isVoid)
+            return;
+
+        if (diagnostics)
+            statements.Add(TypeScriptCallDiagnostics.Mark("decoded"));
+        var message = new TemplateLiteralExpressionNode([new TemplateLiteralPart("HTTP "), new TemplateLiteralPart(status)]);
+        statements.Add(new IfStatementNode(
+            new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "ok")),
+            new BlockNode([new ThrowStatementNode(new CallExpressionNode(Id("Error"), [message], isNewExpression: true))])));
     }
 
     private string GetFetchImplementationName() => "fetch";

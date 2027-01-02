@@ -1,0 +1,21 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "TypeScript enum representations", "version": "1" },
+  "paths": {},
+  "components": {
+    "schemas": {
+      "Flavor": { "type": "string", "enum": ["fresh", "fresh field", "fresh-field", "2", " x ", "x"] },
+      "Weight": { "type": "integer", "enum": [-1, 0, 3] },
+      "Single": { "type": "string", "enum": ["only"] },
+      "Item": {
+        "type": "object",
+        "required": ["flavor", "weight", "single"],
+        "properties": {
+          "flavor": { "$ref": "#/components/schemas/Flavor" },
+          "weight": { "$ref": "#/components/schemas/Weight" },
+          "single": { "$ref": "#/components/schemas/Single" }
+        }
+      }
+    }
+  }
+}

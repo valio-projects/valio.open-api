@@ -4,6 +4,7 @@ using ValIO.Core.Plugins;
 using ValIO.Generators.TypeScript.Ast.Builders;
 using ValIO.Generators.TypeScript.Ast.Renderers;
 using ValIO.Generators.TypeScript.Options;
+using ValIO.Generators.TypeScript.TanStackQuery.Ast.Builders;
 using ValIO.Generators.TypeScript.TanStackQuery.Angular.Builders;
 
 namespace ValIO.Generators.TypeScript.Steps;
@@ -39,6 +40,7 @@ public sealed class TanStackAngularStep : ICodeGenerationStep
         return opts?.QueryWrapper?.Equals(TypeScriptOptionIds.QueryWrapper.TanStackAngular, StringComparison.OrdinalIgnoreCase) == true;
     }
 
+    /// <inheritdoc/>
     public Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
     {
         var opts = context.PluginOptions as TypeScriptGenerationOptions;
@@ -56,7 +58,8 @@ public sealed class TanStackAngularStep : ICodeGenerationStep
                 ct.ThrowIfCancellationRequested();
                 var isMutation = operation.HttpMethod is "POST" or "PUT" or "PATCH" or "DELETE";
                 var fileName = _namingConverter.ToCamelCase(operation.OriginalMethodName);
-                var sourceFile = hookBuilder.BuildHookSourceFile(operation, fileName, clientSuffix, isMutation);
+                var sourceFile = hookBuilder.BuildHookSourceFile(operation, fileName, clientSuffix, isMutation,
+                    TanStackClientCall.HasCallbacks(opts, clientSuffix));
                 var relativePath = $"{clientsPath}/{fileName}/{fileName}.query.ts";
                 TypeScriptModuleFiles.Emit(context, relativePath, sourceFile, _renderer.Render);
             }

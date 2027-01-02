@@ -106,8 +106,9 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         var importsByFile = new Dictionary<string, List<string>>();
         var modelsPath = fileOrganization?.ModelsPath ?? "./models";
         var clientsPath = fileOrganization?.ClientsPath ?? "./api";
+        var separateModels = fileOrganization?.SeparateModels ?? true;
         
-        var currentBasePath = !string.IsNullOrEmpty(currentModelOrEnumName)
+        var currentBasePath = separateModels && !string.IsNullOrEmpty(currentModelOrEnumName)
             ? $"{modelsPath}/{GetModelFileName(currentModelOrEnumName)}"
             : !string.IsNullOrEmpty(currentOperationName)
             ? $"{clientsPath}/{_namingConverter.ToCamelCase(currentOperationName)}"
@@ -122,7 +123,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         foreach (var dependency in dependencies.Distinct().OrderBy(d => d))
         {
             var fileName = GetModelFileName(dependency);
-            var dependencyDir = $"{modelsPath}/{fileName}";
+            var dependencyDir = separateModels ? $"{modelsPath}/{fileName}" : modelsPath;
             
             string importPathForFile;
             if (!string.IsNullOrEmpty(importPath))
@@ -135,7 +136,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             }
             else if (currentBasePath == modelsPath)
             {
-                importPathForFile = $"./{fileName}/{fileName}";
+                importPathForFile = separateModels ? $"./{fileName}/{fileName}" : $"./{fileName}";
             }
             else
             {
@@ -379,7 +380,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
 
     /// <summary>Builds a companion declaration using the same inheritance and optionality rules as its wire model.</summary>
     /// <param name="model">The unmodified wire model, including its original file name.</param>
-    /// <returns>The declaration with projected references and instant fields.</returns>
+    /// <returns>The declaration with projected references and time fields.</returns>
     internal DeclarationNode BuildTimeDeclaration(IrModel model) =>
         BuildModelDeclaration(new IrModel(model) { Name = DateTimeProjection.View(model.Name), OriginalName = model.OriginalName });
 
@@ -395,20 +396,62 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             return new TypeAliasDeclarationNode(new IdentifierNode(model.Name), BuildType(scalar),
                 string.IsNullOrWhiteSpace(model.Description) ? null : new CommentNode(model.Description, CommentKind.JSDoc));
 
-        if (model.Composition is not { Kind: IrCompositionKind.OneOf or IrCompositionKind.AnyOf } composition)
-            return BuildInterface(model);
-
-        TypeNode valueType = BuildUnionType(new IrUnionType { Types = composition.Types });
-        if (model.Properties.Count > 0)
+        TypeNode valueType;
+        if (model.Composition is { Kind: IrCompositionKind.OneOf or IrCompositionKind.AnyOf } alternatives)
         {
-            var ownShape = new TypeLiteralNode(model.Properties.Select(property =>
-                new TypeLiteralMember(property.Name, BuildInterfacePropertyTypeNode(property), isOptional: !property.IsRequired || IsOptionalMemberType(property.Type))).ToImmutableList());
-            valueType = new IntersectionTypeNode(ImmutableList.Create(valueType, (TypeNode)ownShape));
+            valueType = BuildUnionType(new IrUnionType { Types = alternatives.Types });
+        }
+        else if (model.Composition is { Kind: IrCompositionKind.AllOf } intersection && NeedsIntersectionAlias(model, intersection))
+        {
+            valueType = BuildIntersectionType(new IrIntersectionType { Types = intersection.Types });
+            if (ZodJsonValue.Enabled(_options) && model.OriginalSchema?.AdditionalPropertiesAllowed == true)
+                valueType = new IntersectionTypeNode([valueType, AdditionalProperties()]);
+        }
+        else
+        {
+            return BuildInterface(model);
         }
 
+        if (model.Properties.Count > 0)
+        {
+            var members = model.Properties.Select(property => new TypeLiteralMember(
+                property.Name, BuildInterfacePropertyTypeNode(property),
+                isOptional: !property.IsRequired || IsOptionalMemberType(property.Type)));
+            valueType = new IntersectionTypeNode([valueType, new TypeLiteralNode(members.ToImmutableList())]);
+        }
         return new TypeAliasDeclarationNode(new IdentifierNode(model.Name), valueType,
             string.IsNullOrWhiteSpace(model.Description) ? null : new CommentNode(model.Description, CommentKind.JSDoc));
     }
+
+    /// <summary>Chooses an intersection when several bases disagree on a member or a base cannot be extended.</summary>
+    /// <param name="model">The derived model containing the composition.</param>
+    /// <param name="composition">The original ordered allOf constraints.</param>
+    /// <returns>True when TypeScript interface inheritance would reject the constraints or silently drop a type.</returns>
+    private bool NeedsIntersectionAlias(IrModel model, IrComposition composition)
+    {
+        foreach (var type in composition.Types)
+        {
+            if (type is not IrModelReference reference)
+                return true;
+            if (ModelsByName.TryGetValue(reference.ModelName, out var parent) &&
+                (parent.ScalarType is not null || parent.Composition is { Kind: IrCompositionKind.OneOf or IrCompositionKind.AnyOf }))
+                return true;
+        }
+
+        if (composition.Types.Count < 2)
+            return false;
+        foreach (var members in CollectInheritedProperties(model).Values)
+        {
+            if (members.Skip(1).Any(member => !HasEquivalentPropertyContract(member, members[0])))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>Preserves the dynamic keys permitted by an open JSON object in either declaration style.</summary>
+    /// <returns>The shared index-signature contract used by interfaces and intersection aliases.</returns>
+    private static GenericTypeNode AdditionalProperties() =>
+        new(new("Record"), [new SimpleTypeNode(new("string")), new SimpleTypeNode(new("unknown"))]);
 
     /// <summary>Builds a model interface including inherited properties and any permitted dynamic keys.</summary>
     /// <param name="model">The declared object model.</param>
@@ -432,14 +475,14 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
 
         var baseTypes = ImmutableList<TypeNode>.Empty;
         if (ZodJsonValue.Enabled(_options) && model.OriginalSchema?.AdditionalPropertiesAllowed == true)
-            baseTypes = baseTypes.Add(new GenericTypeNode(new("Record"),
-                [new SimpleTypeNode(new("string")), new SimpleTypeNode(new("unknown"))]));
+            baseTypes = baseTypes.Add(AdditionalProperties());
         if (model.Composition?.Kind == IrCompositionKind.AllOf && model.Composition.Types.Count > 0)
         {
-            // AllOf в TypeScript - это intersection типов
+            // A repeated reference does not add a new constraint or a second base type.
             baseTypes = baseTypes.AddRange(model.Composition.Types
-                .Where(t => t is IrModelReference)
-                .Select(t => BuildType(t)));
+                .OfType<IrModelReference>()
+                .DistinctBy(reference => reference.ModelName, StringComparer.Ordinal)
+                .Select(reference => BuildType(reference)));
         }
         
         return new InterfaceDeclarationNode(
@@ -479,28 +522,31 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         return result;
     }
 
-    /// <summary>Проверяет, задают ли два объявления свойства одинаковый контракт значения и присутствия.</summary>
-    /// <param name="left">Локальное объявление свойства.</param>
-    /// <param name="right">Наследуемое объявление свойства.</param>
-    /// <returns>Представляет ли наследуемое объявление локальный контракт.</returns>
+    /// <summary>Tests whether a local property adds any constraints to an inherited wire member.</summary>
+    /// <param name="left">The local declaration.</param>
+    /// <param name="right">One declaration reachable through the base graph.</param>
+    /// <returns>True when presence, nullability, constraints and the underlying types agree.</returns>
     private static bool HasEquivalentPropertyContract(IrProperty left, IrProperty right) =>
         (left.IsRequired && !IsOptionalMemberType(left.Type)) ==
             (right.IsRequired && !IsOptionalMemberType(right.Type)) &&
         left.Constraints == right.Constraints &&
         IrTypeComparer.AreSemanticallyEqual(left.Type, right.Type, ignorePresence: false);
 
-    /// <summary>Пересекает локальное свойство со всеми наследуемыми ограничениями значения и присутствия.</summary>
-    /// <param name="property">Локально объявленное свойство.</param>
-    /// <param name="bases">Наследуемые объявления с тем же именем в данных.</param>
-    /// <returns>Совместимое свойство, сохраняющее все ограничения allOf.</returns>
+    /// <summary>Intersects distinct value types while resolving required presence across all bases.</summary>
+    /// <param name="property">The locally declared property.</param>
+    /// <param name="bases">All inherited declarations of this wire member, in traversal order.</param>
+    /// <returns>A single value type or an intersection retaining the distinct null and value constraints.</returns>
     private PropertyDeclarationNode BuildIntersectedProperty(IrProperty property, IReadOnlyList<IrProperty> bases)
     {
         var declarations = bases.Append(property).ToArray();
-        var types = declarations.Select(item => BuildType(UnwrapMemberOptional(item.Type))).ToImmutableList();
+        var intersection = BuildIntersectionType(new IrIntersectionType
+        {
+            Types = declarations.Select(declaration => UnwrapMemberOptional(declaration.Type)).ToArray()
+        });
         var required = declarations.Any(item => item.IsRequired && !IsOptionalMemberType(item.Type));
         var comment = string.IsNullOrEmpty(property.Description) ? null : new CommentNode(property.Description, CommentKind.JSDoc);
         var defaultValue = property.Constraints?.DefaultValue is { } value ? BuildLiteralFromValue(value) : null;
-        return new PropertyDeclarationNode(new IdentifierNode(property.Name), new IntersectionTypeNode(types),
+        return new PropertyDeclarationNode(new IdentifierNode(property.Name), intersection,
             isRequired: required, accessor: PropertyAccessorKind.Get, defaultValue: defaultValue,
             documentation: comment, constraints: property.Constraints);
     }
@@ -533,14 +579,18 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             constraints: property.Constraints);
     }
     
-    /// <summary>
-    /// Строит SourceFile из IrEnum
-    /// </summary>
+    /// <summary>Produces the selected enum representation and the validators' shared ordered values.</summary>
+    /// <param name="enumModel">The wire enum and its declared names.</param>
+    /// <param name="importPath">An optional custom base directory for dependent symbols.</param>
+    /// <param name="fileOrganization">The generated directory layout.</param>
+    /// <returns>A complete TypeScript model module.</returns>
+    /// <exception cref="InvalidOperationException">The configured representation or an enum member is invalid.</exception>
     public SourceFileNode BuildSourceFile(IrEnum enumModel, string? importPath = null, FileOrganization? fileOrganization = null)
     {
 
         var imports = BuildImports(Array.Empty<string>(), importPath, fileOrganization, FileCategory.Models, enumModel.Name);
-        var declarations = BuildEnumDeclaration(enumModel);
+        var declarations = new TypeScriptEnumBuilder(_namingConverter).Build(enumModel,
+            _options?.EnumFormat ?? TypeScriptOptionIds.EnumFormat.Union);
         var exports = declarations.Select(d => new ExportNode(d, ExportKind.Named)).ToImmutableList();
 
         var enumFileBase = _namingConverter.ToCamelCase(enumModel.OriginalName);
@@ -551,188 +601,16 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             fileDocumentation: TypeScriptDoc.FileHeader(
                 $"{enumFileBase}.ts",
                 $"models/{enumFileBase}",
-                string.IsNullOrWhiteSpace(enumModel.Description) ? $"{enumModel.Name} enum (string-literal union + values + type guard)." : enumModel.Description));
+                string.IsNullOrWhiteSpace(enumModel.Description) ? $"{enumModel.Name} enumeration, wire values and type guard." : enumModel.Description));
     }
 
-    /// <summary>
-    /// Строит DeclarationNode из IrEnum (может быть TypeAlias для union или enum)
-    /// Также генерирует массив значений enum'а
-    /// </summary>
-    private IReadOnlyList<DeclarationNode> BuildEnumDeclaration(IrEnum enumModel)
-    {
-        var declarations = new List<DeclarationNode>();
-
-        var allowed = string.Join(" | ", enumModel.Values.Select(v => enumModel.BaseType == IrEnumBaseType.String ? $"\"{v.Value}\"" : v.Value?.ToString()));
-        var enumDoc = TypeScriptDoc.Block(
-            string.IsNullOrWhiteSpace(enumModel.Description) ? $"{enumModel.Name} enumeration." : enumModel.Description,
-            ("enum", enumModel.BaseType == IrEnumBaseType.String ? "{string}" : "{number}"),
-            ("remarks", string.IsNullOrEmpty(allowed) ? null : $"Allowed values: {allowed}."));
-
-        // Генерируем union type или enum (с JSDoc-документацией)
-        var unionType = BuildEnumUnionType(enumModel);
-        declarations.Add(new TypeAliasDeclarationNode(
-            name: new IdentifierNode(enumModel.Name),
-            type: unionType,
-            documentation: enumDoc));
-        
-        // Генерируем массив значений enum'а
-        var valuesArray = BuildEnumValuesArray(enumModel);
-        declarations.Add(valuesArray);
-        
-        // Генерируем helper функцию для проверки значений enum'а
-        var typeGuardFunction = BuildEnumTypeGuard(enumModel);
-        declarations.Add(typeGuardFunction);
-        
-        return declarations;
-    }
-    
-    /// <summary>
-    /// Строит VariableDeclarationNode с массивом значений enum'а
-    /// Например: export const ChessboardProjectPropertyTypeValues = ["Property", "Apartment", ...] as const;
-    /// </summary>
-    private VariableDeclarationNode BuildEnumValuesArray(IrEnum enumModel)
-    {
-        // Создаем массив литералов для значений enum'а
-        var elements = enumModel.Values.Select(v =>
-        {
-            // Получаем строковое представление значения
-            var valueStr = v.Value?.ToString()?.Trim() ?? "";
-            
-            if (enumModel.BaseType == IrEnumBaseType.String)
-            {
-                // Для строковых enum'ов создаем строковый литерал
-                return new LiteralExpressionNode(valueStr, LiteralKind.String) as ExpressionNode;
-            }
-            else
-            {
-                // Для числовых enum'ов создаем числовой литерал
-                if (long.TryParse(valueStr, out var longValue))
-                {
-                    return new LiteralExpressionNode(longValue, LiteralKind.Number) as ExpressionNode;
-                }
-                return new LiteralExpressionNode(valueStr, LiteralKind.String) as ExpressionNode;
-            }
-        }).ToImmutableList();
-        
-        // Создаем ArrayLiteralExpressionNode
-        var arrayLiteral = new ArrayLiteralExpressionNode(elements);
-
-        // Имя переменной: EnumName + "Values"
-        var variableName = $"{enumModel.Name}Values";
-
-        // Без явной аннотации типа: "as const satisfies readonly EnumType[]" сохраняет
-        // литеральный кортеж (readonly ["A", "B"]), а не расширяет до readonly string[].
-        // Это позволяет переиспользовать массив в z.enum(...) / v.picklist(...) /
-        // Type.Union(...) внутри схем валидации, не дублируя значения.
-        var enumTypeNode = new SimpleTypeNode(new IdentifierNode(enumModel.Name), isPrimitive: false);
-        var satisfiesType = new ArrayTypeNode(enumTypeNode, isReadOnly: true);
-
-        return new VariableDeclarationNode(
-            name: new IdentifierNode(variableName),
-            declarationKind: VariableDeclarationKind.Const,
-            type: null,
-            initializer: arrayLiteral,
-            documentation: TypeScriptDoc.Block($"All valid {enumModel.Name} values, in declaration order."),
-            isExported: true,
-            asConstSatisfies: true,
-            satisfiesType: satisfiesType);
-    }
-    
-    private UnionTypeNode BuildEnumUnionType(IrEnum enumModel)
-    {
-        var types = enumModel.Values.Select(v =>
-        {
-            // Получаем строковое представление значения
-            // v.Value может быть IOpenApiAny или другим типом, поэтому используем ToString()
-            var valueStr = v.Value?.ToString()?.Trim() ?? "";
-            
-            if (enumModel.BaseType == IrEnumBaseType.String)
-            {
-                return new SimpleTypeNode(
-                    new IdentifierNode("string"),
-                    isPrimitive: true,
-                    literalValue: valueStr) as TypeNode;
-            }
-            
-            if (enumModel.BaseType == IrEnumBaseType.Integer && long.TryParse(valueStr, out var longValue))
-            {
-                return new SimpleTypeNode(
-                    new IdentifierNode("number"),
-                    isPrimitive: true,
-                    literalValue: longValue) as TypeNode;
-            }
-            
-            // Fallback - используем строку (не должно происходить для правильно определенных enum'ов)
-            return BuildSimpleType("string");
-        }).ToImmutableList();
-        
-        return new UnionTypeNode(types);
-    }
-    
-    /// <summary>
-    /// Строит helper функцию для проверки значений enum'а (type guard)
-    /// Например: export const isChangeSource = (value: unknown): value is ChangeSource => ChangeSourceValues.includes(value as ChangeSource);
-    /// </summary>
-    private FunctionDeclarationNode BuildEnumTypeGuard(IrEnum enumModel)
-    {
-        // Имя функции: is{EnumName}
-        var functionName = $"is{enumModel.Name}";
-        
-        // Параметр: value: unknown
-        var valueParameter = new ParameterDeclarationNode(
-            name: new IdentifierNode("value"),
-            type: new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true));
-        
-        // Возвращаемый тип: value is EnumType (type predicate)
-        var enumTypeNode = new SimpleTypeNode(new IdentifierNode(enumModel.Name), isPrimitive: false);
-        
-        // Тело функции: ChangeSourceValues.includes(value as ChangeSource)
-        // 1. ChangeSourceValues - идентификатор массива значений
-        var valuesArrayIdentifier = new IdentifierExpressionNode(new IdentifierNode($"{enumModel.Name}Values"));
-        
-        // 2. .includes - доступ к методу
-        var includesMember = new MemberAccessExpressionNode(
-            @object: valuesArrayIdentifier,
-            member: new IdentifierNode("includes"));
-        
-        // 3. value as ChangeSource - приведение типа
-        var valueIdentifier = new IdentifierExpressionNode(new IdentifierNode("value"));
-        var castExpression = new CastExpressionNode(
-            targetType: enumTypeNode,
-            expression: valueIdentifier,
-            useAsOperator: true); // Используем "as" оператор для TypeScript
-        
-        // 4. .includes(value as ChangeSource) - вызов метода
-        var includesCall = new CallExpressionNode(
-            target: includesMember,
-            arguments: new[] { castExpression as ExpressionNode }.ToImmutableList());
-        
-        // 5. return ChangeSourceValues.includes(value as ChangeSource);
-        var returnStatement = new ReturnStatementNode(value: includesCall);
-        
-        // 6. Блок с return statement
-        var body = new BlockNode(statements: new[] { returnStatement }.ToImmutableList());
-        
-        // Создаем функцию как arrow function
-        return new FunctionDeclarationNode(
-            name: new IdentifierNode(functionName),
-            returnType: enumTypeNode,
-            parameters: new[] { valueParameter }.ToImmutableList(),
-            body: body,
-            isArrowFunction: true,
-            documentation: new CommentNode($"Type guard function to check if a value is a valid {enumModel.Name}."),
-            isExported: true,
-            isTypePredicate: true,
-            typePredicateParameterName: "value");
-    }
-    
-    /// <summary>Maps a primitive to its wire type or to the opt-in decoded instant type.</summary>
+    /// <summary>Maps a primitive to its wire type or the type selected by its time adapter.</summary>
     /// <param name="primitiveType">The primitive and its OpenAPI format.</param>
     /// <returns>The TypeScript type used in this builder's declarations.</returns>
     private TypeNode BuildPrimitiveType(IrPrimitiveType primitiveType)
     {
-        if (TimeProjection != null && primitiveType.PrimitiveKind == IrPrimitiveKind.DateTime)
-            return new SimpleTypeNode(new(DateTimeProjection.Instant));
+        if (TimeProjection?.Primitive(primitiveType) is { } projection)
+            return new SimpleTypeNode(new(projection.Type));
 
         if (_options?.ExactJsonNumbers == true && TypeScriptExactJson.IsExact(primitiveType))
             return TypeScriptExactJson.LosslessNumber();
@@ -780,9 +658,18 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         return new UnionTypeNode(types);
     }
 
+    /// <summary>Intersects each distinct constraint in declaration order without losing optional or nullable branches.</summary>
+    /// <param name="intersectionType">The unrendered value constraints, possibly repeated through a diamond of references.</param>
+    /// <returns>A single value, an ordered intersection, or unknown for a vacuous constraint.</returns>
     private TypeNode BuildIntersectionType(IrIntersectionType intersectionType)
     {
-        var types = intersectionType.Types.Select(BuildType).ToImmutableList();
+        var unique = new List<IrType>();
+        foreach (var candidate in intersectionType.Types)
+        {
+            if (!unique.Any(value => IrTypeComparer.AreSemanticallyEqual(value, candidate, ignorePresence: false)))
+                unique.Add(candidate);
+        }
+        var types = unique.Select(BuildType).ToImmutableList();
         if (types.Count == 0)
             return new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true);
         if (types.Count == 1)
@@ -1000,7 +887,8 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
     /// <summary>Determines whether the transport uses the shared operation parameter object.</summary>
     /// <param name="transport">The explicitly selected transport.</param>
     /// <returns>Whether to emit a params-object function signature.</returns>
-    private static bool UseParamsStyleEndpointTransport(string transport) => transport is "axios" or "fetch";
+    private static bool UseParamsStyleEndpointTransport(string transport) =>
+        transport is TypeScriptOptionIds.Transport.Axios or TypeScriptOptionIds.Transport.Fetch or TypeScriptOptionIds.Transport.Solid;
 
     private string InferDefaultEndpointTransport()
     {
@@ -1059,7 +947,8 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         imports = transport switch
         {
             "axios" => AddAxiosAndParamsImports(imports, operation, fileOrganization),
-            "fetch" => AddFetchAndParamsImports(imports, operation, fileOrganization),
+            TypeScriptOptionIds.Transport.Fetch or TypeScriptOptionIds.Transport.Solid =>
+                AddFetchAndParamsImports(imports, operation, fileOrganization, transport),
             _ => imports
         };
 
@@ -1168,7 +1057,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
 
         AddCommonEndpointImports(result, operation, fileOrganization);
         AddExactJsonImport(result, operation, needsResponseCodec: HasExactAxiosResponse(operation));
-        if (_options?.AxiosDiagnostics == true)
+        if (_options?.UsesTransportDiagnostics(TypeScriptOptionIds.Transport.Axios) == true)
         {
             var module = TypeScriptResponseParsing.RelativeModule(fileOrganization, TypeScriptResponseParsing.AxiosDiagnosticsModule);
             result.Add(new ImportNode([new IdentifierNode("createValioAxiosCall")], module, ImportKind.Named));
@@ -1181,19 +1070,26 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         return result;
     }
 
-    /// <summary>
-    /// Импорты для fetch endpoint: params, results, zod — по смыслу как axios; опционально кастомный fetcher.
-    /// </summary>
+    /// <summary>Collects the types, validators and runtime helpers used by a Fetch or SolidStart operation.</summary>
+    /// <param name="existingImports">The imports already required by the operation.</param>
+    /// <param name="operation">The endpoint contract.</param>
+    /// <param name="fileOrganization">The generated directory layout.</param>
+    /// <param name="transport">The Fetch-based transport selecting the diagnostic profile.</param>
+    /// <returns>All imports for the operation module.</returns>
     private IReadOnlyList<ImportNode> AddFetchAndParamsImports(
         IReadOnlyList<ImportNode> existingImports,
         IrOperation operation,
-        FileOrganization? fileOrganization)
+        FileOrganization? fileOrganization,
+        string transport)
     {
         var result = new List<ImportNode>();
 
         AddCommonEndpointImports(result, operation, fileOrganization);
         AddExactJsonImport(result, operation, needsResponseCodec: operation.Responses.Any(r => r.Type != null)
             && !operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase));
+        if (_options?.UsesTransportDiagnostics(transport) == true)
+            result.AddRange(TypeScriptCallDiagnostics.Imports(
+                TypeScriptResponseParsing.RelativeModule(fileOrganization, TypeScriptCallDiagnostics.ModulePath), stripObserver: true));
         if (TypeScriptResponseParsing.Enabled(operation, _options))
             result.AddRange(TypeScriptResponseParsing.Imports(fileOrganization, axios: false, emitHook: _options!.EmitResponseParseErrorHook));
         result.AddRange(existingImports);
@@ -1333,8 +1229,8 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
             TypeNode optionsType = new SimpleTypeNode(new IdentifierNode(optionsTypeName), isPrimitive: false, isNullable: false, isOptional: false);
             if (TypeScriptResponseParsing.Enabled(operation, _options) && _options!.EmitResponseParseErrorHook)
                 optionsType = TypeScriptResponseParsing.OptionsType(optionsType, axios: transport == "axios");
-            if (transport == TypeScriptOptionIds.Transport.Axios && _options?.AxiosDiagnostics == true)
-                optionsType = new IntersectionTypeNode([optionsType, new SimpleTypeNode(new IdentifierNode("ValioCallOptions"))]);
+            if (_options?.UsesTransportDiagnostics(transport) == true)
+                optionsType = new IntersectionTypeNode([optionsType, TypeScriptCallDiagnostics.OptionsType()]);
             var optionsDoc = transport == "axios"
                 ? "Optional Axios request config (headers, timeout, etc.)"
                 : "Optional RequestInit (headers, credentials, etc.)";
@@ -1406,7 +1302,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         return transport switch
         {
             "axios" => BuildAxiosFunctionBody(operation),
-            "fetch" => BuildFetchFunctionBody(operation),
+            TypeScriptOptionIds.Transport.Fetch or TypeScriptOptionIds.Transport.Solid => BuildFetchFunctionBody(operation, transport),
             _ => null
         };
     }
@@ -1417,7 +1313,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
     private BlockNode BuildAxiosFunctionBody(IrOperation operation)
     {
         var statements = new List<StatementNode>();
-        var diagnostics = _options?.AxiosDiagnostics == true;
+        var diagnostics = _options?.UsesTransportDiagnostics(TypeScriptOptionIds.Transport.Axios) == true;
         var ctx = PrepareHttpParamSourcesWithOptionalZod(operation, diagnostics);
         statements.AddRange(ctx.LeadingStatements);
 
@@ -1432,14 +1328,16 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
 
         var paramsSource = new Axios.Models.AxiosConfigParamsSource(routeSource, querySource, bodySource, headersSource);
         var axiosBuilder = new Axios.Ast.Builders.AxiosAstBuilder(DocumentContext, _namingConverter, BuildType);
-        var formArrays = operation.QueryParameters.Where(TypeScriptQueryString.IsFormArray).ToArray();
+        var inlineQuery = operation.Path.Contains('?') || operation.Path.Contains('#')
+            ? operation.QueryParameters.ToArray()
+            : operation.QueryParameters.Where(TypeScriptQueryString.IsFormArray).ToArray();
         var wireQueryParameters = operation.QueryParameters;
         ExpressionNode? requestUrl = null;
-        if (formArrays.Length > 0)
+        if (inlineQuery.Length > 0)
         {
-            requestUrl = TypeScriptQueryString.AppendQueryToUrl(new IrOperation(operation) { QueryParameters = formArrays },
+            requestUrl = TypeScriptQueryString.AppendQueryToUrl(new IrOperation(operation) { QueryParameters = inlineQuery },
                 axiosBuilder.BuildUrlWithSource(operation, routeSource), querySource, ctx.QueryMayBeUndefined, statements);
-            wireQueryParameters = operation.QueryParameters.Where(parameter => !TypeScriptQueryString.IsFormArray(parameter)).ToArray();
+            wireQueryParameters = operation.QueryParameters.Except(inlineQuery).ToArray();
         }
         var configNode = axiosBuilder.BuildAxiosConfigWithParams(operation, paramsSource,
             _options?.ExactJsonNumbers == true, requestUrl, wireQueryParameters);
@@ -1607,6 +1505,8 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                 var isSuccessful = statusCode >= 200 && statusCode < 300;
                 var parseCall = TypeScriptResponseMedia.SelectBody(operation, resp,
                     variant => BuildStatusResultBody(operation, variant, responseDataRef));
+                if (readsAxiosText && !_validation.IsEnabled && resp.Type is not null)
+                    parseCall = DeclaredResultBody(operation, resp, parseCall);
                 if (_validation.IsEnabled && !ReferenceEquals(parseCall, responseDataRef))
                 {
                     if (parsingPolicy)
@@ -1689,16 +1589,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
         if (!diagnostics)
             return new BlockNode(statements.ToImmutableList());
 
-        var observer = new MemberAccessExpressionNode(Id("options"), new IdentifierNode("onValioDiagnostic"), useOptionalChaining: true);
-        var call = new VariableDeclarationStatementNode(new IdentifierNode("valioCall"),
-            initializer: new CallExpressionNode(Id("createValioAxiosCall"), [
-                Str(operation.OriginalMethodName), Str(operation.HttpMethod.ToUpperInvariant()), Str(operation.Path), observer
-            ]));
-        var failure = new ThrowStatementNode(new CallExpressionNode(Member(Id("valioCall"), "failure"), [Id("cause")]));
-        var guarded = new TryCatchStatementNode(new BlockNode(statements), [
-            new CatchClauseNode(new BlockNode([failure]), exceptionVariable: new IdentifierNode("cause"))
-        ]);
-        return new BlockNode([call, guarded]);
+        return TypeScriptCallDiagnostics.Guard(operation, TypeScriptOptionIds.Transport.Axios, new BlockNode(statements));
     }
 
     /// <summary>
@@ -1718,6 +1609,25 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
     /// </summary>
     private ExpressionNode CreateParseCall(string schemaName, ExpressionNode input) =>
         _validation.ValidateNamed(schemaName, input);
+
+    /// <summary>
+    /// Narrows the JSON reader's unknown value only after selecting an exact status in a client
+    /// that explicitly omits runtime validation. References its result declaration so that model
+    /// imports and alternative media types cannot drift between the endpoint and the result.
+    /// </summary>
+    /// <param name="operation">Operation that owns the results module.</param>
+    /// <param name="response">Selected numeric response variant.</param>
+    /// <param name="body">Decoded value at the unchecked contract boundary.</param>
+    /// <returns>A type-only reference to the selected variant's body.</returns>
+    private CastExpressionNode DeclaredResultBody(IrOperation operation, IrResponse response, ExpressionNode body)
+    {
+        var module = $"./{_namingConverter.ToCamelCase(operation.OriginalMethodName)}.results";
+        var variant = TypeScriptResultsAstBuilder.ResultVariantName(_namingConverter, operation.MethodName, response.StatusCode);
+        var declaration = new ImportTypeNode(module, new IdentifierNode(variant));
+        var member = new SimpleTypeNode(new IdentifierNode("string"), literalValue: "body");
+        var type = new IndexedAccessTypeNode(declaration, member);
+        return new CastExpressionNode(type, body, useAsOperator: true);
+    }
 
     /// <summary>Builds a per-status body, preserving bodyless variants and applying named validation schemas.</summary>
     /// <param name="operation">The operation whose response is validated.</param>

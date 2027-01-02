@@ -33,6 +33,9 @@ public sealed class GotClientAstBuilder : AstBuilderBase
     /// <summary>Настроенный режим проверки UUID.</summary>
     private readonly string? _uuidFormat;
 
+    /// <summary>Enables per-call observation without modifying native request options.</summary>
+    private readonly bool _diagnostics;
+
 
     /// <summary>Creates a GotClientAstBuilder for one finalized IR document.</summary>
     /// <param name="documentContext">The shared immutable indexes of the finalized IR document.</param>
@@ -46,6 +49,7 @@ public sealed class GotClientAstBuilder : AstBuilderBase
         _namingConverter = namingConverter ?? throw new ArgumentNullException(nameof(namingConverter));
         _validation = Validation.ClientValidationStrategyFactory.Create(options);
         _uuidFormat = options?.UuidFormat;
+        _diagnostics = options?.UsesTransportDiagnostics(TypeScriptOptionIds.Transport.Got) == true;
 
         var typeBuilder = new TypeScriptAstBuilder(documentContext, namingConverter, options);
         _paramsBuilder = new TypeScriptParamsAstBuilder(documentContext, namingConverter, typeBuilder.BuildType);
@@ -101,6 +105,9 @@ public sealed class GotClientAstBuilder : AstBuilderBase
 
         // Runtime-импорты библиотеки (z / v / Type / Value) — зависят от генерируемых выражений.
         imports.AddRange(TypeScriptClientValidation.Imports(_validation, fileOrganization, operation));
+        if (_diagnostics)
+            imports.AddRange(TypeScriptCallDiagnostics.Imports(
+                TypeScriptResponseParsing.RelativeModule(fileOrganization, TypeScriptCallDiagnostics.ModulePath)));
         imports.AddRange(_validation.RuntimeImports(
             ClientInlineConstructedTypes(operation),
             hasParams: operation.PathParameters.Count > 0 || operation.QueryParameters.Count > 0,
@@ -192,12 +199,15 @@ public sealed class GotClientAstBuilder : AstBuilderBase
             isRequired: false));
 
         parameters.Add(TypeScriptHttpClientInjection.Parameter(Simple("Got")));
+        if (_diagnostics)
+            parameters.Add(TypeScriptNativeCall.CallOptions());
 
+        var body = BuildOperationFunctionBody(operation, hasResultType);
         return new FunctionDeclarationNode(
             name: new IdentifierNode(operation.MethodName),
             returnType: new GenericTypeNode(new IdentifierNode("Promise"), ImmutableList.Create(returnType)),
             parameters: parameters.ToImmutable(),
-            body: BuildOperationFunctionBody(operation, hasResultType),
+            body: _diagnostics ? TypeScriptCallDiagnostics.Guard(operation, TypeScriptOptionIds.Transport.Got, body, "callOptions") : body,
             isAsync: true,
             documentation: BuildDocumentation(operation),
             isExported: true);
@@ -216,6 +226,9 @@ public sealed class GotClientAstBuilder : AstBuilderBase
         if (_validation.IsEnabled)
             TypeScriptClientValidation.AddRequest(_validation, operation, _namingConverter.ToPascalCase(operation.MethodName), sources, statements);
 
+        if (_diagnostics)
+            statements.Add(TypeScriptCallDiagnostics.Mark("serializing"));
+
         if (operation.RequestBody is { IsForm: true } requestBody && sources.BodySource != null)
         {
             sources.BodySource = TypeScriptFormBody.Build(requestBody, sources.BodySource, ModelsByName, EnumNames, statements);
@@ -225,25 +238,19 @@ public sealed class GotClientAstBuilder : AstBuilderBase
         statements.Add(new VariableDeclarationStatementNode(
             new IdentifierNode("requestUrl"),
             type: null,
-            initializer: TypeScriptRequestPath.BuildUrl(operation, sources.RouteSource)));
+            initializer: TypeScriptQueryString.BuildNativeUrl(operation, sources, statements)));
         statements.Add(new BlankLineStatementNode());
 
+        var options = BuildGotOptionsExpression(operation, sources, hasResultType);
         var gotCall = new CallExpressionNode(
             Id("httpClient"),
             ImmutableList.Create<ExpressionNode>(
                 Id("requestUrl"),
-                BuildGotOptionsExpression(operation, sources, hasResultType)));
+                _diagnostics ? TypeScriptNativeCall.BindOptions(statements, options) : options));
 
+        TypeScriptNativeCall.Dispatch(statements, gotCall, hasResultType, _diagnostics, "statusCode", TypeScriptNativeCall.Headers(options));
         if (!hasResultType)
-        {
-            statements.Add(new ExpressionStatementNode(new AwaitExpressionNode(gotCall)));
             return new BlockNode(statements.ToImmutableList());
-        }
-
-        statements.Add(new VariableDeclarationStatementNode(
-            new IdentifierNode("response"),
-            type: null,
-            initializer: new AwaitExpressionNode(gotCall)));
 
         var data = new CastExpressionNode(Simple("unknown", isPrimitive: true), Member(Id("response"), "body"), useAsOperator: true);
         statements.Add(new VariableDeclarationStatementNode(
@@ -252,6 +259,8 @@ public sealed class GotClientAstBuilder : AstBuilderBase
             initializer: TypeScriptNativePayload.Read(operation, statements, data, node: true, buffered: "body")));
         statements.Add(new BlankLineStatementNode());
 
+        if (_diagnostics)
+            TypeScriptNativeCall.Decoded(statements, Id("responseData"), _validation.IsEnabled);
         AddStatusResultBranches(operation, statements);
         statements.Add(BuildFallbackResult(operation));
 

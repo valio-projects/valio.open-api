@@ -32,6 +32,8 @@ public sealed class TypeScriptDateTimeAdapterOptionsTests
     [TestCase("dayjs", null, TypeScriptOptionIds.DateTimeAdapter.Dayjs)]
     [TestCase("dayjs", "zod4", TypeScriptOptionIds.DateTimeAdapter.Dayjs)]
     [TestCase("date", null, TypeScriptOptionIds.DateTimeAdapter.Date)]
+    [TestCase(" Luxon ", "zod4", TypeScriptOptionIds.DateTimeAdapter.Luxon)]
+    [TestCase("temporal", null, TypeScriptOptionIds.DateTimeAdapter.Temporal)]
     [TestCase(" Date ", "Zod4", TypeScriptOptionIds.DateTimeAdapter.Date)]
     public void ParseOptions_EnabledAdapterUsesZod4(string adapter, string? validation, string expectedAdapter)
     {
@@ -118,6 +120,7 @@ public sealed class TypeScriptDateTimeAdapterOptionsTests
         description.Kind.Should().Be(OptionKind.EnumSingle);
         description.DefaultValue.Should().Be(TypeScriptOptionIds.DateTimeAdapter.None);
         description.Choices!.Select(choice => choice.Id).Should().Equal(
-            TypeScriptOptionIds.DateTimeAdapter.None, TypeScriptOptionIds.DateTimeAdapter.Dayjs, TypeScriptOptionIds.DateTimeAdapter.Date);
+            TypeScriptOptionIds.DateTimeAdapter.None, TypeScriptOptionIds.DateTimeAdapter.Dayjs, TypeScriptOptionIds.DateTimeAdapter.Date,
+            TypeScriptOptionIds.DateTimeAdapter.Luxon, TypeScriptOptionIds.DateTimeAdapter.Temporal);
     }
 }

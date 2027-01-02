@@ -7,6 +7,40 @@ public sealed class TypeScriptGenerationOptions
     /// <value>False to retain the native exceptions and request options of existing clients.</value>
     public bool AxiosDiagnostics { get; set; }
 
+    /// <summary>Enables stage-aware diagnostics on every selected HTTP transport.</summary>
+    /// <value>False keeps the native transport flow unless the Axios-only option is enabled.</value>
+    public bool TransportDiagnostics { get; set; }
+
+    /// <summary>Includes OpenTelemetry instruments for diagnostic events from selected HTTP clients.</summary>
+    /// <value>False for hosts that already instrument HTTP through the transport itself.</value>
+    public bool TransportOpenTelemetry { get; set; }
+
+    /// <summary>Emits lifecycle, typed errors and event subscriptions for declared SignalR hubs.</summary>
+    /// <value>False unless the project explicitly requests the framework-independent API.</value>
+    public bool SignalRDiagnostics { get; set; }
+
+    /// <summary>Validates positional arguments, results and notifications at the SignalR boundary.</summary>
+    /// <value>False for unchecked clients. True enables diagnostics and selects Zod 4 unless explicitly configured.</value>
+    public bool SignalRValidation { get; set; }
+
+    /// <summary>Includes the OpenTelemetry bridge and enables the underlying observation API.</summary>
+    /// <value>False keeps the client independent of the OpenTelemetry packages.</value>
+    public bool SignalROpenTelemetry { get; set; }
+
+    /// <summary>Lists the state adapters to emit alongside the framework-independent SignalR API.</summary>
+    /// <value>Distinct lowercase names of explicitly selected web frameworks.</value>
+    public IReadOnlyList<string> SignalRFrameworks { get; set; } = [];
+
+    /// <summary>Determines whether any selected feature needs a per-connection observation store.</summary>
+    /// <value>True when a project requests callbacks, telemetry or reactive views.</value>
+    internal bool UsesSignalRDiagnostics => SignalRDiagnostics || SignalRValidation || SignalROpenTelemetry || SignalRFrameworks.Count > 0;
+
+    /// <summary>Tests the diagnostic policy for an individual generated HTTP operation.</summary>
+    /// <param name="transport">A stable transport identifier from <see cref="TypeScriptOptionIds.Transport"/>.</param>
+    /// <returns>True when all clients or this specific Axios profile opt into typed call errors.</returns>
+    internal bool UsesTransportDiagnostics(string transport) =>
+        TransportDiagnostics || TransportOpenTelemetry || (AxiosDiagnostics && transport == TypeScriptOptionIds.Transport.Axios);
+
     /// <summary>Whether to normalize request and response validation failures into safe structural diagnostics.</summary>
     /// <value>False by default. Enabling this without choosing a validator selects Zod 4.</value>
     public bool DetailedValidation { get; set; }
@@ -32,21 +66,50 @@ public sealed class TypeScriptGenerationOptions
     public bool EmitResponseParseErrorHook { get; set; }
 
     public List<string> Transports { get; set; } = ["fetch"];
-    public string EnumFormat { get; set; } = "union";
+
+    /// <summary>Configures named enum access while keeping the same scalar wire values and validation schema.</summary>
+    /// <value>One of the identifiers from <see cref="TypeScriptOptionIds.EnumFormat"/>. Defaults to a literal union.</value>
+    public string EnumFormat
+    {
+        get;
+        set => field = TypeScriptOptionIds.EnumFormat.Normalize(value);
+    } = TypeScriptOptionIds.EnumFormat.Union;
 
     /// <summary>Selects optional schemas that adapt OpenAPI date-time values alongside the string-based HTTP contracts.</summary>
-    /// <value>One of <c>none</c>, <c>dayjs</c> or <c>date</c>. Defaults to <c>none</c>.</value>
+    /// <value>One of <c>none</c>, <c>dayjs</c>, <c>date</c>, <c>luxon</c> or <c>temporal</c>. Defaults to <c>none</c>.</value>
     public string DateTimeAdapter { get; set; } = TypeScriptOptionIds.DateTimeAdapter.None;
 
     /// <summary>Indicates whether the selected adapter generates date-time codecs.</summary>
-    /// <value>True when the adapter is set to Day.js or JavaScript Date.</value>
-    internal bool UsesDateTimeAdapter => DateTimeAdapter is TypeScriptOptionIds.DateTimeAdapter.Dayjs or TypeScriptOptionIds.DateTimeAdapter.Date;
+    /// <value>True when a supported timestamp provider was explicitly selected.</value>
+    internal bool UsesDateTimeAdapter => DateTimeAdapter is TypeScriptOptionIds.DateTimeAdapter.Dayjs
+        or TypeScriptOptionIds.DateTimeAdapter.Date or TypeScriptOptionIds.DateTimeAdapter.Luxon
+        or TypeScriptOptionIds.DateTimeAdapter.Temporal;
+
+    /// <summary>Chooses a provider for calendar dates and local times independently of absolute instants.</summary>
+    /// <value>Either <c>none</c> (default) or <c>temporal</c>.</value>
+    public string CalendarAdapter { get; set; } = TypeScriptOptionIds.CalendarAdapter.None;
+
+    /// <summary>Indicates whether calendar fields should gain typed counterparts.</summary>
+    /// <value>True for the Temporal calendar provider.</value>
+    internal bool UsesCalendarAdapter => CalendarAdapter == TypeScriptOptionIds.CalendarAdapter.Temporal;
+
+    /// <summary>Chooses the projection for a string that carries an ISO 8601 duration.</summary>
+    /// <value>Either <c>none</c> (default) or <c>temporal</c>.</value>
+    public string DurationAdapter { get; set; } = TypeScriptOptionIds.DurationAdapter.None;
+
+    /// <summary>Indicates whether duration fields should gain a bidirectional codec.</summary>
+    /// <value>True for a configured Temporal duration provider.</value>
+    internal bool UsesDurationAdapter => DurationAdapter == TypeScriptOptionIds.DurationAdapter.Temporal;
+
+    /// <summary>Indicates whether the SDK needs bidirectional schema projections.</summary>
+    /// <value>True for any selected provider, including calendar-only or duration-only SDKs.</value>
+    internal bool UsesTimeProjection => UsesCalendarAdapter || UsesDateTimeAdapter || UsesDurationAdapter;
 
     /// <summary>Chooses the runtime schema library for models and operations.</summary>
     /// <value>The configured library, or Zod 4 when detailed validation or a date-time adapter is selected without a library.</value>
     public string? ValidationLibrary
     {
-        get => field ?? (DetailedValidation || UsesDateTimeAdapter ? TypeScriptOptionIds.Validation.Zod4 : null);
+        get => field ?? (DetailedValidation || UsesTimeProjection || SignalRValidation ? TypeScriptOptionIds.Validation.Zod4 : null);
         set;
     }
     public string? QueryWrapper { get; set; }
