@@ -184,7 +184,8 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
     /// <para>
     /// With one, <c>TData</c> becomes the exported result alias, declared as the union of the bodies of the
     /// successful (2xx) variants of the result union — <c>Extract&lt;{Op}Results, { isSuccessful: true }&gt;["body"]</c>,
-    /// with a documented bodyless success represented by <c>null</c> for queries and <c>undefined</c> for mutations.
+    /// with a bodyless success represented by <c>null</c> for queries and <c>undefined</c> for mutations.
+    /// The same response variants as the client account for success ranges, HEAD and status-specific content rules.
     /// The unwrap function runs first so HTTP failures still reject the query or mutation.
     /// </para>
     /// <para>
@@ -211,8 +212,8 @@ public sealed class TanStackQueryHookAstBuilder : AstBuilderBase
         }
 
         var unwrap = _resultUnwrap;
-        var normalizeEmpty = !isMutation && operation.Responses.Any(response =>
-            response.Type == null && int.TryParse(response.StatusCode, out var status) && status is >= 200 and < 300);
+        var normalizeEmpty = !isMutation && TypeScriptResponseBody.Variants(operation).Any(response =>
+            response.Type is null && TypeScriptResponseBody.IsSuccess(response.StatusCode));
         var clientType = _typeBuilder.BuildDataType(resultTypeName);
         var successful = new TypeLiteralNode([
             new TypeLiteralMember("isSuccessful", new SimpleTypeNode(new("boolean"), isPrimitive: true, literalValue: true))

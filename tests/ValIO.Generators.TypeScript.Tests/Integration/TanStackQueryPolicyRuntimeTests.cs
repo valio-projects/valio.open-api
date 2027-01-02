@@ -120,6 +120,89 @@ public sealed class TanStackQueryPolicyRuntimeTests
         output.Should().Contain("empty query success cached");
     }
 
+    /// <summary>Checks projected queries against the same effective success variants as the generated Fetch client.</summary>
+    /// <returns>Strict consumer checks and real QueryClient assertions for ordinary and infinite reads.</returns>
+    [Test]
+    [Category("NodeIntegration")]
+    public async Task UnwrappedQueriesCacheEmptyRangesHeadAndProtocolOverridesAsNull()
+    {
+        using var harness = new PipelineTestHarness();
+        var document = await OpenApiFixture.LoadAsync("Transport/bodyless-range-3.1.json");
+        var paths = document.Paths!;
+        // Isolate protocol overrides from any other explicitly empty successful response.
+        paths["/range"].Operations![HttpMethod.Get].Responses!.Remove("202");
+        var exact = paths["/exact"].Operations![HttpMethod.Get].Responses!;
+        exact["204"] = exact["205"] = exact["200"];
+        var empty = await OpenApiFixture.LoadAsync("NativeClients/requests-3.1.json");
+        paths["/slow"] = empty.Paths!["/slow"];
+        paths["/ping"] = empty.Paths["/ping"];
+        paths["/ping"].Operations![HttpMethod.Post].Responses!["204"] = exact["200"];
+        var generated = await harness.RunAsync(document, new TypeScriptGenerationOptions
+        {
+            Transports = ["fetch"], QueryWrapper = "tanstack-react",
+            TanStack = new() { ResultUnwrapName = "unwrap", ResultUnwrapPath = "../../unwrap.ts" }
+        });
+        generated.GeneratedFiles.Add(UnwrapModule());
+        var consumer = new GeneratedFile("consumer.ts", """
+            import type { ReadMixedQueryResult, InspectMixedQueryResult, ReadRangeQueryResult,
+              ReadFallbackQueryResult, ReadExactQueryResult, SlowQueryResult, PingMutationResult } from './index';
+            type Same<A, B> = [A, B] extends [B, A] ? true : false;
+            type Expect<T extends true> = T;
+            type Results = [
+              Expect<Same<ReadMixedQueryResult, string | null>>,
+              Expect<Same<InspectMixedQueryResult, null>>,
+              Expect<Same<ReadRangeQueryResult, string | number | null>>,
+              Expect<Same<ReadFallbackQueryResult, null>>,
+              Expect<Same<ReadExactQueryResult, string | null>>,
+              Expect<Same<SlowQueryResult, null>>,
+              Expect<Same<PingMutationResult, undefined>>
+            ];
+            """);
+        await GeneratedTypeScriptCompiler.Compile([.. generated.GeneratedFiles, consumer],
+            "unwrapped success ranges, HEAD and protocol overrides", noUncheckedIndexedAccess: true);
+        var output = await GeneratedTypeScriptRuntime.Run(generated, """
+            const { QueryClient } = require('@tanstack/react-query');
+            const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+            const hooks = name => require(path.join(root, 'api', name, name + '.query.js'));
+            async function check(name, status, data) {
+              const label = name + ' ' + status;
+              const expected = data === undefined ? null : data;
+              globalThis.fetch = async () => data === undefined
+                ? new Response(null, { status }) : Response.json(data, { status });
+              const api = hooks(name);
+              const get = 'get' + name[0].toUpperCase() + name.slice(1);
+              const query = api[get + 'QueryOptions']();
+              assert.equal(await cache.fetchQuery(query), expected, label);
+              assert.equal(cache.getQueryState(query.queryKey).status, 'success', label);
+              assert.equal(cache.getQueryData(query.queryKey), expected, label);
+              const pages = await cache.fetchInfiniteQuery(api[get + 'InfiniteQueryOptions']());
+              assert.deepEqual(pages.pages, [expected], label);
+            }
+            (async () => {
+              await check('readMixed', 200, '');
+              await check('readMixed', 201);
+              await check('readFallback', 299);
+              await check('inspectMixed', 200);
+              await check('inspectMixed', 201);
+              await check('readRange', 201, 0);
+              for (const status of [204, 205]) {
+                await check('readRange', status);
+                await check('readExact', status);
+              }
+              await check('slow', 204);
+              globalThis.fetch = async () => new Response(null, { status: 204 });
+              assert.equal(await hooks('ping').getPingMutationOptions().mutationFn(), undefined);
+              globalThis.fetch = async () => Response.json('missing', { status: 404 });
+              const failed = hooks('readMixed').getReadMixedQueryOptions();
+              await assert.rejects(cache.fetchQuery(failed), /failed response reached unwrap/);
+              assert.equal(cache.getQueryData(failed.queryKey), null);
+              cache.clear();
+              console.log('effective query results passed');
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """, "@tanstack/react-query");
+        output.Should().Contain("effective query results passed");
+    }
+
     /// <summary>Checks cursor validation and safe HTTP errors before exposing a projected page to TanStack.</summary>
     /// <returns>A task completed after compilation and execution with a local Axios adapter.</returns>
     [Test]

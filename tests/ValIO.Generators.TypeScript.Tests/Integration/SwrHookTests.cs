@@ -56,7 +56,7 @@ public sealed class SwrHookTests
         fetcher.BodyExpression.Should().BeOfType<CallExpressionNode>().Which.Arguments.Should().HaveCount(5);
     }
 
-    /// <summary>Checks positive and negative consumer contracts against the actual SWR and client declarations.</summary>
+    /// <summary>Checks typed and empty success variants against the actual SWR and client declarations.</summary>
     /// <param name="transport">The transport whose native request and client types must be preserved.</param>
     /// <param name="diagnostics">Whether the transport also accepts a diagnostic observer.</param>
     /// <returns>The compiler assertion over all emitted modules and the consumer.</returns>
@@ -89,7 +89,8 @@ public sealed class SwrHookTests
               swr: { revalidateOnFocus: false, onSuccess(value) { const result: ResolveRepositoryRefSwrData = value; void result; } }
             };
             const read: SWRResponse<Awaited<ReturnType<typeof resolveRepositoryRef>>, unknown> = useResolveRepositoryRef(params, options);
-            if (read.data?.isSuccessful) { const ok: boolean = read.data.body.ok; void ok; }
+            if (read.data?.isSuccessful && read.data.status === 200) { const ok: boolean = read.data.body.ok; void ok; }
+            if (read.data?.isSuccessful && read.data.status === 204) { const body: undefined = read.data.body; void body; }
             const empty: null | undefined = useSlow().data;
             const mutation = useMixed({ swr: { onSuccess(value) { const result: MixedSwrData = value; void result; } } });
             const pending: Promise<Awaited<ReturnType<typeof mixed>>> = mutation.trigger({ body: 'value' });
@@ -108,7 +109,7 @@ public sealed class SwrHookTests
             noUncheckedIndexedAccess: true);
     }
 
-    /// <summary>Captures the fetchers through SWR middleware during React rendering and calls the real generated client.</summary>
+    /// <summary>Exercises generated fetchers through React middleware, distinguishing void reads from empty result envelopes.</summary>
     /// <returns>The asynchronous runtime checks.</returns>
     [Test, Category("NodeIntegration")]
     public async Task SwrUsesNativeCacheIdentityAndPreservesTheHttpBoundary()
@@ -191,6 +192,9 @@ public sealed class SwrHookTests
               assert.equal(control.signal.aborted, false);
               const empty = render(() => useSlow({ client: async () => new Response(null, { status: 204 }) }));
               assert.equal(await empty.fetcher(empty.key), null);
+              const probe = render(() => useRead(params, { client: async () => new Response(null, { status: 204 }) }));
+              assert.deepEqual(await probe.fetcher(probe.key),
+                { status: 204, body: undefined, isSuccessful: true, isFailed: false });
               const mutation = render(() => useMixed({ client: async (url, init) => {
                 assert.equal(init.method, 'POST');
                 assert.equal(init.body, JSON.stringify('wire'));
@@ -209,7 +213,7 @@ public sealed class SwrHookTests
         output.Should().Contain("SWR React transport passed");
     }
 
-    /// <summary>Combines the shared route, mixed-status and bodyless operation fixtures for one SWR consumer.</summary>
+    /// <summary>Combines mixed statuses, an erroneous representation on 204 and void operations for one SWR consumer.</summary>
     /// <param name="transport">The client implementation wrapped by the hooks.</param>
     /// <param name="diagnostics">Whether to generate the native observer and its typed call errors.</param>
     /// <returns>The emitted client and SWR modules.</returns>
@@ -218,6 +222,8 @@ public sealed class SwrHookTests
         using var harness = new PipelineTestHarness();
         var document = await OpenApiFixture.LoadAsync("TypeScript/path-segment-encoding.json");
         var paths = document.Paths!;
+        var responses = paths["/repositories/{id}/resolve"].Operations![HttpMethod.Get].Responses!;
+        responses["204"] = responses["200"];
         paths["/repositories/{id}/resolve"].Operations![HttpMethod.Get].Parameters!.Add(new OpenApiParameter
         {
             Name = "X-Request-ID", In = Microsoft.OpenApi.ParameterLocation.Header,

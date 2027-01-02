@@ -42,7 +42,7 @@ public sealed class TanStackQueryReviewTests
 
     /// <summary>Executes generated callbacks and the Fetch transport with only the UI hook registration replaced.</summary>
     /// <param name="framework">The framework that registers the query and mutation callbacks.</param>
-    /// <returns>Assertions for successful empty results, observer events and in-flight cancellation.</returns>
+    /// <returns>Assertions for empty query data, HEAD result envelopes, observer events and in-flight cancellation.</returns>
     [TestCase("tanstack-vue")]
     [TestCase("tanstack-angular")]
     [TestCase("tanstack-solid")]
@@ -63,6 +63,7 @@ public sealed class TanStackQueryReviewTests
               return loadDependency.call(this, request, ...args);
             };
             const { usePing } = require(path.join(root, "api/ping/ping.query.js"));
+            const { useInspectPing } = require(path.join(root, "api/inspectPing/inspectPing.query.js"));
             const { useResetState } = require(path.join(root, "api/resetState/resetState.query.js"));
             nativeModuleLoader._load = loadDependency;
             const events = [];
@@ -79,6 +80,8 @@ public sealed class TanStackQueryReviewTests
               };
               assert.equal(query.retry, false);
               assert.equal(await query.queryFn({ signal }), null);
+              assert.deepEqual(await useInspectPing().queryFn({ signal }),
+                { status: 204, body: undefined, isSuccessful: true, isFailed: false });
               assert.equal(await mutation.mutationFn(), undefined);
               assert.deepEqual(events, ["request_sent", "response_received", "request_sent", "response_received"]);
               globalThis.fetch = (_, init) => new Promise((resolve, reject) => {
@@ -220,7 +223,7 @@ public sealed class TanStackQueryReviewTests
     private static string Module(GenerationContext context, string operation) =>
         context.GeneratedFiles.Single(file => file.RelativePath == $"api/{operation}/{operation}.query.ts").Content;
 
-    /// <summary>Generates bodyless and parameterized reads and mutations for one wrapper and transport.</summary>
+    /// <summary>Generates void, HEAD and parameterized reads and mutations for one wrapper and transport.</summary>
     /// <param name="wrapper">The selected TanStack framework.</param>
     /// <param name="transport">The generated client transport.</param>
     /// <param name="diagnostics">Whether transport callbacks are enabled.</param>
@@ -234,6 +237,8 @@ public sealed class TanStackQueryReviewTests
               "paths":{
                 "/ping":{
                   "get":{"operationId":"ping","responses":{"204":{"description":"OK"}}},
+                  "head":{"operationId":"inspectPing","responses":{"2XX":{"description":"Probe",
+                    "content":{"application/json":{"schema":{"type":"string"}}}}}},
                   "post":{"operationId":"resetState","responses":{"204":{"description":"OK"}}}
                 },
                 "/items/{id}":{
