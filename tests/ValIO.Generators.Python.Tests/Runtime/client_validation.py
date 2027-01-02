@@ -6,6 +6,8 @@ class CustomClient(httpx.AsyncClient if sys.argv[1] == "async" else httpx.Client
 
 
 async def check_validation():
+    from typing import get_type_hints
+
     replies = []
     sent = []
 
@@ -56,6 +58,30 @@ async def check_validation():
         replies.append(httpx.Response(205, content=b"not JSON"))
         assert await invoke(client.list_records) is None
         assert sent[-1].headers["X-Custom-Get"] == "active"
+        replies.append(httpx.Response(200, content=b"0"))
+        assert await invoke(client.get_result) == 0
+        replies.append(httpx.Response(200, content=b"null"))
+        try:
+            await invoke(client.get_result)
+        except ValidationError:
+            pass
+        else:
+            raise AssertionError("A bodyless alternate status made a required JSON count nullable")
+        for status in (202, 204, 205, 206):
+            replies.append(httpx.Response(status, content=b"not JSON", headers={"X-Receipt": "ok"} if status == 206 else {}))
+            assert await invoke(client.get_result) is None
+        replies.append(httpx.Response(200, content=b"not JSON", headers={"X-Receipt": "ok"}))
+        assert await invoke(client.head_result) is None and sent[-1].method == "HEAD"
+        assert get_type_hints(client.head_result)["return"] is type(None)
+        assert get_type_hints(client.get_result)["return"] == int | None
+        for operation, status in ((client.head_result, 200), (client.get_result, 206)):
+            replies.append(httpx.Response(status))
+            try:
+                await invoke(operation)
+            except ValueError as error:
+                assert "X-Receipt" in str(error)
+            else:
+                raise AssertionError("A bodyless success skipped required response headers")
         for value, expected in (("a/b +?#%2Fé", b"a%2Fb%20%2B%3F%23%252F%C3%A9"), ("..", b"%2E%2E"), (".", b"%2E")):
             replies.append(httpx.Response(200, json=payload))
             await invoke(client.get_record, value, "request")

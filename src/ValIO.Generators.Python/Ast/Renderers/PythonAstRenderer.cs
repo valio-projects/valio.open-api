@@ -427,6 +427,9 @@ public sealed class PythonAstRenderer : PythonAstVisitorBase<string>, IPythonAst
     public override string VisitPythonKeywordUnpack(PythonKeywordUnpackNode node) => $"**{Visit(node.Dictionary)}";
 
     /// <inheritdoc/>
+    public override string VisitPythonTypeExpression(PythonTypeExpressionNode node) => RenderType(node.Type);
+
+    /// <inheritdoc/>
     public override string VisitInterpolatedStringExpression(InterpolatedStringExpressionNode node)
     {
         var segments = node.Parts.Select(part => part is LiteralExpressionNode { Value: string value }

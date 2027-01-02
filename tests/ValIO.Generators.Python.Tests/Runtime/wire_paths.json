@@ -1,4 +1,26 @@
 {
+  "/result": {
+    "head": {
+      "tags": ["records"], "operationId": "headResult",
+      "responses": {
+        "200": {
+          "description": "HEAD has no payload even when the schema describes GET",
+          "headers": {"X-Receipt": {"required": true, "schema": {"type": "string"}}},
+          "content": {"application/json": {"schema": {"type": "integer"}}}
+        }
+      }
+    },
+    "get": {
+      "tags": ["records"], "operationId": "getResult",
+      "responses": {
+        "200": {"description": "A count", "content": {"application/json": {"schema": {"type": "integer"}}}},
+        "202": {"description": "Accepted"},
+        "204": {"description": "No content"},
+        "205": {"description": "Reset content"},
+        "2XX": {"description": "Other acknowledgements", "headers": {"X-Receipt": {"required": true, "schema": {"type": "string"}}}}
+      }
+    }
+  },
   "/text": {
     "post": {
       "tags": ["records"], "operationId": "plainText",

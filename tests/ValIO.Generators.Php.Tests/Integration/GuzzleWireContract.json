@@ -2,6 +2,23 @@
   "openapi": "3.1.0",
   "info": { "title": "Guzzle Wire Contract", "version": "1.0" },
   "paths": {
+    "/result": {
+      "head": {
+        "tags": ["Wire"],
+        "operationId": "HeadResult",
+        "responses": { "200": { "description": "response metadata" } }
+      },
+      "get": {
+        "tags": ["Wire"],
+        "operationId": "GetResult",
+        "responses": {
+          "200": { "description": "response", "content": { "application/json": { "schema": { "type": "integer" } } } },
+          "202": { "description": "accepted" },
+          "204": { "description": "no content" },
+          "205": { "description": "reset content" }
+        }
+      }
+    },
     "/keys/{item-keys}/{choices}": {
       "get": {
         "tags": ["Wire"],

@@ -35,6 +35,21 @@ public sealed class FaradayDiagnosticsTests
             } }
           } },
           "paths": {
+            "/result": {
+              "head": {
+                "operationId": "head_result", "tags": ["Items"],
+                "responses": { "200": { "description": "response metadata" } }
+              },
+              "get": {
+                "operationId": "get_result", "tags": ["Items"],
+                "responses": {
+                  "200": { "description": "response", "content": { "application/json": { "schema": { "type": "integer" } } } },
+                  "202": { "description": "accepted" },
+                  "204": { "description": "no content" },
+                  "205": { "description": "reset content" }
+                }
+              }
+            },
             "/keys/{item-keys}/{states}": { "get": {
               "operationId": "by_keys", "tags": ["Items"],
               "parameters": [

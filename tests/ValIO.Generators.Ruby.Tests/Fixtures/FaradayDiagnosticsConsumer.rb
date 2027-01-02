@@ -209,3 +209,17 @@ adapter.get(%r{\A/keys/}) do |env|
 end
 assert(client.by_keys(['a/b', '?#%,+ é'], [State::VALUE_0, State::VALUE_7]) == 'keys-ok', 'Array path result was changed')
 assert(body_events.last[:path] == '/keys/{item-keys}/{states}', 'Array values replaced the diagnostic template')
+
+adapter.head('/result') { [200, { 'Content-Type' => 'application/json' }, ''] }
+replies = [[200, '0'], [202, ''], [204, ''], [205, '']]
+adapter.get('/result') do
+  status, body = replies.shift
+  [status, { 'Content-Type' => 'application/json' }, body]
+end
+[['HEAD', 200, ''], ['GET', 200, '0'], ['GET', 202, ''], ['GET', 204, ''], ['GET', 205, '']].each do |method, status, expected|
+  body_events.clear
+  actual = method == 'HEAD' ? client.head_result : client.get_result
+  assert(actual == expected, 'Faraday response body changed for HEAD or mixed success status')
+  assert(body_events.map { |event| event[:code] } == %w[request_sent response_received] &&
+         body_events.last.values_at(:status, :method) == [status, method], 'Invalid HEAD or mixed success diagnostics')
+end

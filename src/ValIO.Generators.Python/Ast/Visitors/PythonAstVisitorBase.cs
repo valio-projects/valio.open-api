@@ -28,6 +28,10 @@ public abstract class PythonAstVisitorBase<TResult> : BaseAstVisitor<TResult>, I
 
     /// <inheritdoc />
     public virtual TResult VisitPythonKeywordUnpack(PythonKeywordUnpackNode node) => VisitDefault(node);
+
+    /// <inheritdoc />
+    public virtual TResult VisitPythonTypeExpression(PythonTypeExpressionNode node) => VisitDefault(node);
+
     public abstract TResult VisitPythonParameter(PythonParameterNode node);
     public abstract TResult VisitPythonEnumDeclaration(PythonEnumDeclarationNode node);
     public abstract TResult VisitPythonEnumMember(PythonEnumMemberNode node);

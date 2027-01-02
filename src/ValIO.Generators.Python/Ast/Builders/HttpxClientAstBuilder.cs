@@ -205,12 +205,14 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
             parameters.Add(new PythonParameterNode(new IdentifierNode("body"), annotation, "None"));
         }
 
-        var successfulResponses = op.Responses.Where(response => response.StatusCode.StartsWith("2", StringComparison.Ordinal)).ToArray();
-        var successResponse = successfulResponses.FirstOrDefault(response => response.Type is not null);
-        if (successResponse?.Type is { } selectedType && successfulResponses.Any(response =>
+        var successfulResponses = op.Responses.Where(response => response.StatusCode.StartsWith('2')).ToArray();
+        var representations = successfulResponses.Where(item => HasBody(op, item)).ToArray();
+        var successResponse = representations.FirstOrDefault();
+        if (successResponse?.Type is { } selectedType && representations.Any(response =>
                 response.Type is not null && !IrTypeComparer.AreSemanticallyEqual(selectedType, response.Type, ignorePresence: false)))
             throw new NotSupportedException($"Python operation '{op.MethodName}' declares incompatible successful response bodies.");
         TypeNode? returnType = null;
+        TypeNode? payloadType = null;
         string? responseModelName = null;
         if (successResponse?.Type != null)
         {
@@ -221,14 +223,18 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
                 datetimeImports, ref uuidNeeded, ref anyNeeded);
             var referencedName = TryGetSimpleModelName(successResponse.Type);
             responseModelName = referencedName is not null && ModelsByName.ContainsKey(referencedName) ? referencedName : null;
-            if (successfulResponses.Any(response => response.Type is null)) returnType = AddNone(returnType);
+            if (representations.Length != successfulResponses.Length)
+            {
+                payloadType = returnType;
+                returnType = AddNone(returnType);
+            }
         }
         else
         {
             returnType = new SimpleTypeNode(new IdentifierNode("None"), isPrimitive: true);
         }
 
-        var body = BuildMethodBody(op, isAsync, responseModelName, successResponse?.Type, methodName, diagnostics);
+        var body = BuildMethodBody(op, isAsync, responseModelName, successResponse?.Type, payloadType, methodName, diagnostics);
 
         return new PythonFunctionDeclarationNode(
             new IdentifierNode(methodName),
@@ -260,10 +266,12 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
     /// <param name="isAsync">Whether to await the HTTPX operation.</param>
     /// <param name="responseModelName">The direct Pydantic response model, if any.</param>
     /// <param name="responseType">The declared success payload.</param>
+    /// <param name="payloadType">The narrower payload annotation when a bodyless status also permits returning None.</param>
     /// <param name="methodName">The generated method whose annotations supply adapter types.</param>
     /// <param name="diagnostics">Whether to track request and response stages around the native calls.</param>
     /// <returns>The function statements in execution order.</returns>
-    private BlockNode BuildMethodBody(IrOperation op, bool isAsync, string? responseModelName, IrType? responseType, string methodName, bool diagnostics)
+    private BlockNode BuildMethodBody(IrOperation op, bool isAsync, string? responseModelName, IrType? responseType,
+        TypeNode? payloadType, string methodName, bool diagnostics)
     {
         var statements = new List<StatementNode>();
         foreach (var (parameters, location) in new[] { (op.PathParameters, "path"), (op.QueryParameters, "query"), (op.HeaderParameters, "header") })
@@ -371,7 +379,7 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
             return new BlockNode(statements);
         }
 
-        var representations = op.Responses.Where(item => item.StatusCode.StartsWith('2') && item.Type != null).ToList();
+        var representations = op.Responses.Where(item => item.StatusCode.StartsWith('2') && HasBody(op, item)).ToList();
         foreach (var item in representations)
         {
             var media = item.ContentTypes.FirstOrDefault();
@@ -384,8 +392,8 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
                 statements.Add(raw);
                 return new BlockNode(statements);
             }
-            if (int.TryParse(item.StatusCode, out var code))
-                statements.Add(new IfStatementNode(Equal(status, Number(code)), new BlockNode([raw])));
+            if (SuccessCondition(op, item) is { } matches)
+                statements.Add(new IfStatementNode(matches, new BlockNode([raw])));
         }
         if (diagnostics)
             statements.Add(Observe("parsing"));
@@ -405,7 +413,7 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
             statements.Add(ReturnNoneIf(new BinaryExpressionNode(payload, BinaryOperator.Is, None())));
         var validate = responseModelName is not null
             ? Member(Ref(responseModelName), "model_validate")
-            : Member(TypeAdapter(methodName, "return", hideInput: true), "validate_python");
+            : Member(TypeAdapter(methodName, "return", hideInput: true, payloadType), "validate_python");
         statements.Add(new ReturnStatementNode(Call(validate, payload)));
         return new BlockNode(statements);
     }
@@ -423,6 +431,37 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
         ? new SimpleTypeNode(new("bytes"), isPrimitive: true)
         : typeMapper.MapType(body.Type);
 
+    /// <summary>Determines whether an operation can consume a declared response payload.</summary>
+    /// <param name="operation">The operation whose HTTP method governs payload handling.</param>
+    /// <param name="response">The declared response, including its status code.</param>
+    /// <returns>False for HEAD, content-free statuses and responses without a body schema.</returns>
+    private static bool HasBody(IrOperation operation, IrResponse response) =>
+        !operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase) &&
+        response.StatusCode is not ("204" or "205") &&
+        response.Type is not (null or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Void });
+
+    /// <summary>Matches a successful response, giving exact statuses precedence over the 2XX range.</summary>
+    /// <param name="operation">The operation declaring the available status codes.</param>
+    /// <param name="response">The exact or range response to match.</param>
+    /// <returns>The HTTPX status test, or null for a response outside the success range.</returns>
+    private static ExpressionNode? SuccessCondition(IrOperation operation, IrResponse response)
+    {
+        var status = Member(Ref("response"), "status_code");
+        if (int.TryParse(response.StatusCode, out var code) && code is >= 200 and < 300)
+            return Equal(status, Number(code));
+        if (!response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        ExpressionNode range = Member(Ref("response"), "is_success");
+        foreach (var other in operation.Responses)
+        {
+            if (int.TryParse(other.StatusCode, out var exact) && exact is >= 200 and < 300)
+                range = new BinaryExpressionNode(range, BinaryOperator.LogicalAnd,
+                    new BinaryExpressionNode(status, BinaryOperator.NotEqual, Number(exact)));
+        }
+        return range;
+    }
+
     /// <summary>Checks mandatory response headers before skipping explicitly bodyless success cases.</summary>
     /// <param name="operation">The contract that owns the response declarations.</param>
     /// <param name="statements">The operation body immediately after HTTP status handling.</param>
@@ -432,7 +471,7 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
         var response = Ref("response");
         foreach (var item in operation.Responses)
         {
-            if (!int.TryParse(item.StatusCode, out var code) || code is < 200 or >= 300) continue;
+            if (SuccessCondition(operation, item) is not { } matches) continue;
             var guards = new List<StatementNode>();
             foreach (var header in item.Headers.Where(header => header.IsRequired))
             {
@@ -441,11 +480,11 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
                 guards.Add(new IfStatementNode(new BinaryExpressionNode(value, BinaryOperator.Is, None()),
                     new BlockNode(diagnostics ? [Observe("validating", None()), failure] : [failure])));
             }
-            if (item.Type is null && code is not (204 or 205) &&
-                operation.Responses.Any(other => other.StatusCode.StartsWith('2') && other.Type is not null))
+            if (!HasBody(operation, item) && item.StatusCode is not ("204" or "205") &&
+                operation.Responses.Any(other => other.StatusCode.StartsWith('2') && HasBody(operation, other)))
                 guards.Add(new ReturnStatementNode(None()));
             if (guards.Count > 0)
-                statements.Add(new IfStatementNode(Equal(Member(response, "status_code"), Number(code)), new BlockNode(guards)));
+                statements.Add(new IfStatementNode(matches, new BlockNode(guards)));
         }
     }
 
@@ -569,11 +608,14 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
     /// <param name="method">The generated operation identifier.</param>
     /// <param name="annotation">The annotation key to use.</param>
     /// <param name="hideInput">Whether to suppress rejected values in response adapter messages.</param>
+    /// <param name="payloadType">An explicit payload type when the return annotation also includes bodyless outcomes.</param>
     /// <returns>The adapter constructor call.</returns>
-    private static CallExpressionNode TypeAdapter(string method, string annotation, bool hideInput = false)
+    private static CallExpressionNode TypeAdapter(string method, string annotation, bool hideInput = false, TypeNode? payloadType = null)
     {
         var hints = Call(Ref("get_type_hints"), Member(Ref("self"), method));
-        var expected = new IndexAccessExpressionNode(hints, Text(annotation));
+        ExpressionNode expected = payloadType is null
+            ? new IndexAccessExpressionNode(hints, Text(annotation))
+            : new PythonTypeExpressionNode(payloadType);
         if (!hideInput)
             return Call(Ref("TypeAdapter"), expected);
         var config = new PythonDictionaryExpressionNode([(Text("hide_input_in_errors"), Boolean(true))]);

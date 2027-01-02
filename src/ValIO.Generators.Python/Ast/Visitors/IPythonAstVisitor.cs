@@ -23,6 +23,12 @@ public interface IPythonAstVisitor<TResult> : IAstVisitor<TResult>
     /// <param name="node">The Python syntax to visit.</param>
     /// <returns>The visitor-specific result.</returns>
     TResult VisitPythonKeywordUnpack(PythonKeywordUnpackNode node) => DefaultVisit(node);
+
+    /// <summary>Visits a Python type used as an expression.</summary>
+    /// <param name="node">The runtime type expression.</param>
+    /// <returns>The result of visiting the expression.</returns>
+    TResult VisitPythonTypeExpression(PythonTypeExpressionNode node) => DefaultVisit(node);
+
     TResult VisitPythonParameter(PythonParameterNode node);
     TResult VisitPythonEnumDeclaration(PythonEnumDeclarationNode node);
     TResult VisitPythonEnumMember(PythonEnumMemberNode node);

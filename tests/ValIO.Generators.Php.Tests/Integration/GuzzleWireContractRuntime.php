@@ -42,7 +42,8 @@ verify(Mode::from(0)->value === 0 && Mode::from(2147483648)->value === 214748364
 
 $reply = new Response(200, ['Content-Type' => 'application/octet-stream'], "\xff\0response");
 $reply->getBody()->seek(2);
-$handler = HandlerStack::create(new MockHandler([...array_fill(0, 8, new Response(204)), $reply, new Response(204), new Response(204)]));
+$queue = new MockHandler([...array_fill(0, 8, new Response(204)), $reply, new Response(204), new Response(204)]);
+$handler = HandlerStack::create($queue);
 $history = [];
 $handler->push(Middleware::history($history));
 $transport = new Client([
@@ -100,6 +101,20 @@ verify($structured['trace-label'] === 'supplied' && !array_key_exists('trace_lab
 verify($requests[10]->getUri()->getPath() === '/keys/a%2Fb,%3F%23%25%2C%2B%20%C3%A9/on%2Foff,standby%2B%25%3F%20%23' &&
     $requests[10]->getUri()->getQuery() === '' && $requests[10]->getUri()->getFragment() === '',
     'simple path arrays must preserve delimiters and escape each scalar or enum value');
+
+foreach ([['HEAD', 200, ''], ['GET', 200, '0'], ['GET', 202, ''], ['GET', 204, ''], ['GET', 205, '']] as [$method, $status, $content]) {
+    $result = new Response($status, ['Content-Type' => 'application/json'], $content);
+    $queue->append($result);
+    $diagnostics = [];
+    $actual = $method === 'HEAD' ? $client->headResult() : $client->getResult();
+    verify(end($history)['request']->getMethod() === $method && $actual === $result && $actual->getBody()->tell() === 0,
+        'HEAD and mixed success statuses preserve the original PSR response with its untouched stream');
+    if (is_file($runtime)) {
+        verify(array_column($diagnostics, 'code') === ['request_sent', 'response_received'] &&
+            end($diagnostics)['status'] === $status && end($diagnostics)['method'] === $method,
+            'HEAD and mixed success statuses produce no body processing failure');
+    }
+}
 
 if (is_file($runtime)) {
     $count = count($history);

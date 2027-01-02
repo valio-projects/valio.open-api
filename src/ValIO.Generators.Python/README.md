@@ -34,8 +34,10 @@ and response details that may contain sensitive data.
 
 The client encodes path parameters as segments, with separate escaping for each simple array item.
 Optional query and header parameters are omitted when absent. Declared text and octet-stream
-responses use HTTPX text and bytes respectively. Bodyless success responses skip decoding,
-while required response headers are checked for their declared status.
+responses use HTTPX text and bytes respectively. HEAD, 204, 205 and declared bodyless
+success responses return `None` after required header checks. An exact status takes
+precedence over a `2XX` range. A method that returns `int | None` for a 200 count and
+a 204 acknowledgement still rejects JSON `null` when the 200 schema requires an integer.
 
 Layout: `*GeneratorPlugin.cs`, `Steps/`, `Ast/`, `Options/`.
 See the [Developer Guide](../../docs/DEVELOPER_GUIDE.md).

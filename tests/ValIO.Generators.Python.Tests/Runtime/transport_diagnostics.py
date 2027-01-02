@@ -123,6 +123,14 @@ async def check_transport_diagnostics():
         replies.append(httpx.Response(204))
         await fails(ValueError, "response-validation", "response_validation_failed", client.raw_bytes)
         assert events[-1]["status"] == 204
+        for operation, status in ((client.head_result, 200), (client.get_result, 202), (client.get_result, 204),
+                                  (client.get_result, 205), (client.get_result, 206)):
+            replies.append(httpx.Response(status, headers={"X-Receipt": "ok"}, content=b"sensitive"))
+            assert await invoke(operation) is None
+            assert [event["code"] for event in events[-2:]] == ["request_sent", "response_received"]
+            assert events[-1]["status"] == status
+        replies.append(httpx.Response(200, content=b"null"))
+        await fails(ValidationError, "response-validation", "response_validation_failed", client.get_result)
         transport.headers["X-Trace-Id"] = trace_id
         hook = async_remove_id if use_async else remove_id
         transport.event_hooks["request"].append(hook)
