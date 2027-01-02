@@ -8,17 +8,18 @@ internal static partial class UETraceMetadata
 {
     /// <summary>Rejects unsafe labels without placing their contents in diagnostic messages.</summary>
     /// <param name="operation">The operation before route substitution and request serialization.</param>
+    /// <param name="enabledOption">The generation option that enabled the runtime hook.</param>
     /// <exception cref="InvalidOperationException">The name or route falls outside the runtime's label contract.</exception>
-    internal static void Validate(IrOperation operation)
+    internal static void Validate(IrOperation operation, string enabledOption)
     {
         var name = operation.OriginalMethodName;
         if (!OperationName().IsMatch(name) || IsIdentifier(name))
-            throw new InvalidOperationException("emitHttpTelemetry requires a static operation name of 1–128 ASCII characters.");
+            throw new InvalidOperationException($"{enabledOption} requires a static operation name of 1–128 ASCII characters.");
 
         var path = operation.Path;
         if (path.Length > 256 || path.Contains("//", StringComparison.Ordinal) || !RouteTemplate().IsMatch(path)
             || path.Split('/', StringSplitOptions.RemoveEmptyEntries).Any(segment => segment is "." or ".." || IsIdentifier(segment)))
-            throw new InvalidOperationException("emitHttpTelemetry requires a relative OpenAPI path of up to 256 ASCII characters with placeholders for IDs.");
+            throw new InvalidOperationException($"{enabledOption} requires a relative OpenAPI path of up to 256 ASCII characters with placeholders for IDs.");
     }
 
     /// <summary>Detects literal numeric IDs and both common wire representations of UUIDs.</summary>

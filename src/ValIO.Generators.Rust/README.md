@@ -7,3 +7,26 @@ The **Rust** generator plugin (`LanguageId = "rust"`). Generates Serde models an
 
 Layout: `*GeneratorPlugin.cs`, `Steps/`, `Ast/`, `Options/`.
 See the [Developer Guide](../../docs/DEVELOPER_GUIDE.md).
+
+## Reqwest path parameters
+
+Pass raw path arguments. The generated client percent-encodes each UTF-8 value once and reuses it for repeated placeholders. For example, an argument of `a/b?c%2F` reaches the server as `a%2Fb%3Fc%252F`. Arrays use the separators declared by simple, label or matrix style.
+
+Keep the generated `src/valio_path.rs` alongside the `src/api` directory. Clients with path parameters load this private module automatically. A complete segment of `.` or `..` causes a Reqwest URL error before dispatch because URL parsing would change the selected resource.
+
+## Reqwest transport diagnostics
+
+Set the Rust plugin option `"transportDiagnostics": true` to generate an observer entry point for each operation. The option defaults to `false`.
+
+Register the generated runtime with `pub mod valio_transport_diagnostics;` in the crate root alongside the generated API and model modules. The runtime uses `reqwest` and `serde_json`. An existing `get_user_by_id` operation also exposes `get_user_by_id_with_diagnostics` with a final observer argument.
+
+```rust
+let observer = |event: valio_transport_diagnostics::ValioCallDiagnostic| {
+    eprintln!("{event:?}");
+};
+let user = api::users::get_user_by_id_with_diagnostics(&client, &base_url, id, Some(&observer)).await?;
+```
+
+Events carry the operation identifier, HTTP method, OpenAPI route template, response status when available, and validated correlation IDs from `X-Request-Id`, `X-Response-Id`, `X-Trace-Id`, or `traceparent`. Reqwest applies the configured client's default headers internally. A server can echo an ID in a response header to make it available to the observer.
+
+The observer receives events for dispatch, received response headers, and failures at native request construction, serialization, transport, HTTP status checking, or body handling. Reqwest selects which statuses return native errors. Serde distinguishes invalid JSON syntax from deserialization failures for the declared Rust type. Dropping an in-flight future reports `cancelled` once that future has entered transport or body reception.

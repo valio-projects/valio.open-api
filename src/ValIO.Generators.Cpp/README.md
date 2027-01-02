@@ -139,6 +139,36 @@ with `/`, allow up to 256 ASCII characters and can also contain slashes, tildes 
 `{name}` placeholders. Empty or nested placeholders, repeated slashes, `.` and `..`
 segments, numeric IDs, GUID segments, queries and fragments are rejected.
 
+## Transport diagnostics
+
+The optional boolean `transportDiagnostics` defaults to `false`. For Unreal it enables
+the same validated labels as `emitHttpTelemetry`. Both flags together produce a single
+hook call. The plugin's HTTP span ends before generated typed response validation.
+
+For standalone C++, set `"runtime": "std"` and `"transportDiagnostics": true`. Supply an
+observer when constructing the shared HTTP client. Both sync and async operations use it.
+
+```cpp
+ValIO::HttpConfig config;
+config.BaseUrl = "https://api.example.com";
+config.OnValioDiagnostic = [](const ValIO::CallDiagnostic& event) {
+    std::clog << event.OperationId << ' ' << event.Method << ' ' << event.Path
+              << ' ' << event.Stage << ' ' << event.Code << ' ' << event.Status << '\n';
+};
+```
+
+Observers can run concurrently. Copy the event to retain it. Each attempt starts with
+fresh correlation metadata. Only nonzero UUIDs and hexadecimal trace identifiers from
+the known headers or top-level JSON envelope can supplement the operation labels.
+Status zero and empty IDs indicate missing data. Events omit parameter values, URLs,
+bodies and exception text. Native `ValIO::Error` results can still contain private data.
+
+The transport records `request_sent` immediately before invoking cpp-httplib and delivers
+it after releasing the connection lock, before `response_received` or the failure event.
+An observer exception does not replace the operation result. Plain HTTP tracks its
+socket deadlines. For HTTPS the native backend can report a generic read error without
+distinguishing a timeout. The client preserves that distinction in the event.
+
 ## Standalone dependency boundaries
 
 `Models/*.h` and `Enums/*.h` contain only type definitions and standard library dependencies.

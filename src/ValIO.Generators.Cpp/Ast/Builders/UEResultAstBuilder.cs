@@ -145,6 +145,7 @@ public sealed class UEResultAstBuilder : AstBuilderBase
 
         foreach (var response in operation.Responses)
         {
+            if (!UEResponseStatus.CanHaveBody(operation, response)) continue;
             var status = response.StatusCode;
             var target = ResponseField(operation, response);
             if (target != "SuccessBody" && (response.Type is not null || !status.StartsWith('2')))
@@ -274,7 +275,7 @@ public sealed class UEResultAstBuilder : AstBuilderBase
     private static IrResponse? FindSuccessResponse(IrOperation operation)
     {
         return operation.Responses.FirstOrDefault(r =>
-            r.StatusCode.StartsWith('2') && r.Type != null);
+            r.StatusCode.StartsWith('2') && r.Type != null && UEResponseStatus.CanHaveBody(operation, r));
     }
 
     /// <summary>Collects declared non-success response bodies in schema order.</summary>

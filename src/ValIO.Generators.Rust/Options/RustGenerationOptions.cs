@@ -15,4 +15,8 @@ public sealed class RustGenerationOptions
     /// Defaults to <see cref="RustOptionIds.AnyMapping.JsonValue"/>.
     /// </summary>
     public string AnyMapping { get; set; } = RustOptionIds.AnyMapping.JsonValue;
+
+    /// <summary>Controls whether generated clients expose per-call transport diagnostics.</summary>
+    /// <value>True to emit diagnostic entry points and their runtime. Defaults to false.</value>
+    public bool TransportDiagnostics { get; set; }
 }

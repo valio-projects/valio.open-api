@@ -308,8 +308,9 @@ std::string EncodeMultipartBody(const Request& request, std::string& contentType
 class CancellationAwareStream final : public httplib::Stream {
 public:
     CancellationAwareStream(httplib::Stream& stream, CancellationToken token,
-                            std::chrono::microseconds readTimeout, std::chrono::microseconds writeTimeout)
-        : _stream(stream), _token(std::move(token)), _readTimeout(readTimeout), _writeTimeout(writeTimeout) {}
+                            std::chrono::microseconds readTimeout, std::chrono::microseconds writeTimeout, bool& deadlineExpired)
+        : _stream(stream), _token(std::move(token)), _readTimeout(readTimeout), _writeTimeout(writeTimeout),
+          _deadlineExpired(deadlineExpired) {}
 
     bool is_readable() const override { return WaitReady(true, std::chrono::steady_clock::now() + _readTimeout); }
     bool is_writable() const override { return WaitReady(false, std::chrono::steady_clock::now() + _writeTimeout); }
@@ -346,7 +347,10 @@ private:
         for (;;) {
             if (_token.IsCancellationRequested()) return false;
             const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return false;
+            if (now >= deadline) {
+                _deadlineExpired = true;
+                return false;
+            }
             const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
             const auto slice = (std::min)(remaining, std::chrono::microseconds(10000));
             const auto ready = reading ? httplib::detail::select_read(_stream.socket(), 0, static_cast<time_t>(slice.count()))
@@ -360,6 +364,7 @@ private:
     CancellationToken _token;
     std::chrono::microseconds _readTimeout;
     std::chrono::microseconds _writeTimeout;
+    bool& _deadlineExpired;
 };
 
 class NonblockingSocketScope {
@@ -376,6 +381,7 @@ class CancellationAwareClient final : public httplib::ClientImpl {
 public:
     using httplib::ClientImpl::ClientImpl;
     CancellationToken Token;
+    bool DeadlineExpired = false;
 
 protected:
     bool process_socket(const Socket& socket, std::function<bool(httplib::Stream&)> callback) override {
@@ -383,7 +389,7 @@ protected:
         const auto readTimeout = std::chrono::seconds(this->read_timeout_sec_) + std::chrono::microseconds(this->read_timeout_usec_);
         const auto writeTimeout = std::chrono::seconds(this->write_timeout_sec_) + std::chrono::microseconds(this->write_timeout_usec_);
         httplib::detail::SocketStream stream(socket.sock, 0, 0, 0, 0);
-        CancellationAwareStream cancellable(stream, Token, readTimeout, writeTimeout);
+        CancellationAwareStream cancellable(stream, Token, readTimeout, writeTimeout, DeadlineExpired);
         return callback(cancellable);
     }
 };
@@ -398,7 +404,7 @@ struct HttpClient::Impl {
     std::string Port;
     std::string BasePath;
     std::unique_ptr<httplib::ClientImpl> Client;
-    std::function<void(CancellationToken)> SetCancellationToken;
+    CancellationAwareClient* PlainClient = nullptr; // Borrows Client for plain HTTP under SendMutex.
 
     void EnsureClient() {
         if (Client) {
@@ -415,13 +421,11 @@ struct HttpClient::Impl {
 #if defined(CPPHTTPLIB_OPENSSL_SUPPORT)
         if (Scheme == "https") {
             Client = std::make_unique<httplib::SSLClient>(Host, port);
-            SetCancellationToken = {};
         } else
 #endif
         {
             auto plain = std::make_unique<CancellationAwareClient>(Host, port);
-            auto& instance = *plain;
-            SetCancellationToken = [&instance](CancellationToken token) { instance.Token = std::move(token); };
+            PlainClient = plain.get();
             Client = std::move(plain);
         }
         Client->set_connection_timeout(Config.ConnectTimeoutSeconds);
@@ -434,7 +438,11 @@ struct HttpClient::Impl {
         }
     }
 
-    Expected<Response, Error> Dispatch(const Request& request, const CancellationToken& cancellationToken) {
+    Expected<Response, Error> Dispatch(const Request& request, const CancellationToken& cancellationToken
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+                                       , CallDiagnostics* diagnostics
+#endif
+    ) {
         std::unique_lock<std::timed_mutex> guard(SendMutex, std::defer_lock);
         while (!guard.try_lock_for(std::chrono::milliseconds(10))) {
             if (cancellationToken.IsCancellationRequested()) {
@@ -452,6 +460,9 @@ struct HttpClient::Impl {
             return MakeError<Response>(error);
         }
 #endif
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+        if (diagnostics) diagnostics->Validating();
+#endif
         if (Host.empty() || (Scheme != "http" && Scheme != "https")) {
             Error error;
             error.What = Error::Code::Transport;
@@ -460,13 +471,19 @@ struct HttpClient::Impl {
         }
         try {
             EnsureClient();
-            if (SetCancellationToken) SetCancellationToken(cancellationToken);
+            if (PlainClient) {
+                PlainClient->Token = cancellationToken;
+                PlainClient->DeadlineExpired = false;
+            }
             httplib::Request wire;
             wire.method = VerbName(request.Verb);
             const std::string path = BasePath + request.Path;
             if (path.empty() || path.front() != '/' || HasLineBreakOrNull(path)) {
                 throw std::invalid_argument("HTTP request path must be an absolute path without line breaks or null bytes");
             }
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+            if (diagnostics) diagnostics->Serializing();
+#endif
             wire.path = AppendQuery(httplib::detail::encode_url(path), request.Query);
             wire.body = request.Body;
             std::string contentType = request.ContentType;
@@ -478,6 +495,9 @@ struct HttpClient::Impl {
                 wire.body = EncodeFormFields(request.FormFields);
                 contentType = "application/x-www-form-urlencoded";
             }
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+            if (diagnostics) diagnostics->Validating();
+#endif
             if (HasLineBreakOrNull(contentType)) {
                 throw std::invalid_argument("HTTP media type contains a line break or null byte");
             }
@@ -500,18 +520,32 @@ struct HttpClient::Impl {
             if (contentType == "application/json" && !wire.has_header("Accept")) {
                 wire.set_header("Accept", "application/json");
             }
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+            wire.response_handler = [cancellationToken, diagnostics](const httplib::Response& response) {
+                if (diagnostics) diagnostics->ResponseHeaders(response.status, response.headers);
+                return !cancellationToken.IsCancellationRequested();
+            };
+#else
             wire.response_handler = [cancellationToken](const httplib::Response&) { return !cancellationToken.IsCancellationRequested(); };
+#endif
             wire.progress = [cancellationToken](std::uint64_t, std::uint64_t) { return !cancellationToken.IsCancellationRequested(); };
             // This subscription is destroyed before guard, so a late Cancel cannot stop the next request's socket.
             const detail::CancellationRegistration registration(cancellationToken, [this]() { Client->stop(); });
             if (cancellationToken.IsCancellationRequested()) {
                 return MakeError<Response>(CancelledError());
             }
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+            if (diagnostics) diagnostics->RecordSend();
+#endif
             const auto result = Client->send(wire);
             if (cancellationToken.IsCancellationRequested()) {
                 return MakeError<Response>(CancelledError());
             }
             if (!result) {
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+                if (diagnostics && PlainClient && PlainClient->DeadlineExpired) diagnostics->TimedOut();
+                else if (diagnostics && result.error() == httplib::Error::Read) diagnostics->ReadFailed();
+#endif
                 Error error;
                 error.What = result.error() == httplib::Error::ConnectionTimeout ? Error::Code::Timeout : Error::Code::Transport;
                 error.Message = httplib::to_string(result.error());
@@ -680,7 +714,19 @@ const HttpConfig& HttpClient::GetConfig() const {
     return _impl->Config;
 }
 
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+CallDiagnostics HttpClient::StartCall(std::string_view operation, std::string_view method, std::string_view path) const noexcept {
+    return CallDiagnostics(_impl ? &_impl->Config.OnValioDiagnostic : nullptr, operation, method, path);
+}
+
 Expected<Response, Error> HttpClient::Send(const Request& request, CancellationToken cancellationToken) const {
+    return SendWithDiagnostics(request, std::move(cancellationToken), nullptr);
+}
+
+Expected<Response, Error> HttpClient::SendWithDiagnostics(const Request& request, CancellationToken cancellationToken, CallDiagnostics* diagnostics) const {
+#else
+Expected<Response, Error> HttpClient::Send(const Request& request, CancellationToken cancellationToken) const {
+#endif
     if (!_impl) {
         Error error;
         error.What = Error::Code::Transport;
@@ -688,6 +734,9 @@ Expected<Response, Error> HttpClient::Send(const Request& request, CancellationT
         return MakeError<Response>(error);
     }
     if (cancellationToken.IsCancellationRequested()) {
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+        if (diagnostics) diagnostics->BeginAttempt(request.Headers);
+#endif
         return MakeError<Response>(CancelledError());
     }
     Request current = request;
@@ -700,6 +749,9 @@ Expected<Response, Error> HttpClient::Send(const Request& request, CancellationT
     const auto& pipeline = _impl->Config.Pipeline;
     std::size_t retries = 0;
     for (;;) {
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+        if (diagnostics) diagnostics->BeginAttempt(current.Headers);
+#endif
         try {
             if (cancellationToken.IsCancellationRequested()) {
                 return MakeError<Response>(CancelledError());
@@ -707,12 +759,27 @@ Expected<Response, Error> HttpClient::Send(const Request& request, CancellationT
             if (pipeline.BeforeSend) {
                 pipeline.BeforeSend(current, cancellationToken);
             }
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+            if (diagnostics) diagnostics->Dispatching(current.Headers);
+            auto result = _impl->Dispatch(current, cancellationToken, diagnostics);
+            if (diagnostics) diagnostics->FlushSend();
+#else
             auto result = _impl->Dispatch(current, cancellationToken);
+#endif
             if (!result) {
                 return result;
             }
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+            if (diagnostics) {
+                diagnostics->ResponseHeaders(result->StatusCode, result->Headers);
+                diagnostics->Received();
+            }
+#endif
             if (pipeline.AfterReceive) {
                 pipeline.AfterReceive(current, *result, cancellationToken);
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+                if (diagnostics) diagnostics->ResponseHeaders(result->StatusCode, result->Headers);
+#endif
             }
             if (cancellationToken.IsCancellationRequested()) {
                 return MakeError<Response>(CancelledError());

@@ -190,7 +190,7 @@ public sealed class StdClientAstBuilder : AstBuilderBase
         foreach (var operation in client.Operations)
         {
             if (emitSync || emitAsync)
-                sourceMembers.Add(BuildMethodDefinition(clientClassName, operation, enumNames, modelLookup, routeNames[operation.MethodName], isAsync: false));
+                sourceMembers.Add(BuildMethodDefinition(clientClassName, operation, enumNames, modelLookup, routeNames[operation.MethodName], isAsync: false, diagnostics: options.TransportDiagnostics));
             if (emitAsync)
                 sourceMembers.Add(BuildMethodDefinition(clientClassName, operation, enumNames, modelLookup, routeNames[operation.MethodName], isAsync: true));
         }
@@ -351,9 +351,10 @@ public sealed class StdClientAstBuilder : AstBuilderBase
     /// <param name="modelLookup">The available request model contracts.</param>
     /// <param name="routeName">The header constant holding the operation's route template.</param>
     /// <param name="isAsync">Whether this definition returns a future.</param>
+    /// <param name="diagnostics">Whether the synchronous implementation observes the call and its attempts.</param>
     /// <returns>The operation definition.</returns>
     private CppFreeFunctionNode BuildMethodDefinition(
-        string clientClassName, IrOperation operation, IReadOnlySet<string> enumNames, IReadOnlyDictionary<string, IrModel> modelLookup, string routeName, bool isAsync)
+        string clientClassName, IrOperation operation, IReadOnlySet<string> enumNames, IReadOnlyDictionary<string, IrModel> modelLookup, string routeName, bool isAsync, bool diagnostics = false)
     {
         var methodName = _naming.MethodName(operation.MethodName);
         var name = isAsync ? $"{methodName}Async" : methodName;
@@ -425,7 +426,7 @@ public sealed class StdClientAstBuilder : AstBuilderBase
             new IdentifierNode($"{clientClassName}::{name}"),
             expectedType,
             BuildCppParameters(operation),
-            body: BuildCheckedSyncBody(operation, enumNames, modelLookup, valueType, routeName, responsePlan),
+            body: BuildCheckedSyncBody(operation, enumNames, modelLookup, valueType, routeName, responsePlan, diagnostics),
             isConst: true);
     }
 
@@ -436,22 +437,49 @@ public sealed class StdClientAstBuilder : AstBuilderBase
     /// <param name="valueType">The C++ successful result type.</param>
     /// <param name="routeName">The operation's route constant.</param>
     /// <param name="responsePlan">The operation's successful response policy.</param>
+    /// <param name="diagnostics">Whether to start one diagnostic scope before request construction.</param>
     /// <returns>The checked request, send, and decode body.</returns>
     private BlockNode BuildCheckedSyncBody(IrOperation operation, IReadOnlySet<string> enumNames,
-        IReadOnlyDictionary<string, IrModel> modelLookup, TypeNode valueType, string routeName, StdResponsePlan responsePlan)
-        => new([
-            new TryCatchStatementNode(
-                new BlockNode(BuildSyncBodyStatements(operation, enumNames, modelLookup, valueType, routeName, responsePlan)),
-                [BuildSerializationCatch("nlohmann::json::exception", valueType),
-                 BuildSerializationCatch("std::invalid_argument", valueType)]),
-        ]);
+        IReadOnlyDictionary<string, IrModel> modelLookup, TypeNode valueType, string routeName, StdResponsePlan responsePlan, bool diagnostics)
+    {
+        var statements = new List<StatementNode>();
+        if (diagnostics)
+        {
+            statements.Add(new VariableDeclarationStatementNode(new("diagnostics"), new SimpleTypeNode(new("ValIO::CallDiagnostics")),
+                new CallExpressionNode(new MemberAccessExpressionNode(StdExpressions.Ident("_http"), new("StartCall"), useArrowOperator: true),
+                    [new LiteralExpressionNode(operation.OriginalMethodName, LiteralKind.String),
+                     new LiteralExpressionNode(operation.HttpMethod.ToUpperInvariant(), LiteralKind.String),
+                     StdExpressions.Ident(routeName)])));
+        }
+        statements.Add(new TryCatchStatementNode(
+            new BlockNode(BuildSyncBodyStatements(operation, enumNames, modelLookup, valueType, routeName, responsePlan, diagnostics)),
+            [BuildSerializationCatch("nlohmann::json::exception", valueType, diagnostics
+                ? DiagnosticEvent("JsonRequestFailed", new MemberAccessExpressionNode(StdExpressions.Ident("exception"), new("id"))) : null),
+             BuildSerializationCatch("std::invalid_argument", valueType, diagnostics ? DiagnosticEvent("ValidationFailed") : null)]));
+        return new BlockNode(statements);
+    }
+
+    /// <summary>Builds a metadata-only event invocation on this operation's diagnostic scope.</summary>
+    /// <param name="method">The runtime method corresponding to the failure boundary.</param>
+    /// <param name="arguments">Optional native error codes used for classification.</param>
+    /// <returns>A call with no exception, URL, header or payload arguments.</returns>
+    private static ExpressionStatementNode DiagnosticEvent(string method, params ExpressionNode[] arguments) =>
+        new(new CallExpressionNode(new MemberAccessExpressionNode(StdExpressions.Ident("diagnostics"), new(method)), arguments));
+
+    /// <summary>Passes the same optional scope to the transport and to the checked decoder.</summary>
+    /// <param name="enabled">Whether the runtime includes diagnostic support.</param>
+    /// <returns>The address of the scope or an empty argument sequence.</returns>
+    private static ExpressionNode[] DiagnosticArgument(bool enabled) =>
+        enabled ? [new UnaryExpressionNode(UnaryOperator.AddressOf, StdExpressions.Ident("diagnostics"))] : [];
 
     /// <summary>Builds one narrowly typed serialization catch without intercepting allocation or unrelated failures.</summary>
     /// <param name="exceptionType">The known wire-conversion exception type.</param>
     /// <param name="valueType">The operation's successful C++ result type.</param>
+    /// <param name="diagnostic">The optional event raised before preserving the native error.</param>
     /// <returns>The expected-result conversion for this exception.</returns>
-    private static CatchClauseNode BuildSerializationCatch(string exceptionType, TypeNode valueType)
+    private static CatchClauseNode BuildSerializationCatch(string exceptionType, TypeNode valueType, StatementNode? diagnostic)
         => new(new BlockNode([
+            .. diagnostic is null ? Array.Empty<StatementNode>() : [diagnostic],
             new VariableDeclarationStatementNode(new IdentifierNode("error"), new SimpleTypeNode(new IdentifierNode("ValIO::Error"))),
             new ExpressionStatementNode(new BinaryExpressionNode(
                 new MemberAccessExpressionNode(StdExpressions.Ident("error"), new IdentifierNode("What")), BinaryOperator.Assign,
@@ -469,8 +497,9 @@ public sealed class StdClientAstBuilder : AstBuilderBase
     /// <param name="valueType">The complete successful result type.</param>
     /// <param name="routeName">The header route constant.</param>
     /// <param name="responsePlan">The status-specific decoding policy.</param>
+    /// <param name="diagnostics">Whether to observe transport and response outcomes.</param>
     /// <returns>The request construction, transport, and decoding statements.</returns>
-    private List<StatementNode> BuildSyncBodyStatements(IrOperation operation, IReadOnlySet<string> enumNames, IReadOnlyDictionary<string, IrModel> modelLookup, TypeNode valueType, string routeName, StdResponsePlan responsePlan)
+    private List<StatementNode> BuildSyncBodyStatements(IrOperation operation, IReadOnlySet<string> enumNames, IReadOnlyDictionary<string, IrModel> modelLookup, TypeNode valueType, string routeName, StdResponsePlan responsePlan, bool diagnostics)
     {
         var statements = new List<StatementNode>();
 
@@ -514,14 +543,19 @@ public sealed class StdClientAstBuilder : AstBuilderBase
             new IdentifierNode("sendResult"),
             new CppQualifiedTypeNode(BuildExpectedType(new SimpleTypeNode(new IdentifierNode("ValIO::Response"))), isConst: true),
             new CallExpressionNode(
-                new MemberAccessExpressionNode(StdExpressions.Ident("_http"), new IdentifierNode("Send"), useArrowOperator: true),
-                [StdExpressions.Ident("httpRequest"), StdExpressions.Ident("cancellationToken")])));
+                new MemberAccessExpressionNode(StdExpressions.Ident("_http"), new IdentifierNode(diagnostics ? "SendWithDiagnostics" : "Send"), useArrowOperator: true),
+                [StdExpressions.Ident("httpRequest"), StdExpressions.Ident("cancellationToken"), .. DiagnosticArgument(diagnostics)])));
 
         // 8. транспортная ошибка
         statements.Add(new IfStatementNode(
             new UnaryExpressionNode(UnaryOperator.LogicalNot, StdExpressions.Ident("sendResult")),
             new BlockNode(
             [
+                .. diagnostics ? new StatementNode[]
+                {
+                    DiagnosticEvent("Failed", new MemberAccessExpressionNode(new CallExpressionNode(
+                        new MemberAccessExpressionNode(StdExpressions.Ident("sendResult"), new("error"))), new("What")))
+                } : [],
                 new ReturnStatementNode(BuildMakeErrorCall(valueType,
                     new CallExpressionNode(new MemberAccessExpressionNode(StdExpressions.Ident("sendResult"), new IdentifierNode("error"))))),
             ])));
@@ -546,6 +580,11 @@ public sealed class StdClientAstBuilder : AstBuilderBase
                     new LiteralExpressionNode("300", LiteralKind.Number))),
             new BlockNode(
             [
+                .. diagnostics ? new StatementNode[]
+                {
+                    new ExpressionStatementNode(new CallExpressionNode(StdExpressions.Scope("ValIO", "ReportHttpError"),
+                        [StdExpressions.Ident("diagnostics"), new MemberAccessExpressionNode(StdExpressions.Ident("response"), new("Body"))]))
+                } : [],
                 new ReturnStatementNode(BuildMakeErrorCall(valueType,
                     new CallExpressionNode(
                         StdExpressions.Scope("ValIO", "ErrorFromStatus"),
@@ -560,6 +599,7 @@ public sealed class StdClientAstBuilder : AstBuilderBase
             var noContent = BuildNoContentCondition(responsePlan);
             statements.Add(new IfStatementNode(noContent, new BlockNode(
                 [
+                    .. diagnostics && !responsePlan.AllowsNoContent ? new StatementNode[] { DiagnosticEvent("ProcessingFailed") } : [],
                     responsePlan.AllowsNoContent
                         ? new ReturnStatementNode(new CallExpressionNode(new CppTypeExpressionNode(valueType)))
                         : new ReturnStatementNode(BuildMakeErrorCall(valueType,
@@ -573,9 +613,9 @@ public sealed class StdClientAstBuilder : AstBuilderBase
         statements.Add(responsePlan.ResultType is null
             ? new ReturnStatementNode(new CppListInitializationNode([]))
             : new ReturnStatementNode(new CallExpressionNode(
-                StdExpressions.Scope("ValIO", "Parse"),
+                StdExpressions.Scope("ValIO", diagnostics ? "ParseWithDiagnostics" : "Parse"),
                 [new MemberAccessExpressionNode(StdExpressions.Ident("response"), new IdentifierNode("Body")),
-                 StdJsonWireFormat.BuildArgument(responsePlan.PayloadType!)],
+                 StdJsonWireFormat.BuildArgument(responsePlan.PayloadType!), .. DiagnosticArgument(diagnostics)],
                 genericTypeArgument: valueType)));
 
         return statements;

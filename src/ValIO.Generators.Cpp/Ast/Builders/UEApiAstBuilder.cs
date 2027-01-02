@@ -29,6 +29,11 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     /// <summary>Classifies typed operation response contracts.</summary>
     private readonly UEResultAstBuilder _resultBuilder;
 
+    /// <summary>Identifies the option that enables static labels for the Unreal HTTP runtime.</summary>
+    /// <value>The enabled option name, or <see langword="null"/> when the runtime should receive no labels.</value>
+    private string? TraceMetadataOption => _options.TransportDiagnostics ? "transportDiagnostics"
+        : _options.EmitHttpTelemetry ? "emitHttpTelemetry" : null;
+
     /// <summary>Requires one document context shared with the type mapper.</summary>
     /// <param name="typeMapper">The document-aware Unreal type mapper.</param>
     /// <param name="naming">The Unreal identifier and file naming rules.</param>
@@ -56,15 +61,15 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     /// <param name="client">The owning client contract.</param>
     /// <param name="operation">The endpoint operation contract.</param>
     /// <returns>The endpoint declaration and implementation ASTs.</returns>
-    /// <exception cref="InvalidOperationException">An enabled telemetry label is unsafe for the Unreal runtime.</exception>
+    /// <exception cref="InvalidOperationException">An enabled trace label is unsafe for the Unreal runtime.</exception>
     /// <exception cref="NotSupportedException">The operation uses an unsupported request representation.</exception>
     public (CppHeaderFileNode Header, CppSourceFileNode Source) BuildEndpoint(
         IrClient client,
         IrOperation operation)
     {
         operation = _typeMapper.ResolveOperation(operation);
-        if (_options.EmitHttpTelemetry)
-            UETraceMetadata.Validate(operation);
+        if (TraceMetadataOption is { } traceOption)
+            UETraceMetadata.Validate(operation, traceOption);
 
         var validation = new UEValidationAstBuilder(_typeMapper, _naming,
             _naming.OperationLibraryClassName(client.Name, operation.MethodName));
@@ -140,8 +145,8 @@ public sealed class UEApiAstBuilder : AstBuilderBase
 
         var libraryMembers = BuildOperationLibraryImplementations(client.Name, operation, validation, checks);
         if (operation.Responses.Any(response => response.Headers.Any(header => header.Type is not null) ||
-            response.ContentTypes.Any(type => type.StartsWith("text/", StringComparison.OrdinalIgnoreCase)) ||
-            response.MediaTypes.Any(type => type.Name.StartsWith("text/", StringComparison.OrdinalIgnoreCase))))
+            response.ContentTypes.Any(UETypeMapper.IsTextMedia) ||
+            response.MediaTypes.Any(type => UETypeMapper.IsTextMedia(type.Name))))
         {
             includes.Add(new("Dom/JsonObject.h"));
             includes.Add(new("Dom/JsonValue.h"));
@@ -555,11 +560,21 @@ public sealed class UEApiAstBuilder : AstBuilderBase
             if (segments.TryGetValue(parameter.OriginalName, out var existing))
                 return existing;
 
-            var field = new MemberAccessExpressionNode(Id(parameterName!), new(_naming.PropertyName(parameter.Name)));
+            var field = new MemberAccessExpressionNode(Id(parameterName!), new(_naming.FieldName(parameter.Name)));
             var segment = Id("Segment" + segments.Count);
-            var text = UETypeMapper.ValueType(parameter.Type) is IrArrayType array
-                ? Join(CollectStrings(statements, array, field, "Parts" + segments.Count, encode: true))
+            var prefix = parameter.Style switch
+            {
+                null or IrParameterStyle.Simple => string.Empty,
+                IrParameterStyle.Label => ".",
+                IrParameterStyle.Matrix => ";" + Uri.EscapeDataString(parameter.OriginalName) + "=",
+                _ => throw new NotSupportedException("Unreal path parameters require simple, label or matrix style.")
+            };
+            var separator = parameter.Explode == true && prefix.Length > 0 ? prefix : ",";
+            ExpressionNode text = UETypeMapper.ValueType(parameter.Type) is IrArrayType array
+                ? Join(CollectStrings(statements, array, field, "Parts" + segments.Count, encode: true, escapeDots: separator == "."), separator)
                 : EncodeComponent(WireText(parameter.Type, field));
+            if (prefix.Length > 0)
+                text = new BinaryExpressionNode(new CallExpressionNode(Id("FString"), [UeText(prefix)]), BinaryOperator.Add, text);
             statements.Add(new VariableDeclarationStatementNode(segment.Identifier,
                 new CppQualifiedTypeNode(new SimpleTypeNode(new("FString")), isConst: true), text));
             segments.Add(parameter.OriginalName, segment);
@@ -672,27 +687,32 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     /// <param name="value">The input collection.</param>
     /// <param name="localName">A unique local variable name.</param>
     /// <param name="encode">Whether route elements need encoding before the separator is inserted.</param>
+    /// <param name="escapeDots">Whether an exploded label uses dots as separators between encoded values.</param>
     /// <returns>The local array reference.</returns>
     /// <exception cref="NotSupportedException">An array element is not a supported scalar.</exception>
     private IdentifierExpressionNode CollectStrings(List<StatementNode> statements, IrArrayType array, ExpressionNode value,
-        string localName, bool encode = false)
+        string localName, bool encode = false, bool escapeDots = false)
     {
         var items = Id(localName);
         statements.Add(new VariableDeclarationStatementNode(items.Identifier,
             new GenericTypeNode(new("TArray"), [new SimpleTypeNode(new("FString"))])));
         var text = WireText(array.ElementType, Id("Item"), element: true);
+        if (encode)
+            text = EncodeComponent(text);
+        if (escapeDots)
+            text = new CallExpressionNode(new MemberAccessExpressionNode(text, new("Replace")), [UeText("."), UeText("%2E")]);
         statements.Add(new ForEachStatementNode(new("Item"), value, new BlockNode([
-            new ExpressionStatementNode(new CallExpressionNode(new MemberAccessExpressionNode(items, new("Add")),
-                [encode ? EncodeComponent(text) : text]))
+            new ExpressionStatementNode(new CallExpressionNode(new MemberAccessExpressionNode(items, new("Add")), [text]))
         ])));
         return items;
     }
 
-    /// <summary>Joins the elements of a simple-style OpenAPI parameter.</summary>
+    /// <summary>Joins the elements of an OpenAPI parameter after formatting each wire value.</summary>
     /// <param name="items">The prepared string array.</param>
-    /// <returns>A comma-separated string.</returns>
-    private static CallExpressionNode Join(ExpressionNode items) => new CallExpressionNode(
-        new MemberAccessExpressionNode(Id("FString"), new("Join"), useScopeOperator: true), [items, UeText(",")]);
+    /// <param name="separator">The style-specific delimiter that remains outside the escaped values.</param>
+    /// <returns>The joined wire representation.</returns>
+    private static CallExpressionNode Join(ExpressionNode items, string separator = ",") => new CallExpressionNode(
+        new MemberAccessExpressionNode(Id("FString"), new("Join"), useScopeOperator: true), [items, UeText(separator)]);
 
     /// <summary>Builds the native result parser that delegates schema checks to this endpoint's validators.</summary>
     /// <param name="libraryClassName">The owning library.</param>
@@ -748,12 +768,12 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         new(new("RequestBuilder"), new SimpleTypeNode(new("FValIORequestBuilder")), isReference: true);
 
     /// <summary>Attaches only static operation labels to a builder, including when input validation failed.</summary>
-    /// <param name="operation">The contract whose original labels have already passed telemetry validation.</param>
+    /// <param name="operation">The contract whose original labels have already passed trace metadata validation.</param>
     /// <returns>The request name and optional trace operation, without any formatted path or supplied values.</returns>
     private List<StatementNode> RequestMetadata(IrOperation operation)
     {
         var metadata = new List<StatementNode> { InvokeBuilder("SetRequestName", UeText(operation.MethodName)) };
-        if (_options.EmitHttpTelemetry)
+        if (TraceMetadataOption is not null)
             metadata.Add(InvokeBuilder("SetTraceOperation", UeText(operation.OriginalMethodName), UeText(operation.Path)));
         return metadata;
     }
@@ -830,7 +850,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
 
             var supplied = new List<StatementNode>();
             var field = new MemberAccessExpressionNode(hasMultipleParamGroups ? BuildExpressionFromPath("Params.Query") : Id("Params"),
-                new(_naming.PropertyName(query.Name)));
+                new(_naming.FieldName(query.Name)));
             var type = UETypeMapper.ValueType(query.Type);
             var method = "AddQueryParam";
             ExpressionNode value;
@@ -854,7 +874,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         {
             var supplied = new List<StatementNode>();
             var field = new MemberAccessExpressionNode(hasMultipleParamGroups ? BuildExpressionFromPath("Params.Headers") : Id("Params"),
-                new(_naming.PropertyName(header.Name)));
+                new(_naming.FieldName(header.Name)));
             var value = UETypeMapper.ValueType(header.Type) is IrArrayType array
                 ? Join(CollectStrings(supplied, array, field, "HeaderValues" + statements.Count))
                 : WireText(header.Type, field);
@@ -988,7 +1008,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
         statements.Add(new VariableDeclarationStatementNode(form.Identifier, formType));
         foreach (var property in properties)
         {
-            var name = _naming.PropertyName(property.Name);
+            var name = _naming.FieldName(property.Name);
             var key = UeText(property.OriginalName);
             var field = new MemberAccessExpressionNode(owner, new(name));
             var presence = UEValidationAstBuilder.Presence(field, property.Type, property.IsRequired, property.OriginalName);
@@ -1037,7 +1057,7 @@ public sealed class UEApiAstBuilder : AstBuilderBase
     {
         foreach (var candidate in new[] { name + suffix, suffix })
         {
-            var property = properties.FirstOrDefault(item => _naming.PropertyName(item.Name) == candidate
+            var property = properties.FirstOrDefault(item => _naming.FieldName(item.Name) == candidate
                 && UETypeMapper.ValueType(item.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String });
             if (property is null)
                 continue;

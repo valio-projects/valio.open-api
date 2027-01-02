@@ -67,6 +67,28 @@ public sealed class UEContractRuleNamingTests
         return builder.Build(document).Files.ToDictionary(pair => pair.Key, pair => renderer.Render(pair.Value));
     }
 
+    /// <summary>Rejects distinct component names that produce the same Unreal struct after prefix normalization.</summary>
+    [Test]
+    public void ModelPrefixCannotHideAnExistingStruct()
+    {
+        Action render = () => Render([Model("Book", "Book"), Model("FBook", "FBook")]);
+
+        render.Should().Throw<NotSupportedException>().WithMessage("*Unreal type 'FBook'*");
+    }
+
+    /// <summary>Checks operation declarations and their pre-affix filenames independently before output can be overwritten.</summary>
+    /// <param name="secondName">The second operation's transformed name.</param>
+    /// <param name="secondOriginal">The second operation's initial name controlling the output path.</param>
+    /// <param name="expected">The conflicting generated declaration or path.</param>
+    [TestCase("ReadBooks", "ReadBooks", "Unreal type 'FReadBooksResult'")]
+    [TestCase("FetchBooks", "ReadBooks", "Unreal header 'Public/Endpoints/ReadBooks/ReadBooksResult.h'")]
+    public void ConflictingOperationsFailBeforeEitherEndpointIsWritten(string secondName, string secondOriginal, string expected)
+    {
+        Action render = () => Render([], [Operation("readBooks", "readBooks"), Operation(secondName, secondOriginal)]);
+
+        render.Should().Throw<NotSupportedException>().WithMessage($"*{expected}*");
+    }
+
     /// <summary>Fixes a leading digit before testing uniqueness and preserves numeric status code suffixes.</summary>
     [Test]
     public void DigitLeadingOwnersKeepDistinctValidNativeNames()

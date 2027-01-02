@@ -108,9 +108,35 @@ internal sealed partial class UEValidationAstBuilder(UETypeMapper mapper, UENami
     /// <param name="response">The schema for the body being decoded.</param>
     /// <param name="target">The destination property in the result struct.</param>
     /// <param name="success">Whether an untyped media choice has no result slot.</param>
-    /// <returns>The typed decoder or a direct assignment for raw bytes and text.</returns>
+    /// <returns>The applicable decoder, guarded when the selector also covers bodyless statuses.</returns>
     /// <exception cref="NotSupportedException">The target type cannot be represented in a reflected property.</exception>
     public BlockNode ReadBody(IrResponse response, string target, bool success = false)
+    {
+        if (UEResponseStatus.IsBodyless(response.StatusCode))
+            return new BlockNode([new ReturnStatementNode(Id("Out"))]);
+
+        var decoder = ReadNegotiatedBody(response, target, success);
+        if (!UEResponseStatus.RequiresBodyStatusCheck(response.StatusCode))
+            return decoder;
+
+        return new BlockNode([
+            new IfStatementNode(Not(ResponseStatusAllowsBody()), new BlockNode([new ReturnStatementNode(Id("Out"))])),
+            .. decoder.Statements
+        ]);
+    }
+
+    /// <summary>Uses the runtime's HTTP body predicate for class ranges and the default declaration.</summary>
+    /// <returns>A call testing the received status without reading response data.</returns>
+    private static CallExpressionNode ResponseStatusAllowsBody() =>
+        new(Member(Id("FValIOResponse"), "StatusAllowsBody", scope: true), [Member(Id("Response"), "StatusCode")]);
+
+    /// <summary>Selects and decodes the representation declared for a response that can carry content.</summary>
+    /// <param name="response">The selected response declaration.</param>
+    /// <param name="target">The destination property in the result struct.</param>
+    /// <param name="success">Whether an untyped media choice has no result slot.</param>
+    /// <returns>The typed decoder or a direct assignment for raw bytes and text.</returns>
+    /// <exception cref="NotSupportedException">The target type cannot be represented in a reflected property.</exception>
+    private BlockNode ReadNegotiatedBody(IrResponse response, string target, bool success)
     {
         // Untyped errors have only the raw FString slot, even when several media names are advertised.
         if (response.MediaTypes.Count < 2 || response.Type is null && response.MediaTypes.All(m => m.Type is null))
@@ -170,10 +196,7 @@ internal sealed partial class UEValidationAstBuilder(UETypeMapper mapper, UENami
             return new BlockNode([Assign(destination, Invoke(Id("Response"), "GetBodyAsString"))]);
         var schema = UETypeMapper.ValueType(response.Type);
         var stateName = UETypeMapper.PresenceName(target, response.Type, required: true);
-        var mediaType = media?.Split(';', 2)[0].Trim();
-        var text = mediaType != null && !UETypeMapper.IsJsonMedia(mediaType) &&
-            (mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
-            || mediaType.Equals("application/xml", StringComparison.OrdinalIgnoreCase));
+        var text = media is not null && UETypeMapper.IsTextMedia(media);
         var binary = schema is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File };
         if (text || binary)
         {
@@ -273,7 +296,7 @@ internal sealed partial class UEValidationAstBuilder(UETypeMapper mapper, UENami
     public void PlanDecoders(IReadOnlyList<IrResponse> responses)
     {
         var seen = new HashSet<(string Model, IrPropertyConstraints? Limits)>();
-        foreach (var response in responses)
+        foreach (var response in responses.Where(response => !UEResponseStatus.IsBodyless(response.StatusCode)))
         {
             IEnumerable<IrType?> schemas = response.MediaTypes.Count > 1
                 ? response.MediaTypes.Select(media => media.Type) : [response.Type];

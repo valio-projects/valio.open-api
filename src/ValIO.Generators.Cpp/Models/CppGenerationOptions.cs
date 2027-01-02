@@ -13,6 +13,10 @@ public sealed class CppGenerationOptions
     /// </summary>
     public CppRuntimeProfile Runtime { get; set; } = CppRuntimeProfile.Ue;
 
+    /// <summary>Enables safe operation diagnostics in the selected HTTP runtime.</summary>
+    /// <value>False by default. Standalone clients expose an observer and Unreal clients use the plugin's trace hook.</value>
+    public bool TransportDiagnostics { get; set; }
+
     // ======== std-профиль (cpp-httplib + nlohmann_json) ========
 
     /// <summary>

@@ -23,6 +23,9 @@ public abstract class RustAstVisitorBase<TResult> : BaseAstVisitor<TResult>, IRu
     public abstract TResult VisitRustFunction(RustFunctionNode node);
 
     /// <inheritdoc />
+    public virtual TResult VisitRustExternalModule(RustExternalModuleNode node) => VisitDefault(node);
+
+    /// <inheritdoc />
     public virtual TResult VisitRustBorrow(RustBorrowNode node) => VisitDefault(node);
 
     /// <inheritdoc />

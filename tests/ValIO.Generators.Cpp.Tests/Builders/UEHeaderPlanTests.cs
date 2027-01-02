@@ -67,7 +67,7 @@ public sealed class UEHeaderPlanTests
         foreach (var operation in operations.Take(2))
         {
             renderer.Render(builder.BuildEndpointFiles(client, operation).Source).Should()
-                .Contain($"const bool bReadHeaderXTraceId = {helper}(Response, Out.ValidationError);", Exactly.Once())
+                .Contain($"const bool bReadHeaderXTraceId = {helper}(Response, DiagnosticHeaderXTraceId);", Exactly.Once())
                 .And.Contain("#include \"Rules/PROBERulesDecoders.h\"").And.NotContain("FRegexMatcher(")
                 .And.NotContain("Response.TryReadSingleHeader(");
         }

@@ -131,9 +131,9 @@ public sealed class CppOptionsDescriptor : IGeneratorOptionsDescriptor
                 errorList.Add("Option 'emitSerializers' must be a boolean");
         }
 
-        // Unreal Engine options share the descriptor with the standalone profile.
-        opts.EmitHttpTelemetry = UnrealFlag(rawOptions, "emitHttpTelemetry", errorList);
-        opts.ShareResponseHeaderRules = UnrealFlag(rawOptions, "shareResponseHeaderRules", errorList);
+        opts.TransportDiagnostics = ReadFlag(rawOptions, "transportDiagnostics", errorList);
+        opts.EmitHttpTelemetry = ReadFlag(rawOptions, "emitHttpTelemetry", errorList);
+        opts.ShareResponseHeaderRules = ReadFlag(rawOptions, "shareResponseHeaderRules", errorList);
         ValidateUnrealRuntime(opts, errorList);
 
         string? Str(string key) =>
@@ -184,12 +184,12 @@ public sealed class CppOptionsDescriptor : IGeneratorOptionsDescriptor
         return errors.AsReadOnly();
     }
 
-    /// <summary>Reads an optional, strictly boolean Unreal setting.</summary>
+    /// <summary>Reads an optional, strictly boolean generator setting.</summary>
     /// <param name="options">The untyped project options.</param>
     /// <param name="key">Name of the project option.</param>
     /// <param name="errors">The diagnostics collected by the calling entry point.</param>
     /// <returns>False for absent or invalid options, recording a diagnostic for invalid values.</returns>
-    private static bool UnrealFlag(Dictionary<string, JsonElement> options, string key, List<string> errors)
+    private static bool ReadFlag(Dictionary<string, JsonElement> options, string key, List<string> errors)
     {
         if (!options.TryGetValue(key, out var value)) return false;
         if (value.ValueKind is JsonValueKind.True or JsonValueKind.False) return value.GetBoolean();
@@ -219,6 +219,12 @@ public sealed class CppOptionsDescriptor : IGeneratorOptionsDescriptor
             Kind:         OptionKind.EnumSingle,
             Choices:      RuntimeChoices,
             Group:        "General"),
+
+        new(
+            Name: "transportDiagnostics",
+            Description: "Expose safe HTTP attempt and decoding events via HttpConfig.OnValioDiagnostic (std) or enable the plugin's HTTP trace labels (UE).",
+            DefaultValue: "false", IsRequired: false, Kind: OptionKind.Bool,
+            Group: "General"),
 
         new(
             Name: "shareResponseHeaderRules",

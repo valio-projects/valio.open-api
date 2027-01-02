@@ -13,15 +13,38 @@
 
 namespace ValIO {
 
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+/// @brief Supplements an HTTP error with validated correlation fields without changing status handling.
+inline void ReportHttpError(CallDiagnostics& diagnostics, const std::string& body) noexcept {
+    if (!diagnostics.Enabled()) return;
+    try {
+        diagnostics.Envelope(nlohmann::json::parse(body, nullptr, false));
+    } catch (...) {
+        // A non-JSON error body is still an HTTP error.
+    }
+    diagnostics.HttpError();
+}
+#endif
+
 /// @brief Parses JSON through checked scalar, collection, enum, and nested model codecs.
 /// @tparam T Declared application representation.
 /// @param body Raw JSON response body.
 /// @param format OpenAPI wire format used for strings or their collections.
 /// @return A validated value, or a parse error retaining the raw response body.
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+template <class T>
+Expected<T, Error> ParseWithDiagnostics(const std::string_view body, const JsonStringFormat format, CallDiagnostics* diagnostics) {
+    bool decoded = false;
+#else
 template <class T>
 Expected<T, Error> Parse(const std::string_view body, const JsonStringFormat format = JsonStringFormat::Plain) {
+#endif
     try {
         const nlohmann::json parsed = nlohmann::json::parse(body);
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+        decoded = true;
+        if (diagnostics) diagnostics->Envelope(parsed);
+#endif
         if constexpr (std::is_void_v<T>) {
             (void)parsed;
             return Expected<T, Error>();
@@ -29,13 +52,32 @@ Expected<T, Error> Parse(const std::string_view body, const JsonStringFormat for
             return ReadJson<T>(parsed, format);
         }
     } catch (const nlohmann::json::exception& exception) {
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+        if (diagnostics) {
+            if (decoded) diagnostics->InvalidResponse();
+            else diagnostics->InvalidJson();
+        }
+#endif
         Error error;
         error.What = Error::Code::Parse;
         error.Message = exception.what();
         error.Body = std::string(body);
         return MakeError<T>(error);
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+    } catch (...) {
+        if (diagnostics) diagnostics->ProcessingFailed();
+        throw;
+#endif
     }
 }
+
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+/// @brief Preserves the ordinary two-argument decoder for callers without an operation scope.
+template <class T>
+Expected<T, Error> Parse(const std::string_view body, const JsonStringFormat format = JsonStringFormat::Plain) {
+    return ParseWithDiagnostics<T>(body, format, nullptr);
+}
+#endif
 
 /// @brief Validates and serializes an application value through its declared JSON codec.
 /// @tparam T Declared application representation.

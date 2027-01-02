@@ -70,7 +70,8 @@ internal sealed partial class UEValidationAstBuilder
         // must still agree with the schema, especially when a file could hide a JSON error.
         if (!head)
         {
-            var single = responses.Where(r => r.Type is not null && r.MediaTypes.Count < 2 && r.ContentTypes.Count < 2)
+            var single = responses.Where(r => !UEResponseStatus.IsBodyless(r.StatusCode)
+                && r.Type is not null && r.MediaTypes.Count < 2 && r.ContentTypes.Count < 2)
                 .GroupBy(UETypeMapper.PrimaryMediaType, StringComparer.Ordinal);
             foreach (var group in single)
             {
@@ -78,8 +79,11 @@ internal sealed partial class UEValidationAstBuilder
                 var codes = group.Select(r => r.StatusCode).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 var matches = Invoke(Id("Response"), "MatchesContentType", Text(group.Key), Boolean(true));
                 var check = FailedRead(Not(matches), "response.header.Content-Type.unsupported_media_type");
-                statements.Add(HeaderCondition(responses, codes) is { } guard
-                    ? new IfStatementNode(guard, new BlockNode([check])) : check);
+                var guard = HeaderCondition(responses, codes);
+                if (codes.Any(UEResponseStatus.RequiresBodyStatusCheck))
+                    guard = guard is null ? ResponseStatusAllowsBody()
+                        : new BinaryExpressionNode(guard, BinaryOperator.LogicalAnd, ResponseStatusAllowsBody());
+                statements.Add(guard is null ? check : new IfStatementNode(guard, new BlockNode([check])));
             }
         }
         return new BlockNode(statements);
@@ -146,8 +150,9 @@ internal sealed partial class UEValidationAstBuilder
         if (mapper.Rules.HeaderReader(header) is { } reader)
         {
             UsesSharedDecoders = true;
-            var diagnostic = Member(Id("Out"), "ValidationError");
+            var diagnostic = Id("Diagnostic" + name);
             var valid = Id("bRead" + name);
+            yield return new VariableDeclarationStatementNode(diagnostic.Identifier, new SimpleTypeNode(new("FString")));
             yield return new VariableDeclarationStatementNode(valid.Identifier,
                 new CppQualifiedTypeNode(new SimpleTypeNode(new("bool"), isPrimitive: true), isConst: true),
                 new CallExpressionNode(Id(reader), [Id("Response"), diagnostic]));
@@ -201,8 +206,10 @@ internal sealed partial class UEValidationAstBuilder
     {
         var field = Id("Wire" + name);
         var outcome = Id("bRead" + name);
-        ExpressionNode error = shared ? Id("Diagnostic") : Member(Id("Out"), "ValidationError");
+        var error = shared ? Id("Diagnostic") : Id("Diagnostic" + name);
         var read = Invoke(Id("Response"), "TryReadSingleHeader", Text(header.Name), Boolean(header.IsRequired), field, error);
+        if (!shared)
+            yield return new VariableDeclarationStatementNode(error.Identifier, new SimpleTypeNode(new("FString")));
         yield return new VariableDeclarationStatementNode(field.Identifier,
             new GenericTypeNode(new("TOptional"), [new SimpleTypeNode(new("FString"))]));
         yield return new VariableDeclarationStatementNode(outcome.Identifier,

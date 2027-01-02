@@ -88,6 +88,7 @@ internal sealed class UEContractRules
     /// <param name="options">The module export symbol and generation options.</param>
     /// <param name="models">Whether the pipeline generates model declarations.</param>
     /// <param name="clients">Whether the pipeline generates endpoint declarations.</param>
+    /// <exception cref="NotSupportedException">Two generated declarations would share an Unreal type or output path.</exception>
     internal UEContractRules(UETypeMapper mapper, CppGenerationOptions options, bool models, bool clients)
     {
         var prefix = options.ModuleApiMacro;
@@ -96,10 +97,14 @@ internal sealed class UEContractRules
         var document = mapper.DocumentContext.Document;
         var naming = new UENamingConvention();
         Stem = AvailableStem(Identifier(prefix, "ValIOGenerated") + "Rules", document, naming);
+        var typeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var outputPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (models || clients)
         {
             foreach (var enumeration in document.Enums)
             {
+                if (models)
+                    ReserveOutput(typeNames, outputPaths, naming.EnumName(enumeration.Name), naming.EnumFullPath(enumeration.OriginalName));
                 if (enumeration.Constraints is not { } metadata)
                     continue;
                 IrType type = UETypeMapper.SupportsNativeEnum(enumeration, naming)
@@ -109,6 +114,8 @@ internal sealed class UEContractRules
             }
             foreach (var model in document.Models)
             {
+                if (models)
+                    ReserveOutput(typeNames, outputPaths, naming.StructName(model.Name), naming.ModelFullPath(model.OriginalName));
                 var parent = Identifier(model.Name);
                 if (model.ScalarType is not null || model.Constraints is not null)
                 {
@@ -130,6 +137,9 @@ internal sealed class UEContractRules
         foreach (var client in document.Clients)
         foreach (var operation in client.Operations)
         {
+            // Both the reflected result and its file path are global across all generated clients.
+            ReserveOutput(typeNames, outputPaths, naming.ResultStructName(operation.MethodName), naming.ResultFullPath(operation.OriginalMethodName));
+            ReserveOutput(typeNames, outputPaths, naming.ParamsStructName(operation.MethodName), naming.ParamsFullPath(operation.OriginalMethodName));
             var resolved = mapper.ResolveOperation(operation);
             RegisterOperation(mapper, resolved, options.ShareResponseHeaderRules);
             if (resolved.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase)) continue;
@@ -142,6 +152,20 @@ internal sealed class UEContractRules
                 _sharedModels.Add(reference.ModelName, reference);
             }
         }
+    }
+
+    /// <summary>Rejects conflicting native names and pre-affix file paths before a generation step writes either declaration.</summary>
+    /// <param name="typeNames">The case-insensitive Unreal type namespace of this module.</param>
+    /// <param name="outputPaths">The emitted headers in the module's output directory.</param>
+    /// <param name="typeName">The final generated type name.</param>
+    /// <param name="path">The relative header path derived from the unmodified schema name.</param>
+    /// <exception cref="NotSupportedException">A type name or output path was already reserved.</exception>
+    private static void ReserveOutput(HashSet<string> typeNames, HashSet<string> outputPaths, string typeName, string path)
+    {
+        if (!typeNames.Add(typeName))
+            throw new NotSupportedException($"Multiple declarations map to the Unreal type '{typeName}'. Use distinct schema or operation names.");
+        if (!outputPaths.Add(path))
+            throw new NotSupportedException($"Multiple declarations map to the Unreal header '{path}'. Use distinct schema or operation names.");
     }
 
     /// <summary>Tracks repeated DTOs in deterministic order irrespective of endpoint emission order.</summary>

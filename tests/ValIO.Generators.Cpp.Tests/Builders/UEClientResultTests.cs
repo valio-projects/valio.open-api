@@ -103,6 +103,132 @@ public sealed class UEClientResultTests
             .And.NotContain("response.unexpected_status");
     }
 
+    /// <summary>Checks that a declared bodyless status still validates its own response headers.</summary>
+    /// <param name="status">The exact status for which HTTP forbids content.</param>
+    [TestCase("204")]
+    [TestCase("205")]
+    [TestCase("304")]
+    public void BodylessExactStatusHonorsHeaderContractWithoutReadingContent(string status)
+    {
+        var (_, result, parse, _) = Render([new()
+        {
+            StatusCode = status, Type = Bytes, ContentTypes = ["application/json"],
+            Headers = [new() { Name = "X-Required", IsRequired = true }],
+        }]);
+
+        var outcome = status == "304" ? "bHasHttpError" : "bIsResponseSuccess";
+        result.Should().NotContain(" SuccessBody;").And.NotContain($" Body{status};");
+        InOrder(parse, "if (bIsResponseSuccess || bHasHttpError)", $"if (Response.StatusCode == {status})",
+            "response.header.X-Required.missing", $"if ({outcome})", $"if (Response.StatusCode == {status})", "return Out;");
+        parse.Should().NotContain("Response.MatchesContentType(").And.NotContain("Response.GetBodyAsJsonValue()");
+    }
+
+    /// <summary>Ensures an unreachable exact payload cannot choose the reflected success type for a range.</summary>
+    /// <param name="status">A successful status forbidding a response body.</param>
+    [TestCase("204")]
+    [TestCase("205")]
+    public void BodylessPayloadDoesNotDisplaceTheRangeSuccessField(string status)
+    {
+        var (_, result, parse, _) = Render([
+            new()
+            {
+                StatusCode = status, Type = Bytes, ContentTypes = ["application/json", "application/octet-stream"],
+                MediaTypes = [new() { Name = "application/json", Type = Bytes }, new() { Name = "application/octet-stream", Type = Bytes }]
+            },
+            new() { StatusCode = "2XX", Type = Bytes, ContentTypes = ["application/octet-stream"] },
+            new() { StatusCode = "default", Type = Bytes, ContentTypes = ["application/json"] }
+        ]);
+
+        result.Should().Contain("TArray<uint8> SuccessBody;").And.Contain("FString BodyDefault;")
+            .And.NotContain($" Body{status}").And.NotContain(" Body2XX");
+        InOrder(parse, "if (bIsResponseSuccess)", $"if (Response.StatusCode == {status})", "return Out;",
+            "if (Response.StatusCode / 100 == 2)", "Out.SuccessBody = Response.BodyBytes;", "return Out;",
+            "if (bHasHttpError)", "response.BodyDefault.invalid_json", "Out.BodyDefault = MoveTemp(DecodedBody);");
+        parse.Should().Contain("Out.BodyDefault = ", Exactly.Once()).And.NotContain("response.unexpected_status");
+    }
+
+    /// <summary>Checks that a status range or default tests whether the matched status permits content.</summary>
+    /// <param name="selector">A declaration that includes both body-bearing and bodyless statuses.</param>
+    /// <param name="outcome">The completed exchange branch that uses the declaration.</param>
+    /// <param name="field">The reflected result field for the selected body.</param>
+    [TestCase("2XX", "bIsResponseSuccess", "SuccessBody")]
+    [TestCase("3xx", "bHasHttpError", "Body3xx")]
+    [TestCase("default", "bHasHttpError", "BodyDefault")]
+    public void BroadStatusSelectsTheContractBeforeTestingForContent(string selector, string outcome, string field)
+    {
+        var (_, _, parse, _) = Render([new()
+        {
+            StatusCode = selector, Type = Bytes, ContentTypes = ["application/json"],
+            Headers = [new() { Name = "X-Required", IsRequired = true }],
+        }]);
+
+        InOrder(parse, "response.header.X-Required.missing", "FValIOResponse::StatusAllowsBody(Response.StatusCode)",
+            "Response.MatchesContentType(TEXT(\"application/json\"), true)", $"if ({outcome})",
+            "if (!FValIOResponse::StatusAllowsBody(Response.StatusCode))", "return Out;", $"Out.{field} = MoveTemp(DecodedBody);");
+    }
+
+    /// <summary>Keeps the body predicate mandatory for every status sharing one media validation.</summary>
+    [Test]
+    public void SharedContentTypeValidationKeepsStatusAlternativesGrouped()
+    {
+        var (_, _, parse, _) = Render([
+            new() { StatusCode = "2XX", Type = Bytes, ContentTypes = ["application/json"] },
+            new() { StatusCode = "4XX", Type = Bytes, ContentTypes = ["application/json"] },
+        ]);
+
+        InOrder(parse, "if ((Response.StatusCode / 100 == 2 || Response.StatusCode / 100 == 4) && " +
+            "FValIOResponse::StatusAllowsBody(Response.StatusCode))", "Response.MatchesContentType(TEXT(\"application/json\"), true)");
+    }
+
+    /// <summary>Checks that HTTP's body rules never accept an undocumented successful status.</summary>
+    [Test]
+    public void UndeclaredBodylessSuccessStillFailsStatusValidation()
+    {
+        var (_, _, parse, _) = Render([new() { StatusCode = "200", Type = Bytes, ContentTypes = ["application/json"] }]);
+
+        InOrder(parse, "if (bIsResponseSuccess)", "if (Response.StatusCode == 200)", "Out.SuccessBody = MoveTemp(DecodedBody);",
+            "return ValIO::RejectResponse(Out, TEXT(\"response.unexpected_status\"));");
+        parse.Should().NotContain("StatusAllowsBody(");
+    }
+
+    /// <summary>Checks that HEAD validates status and headers without dispatching a content decoder.</summary>
+    [Test]
+    public void HeadIgnoresRepresentationsButRetainsStatusAndHeaderChecks()
+    {
+        var (_, result, parse, _) = Render([new()
+        {
+            StatusCode = "200", Type = Bytes, ContentTypes = ["application/json"],
+            Headers = [new() { Name = "X-Required", IsRequired = true }],
+        }, new() { StatusCode = "409", Type = Bytes, ContentTypes = ["application/octet-stream"] }], httpMethod: "HEAD");
+
+        result.Should().NotContain(" SuccessBody;").And.NotContain(" Body409;");
+        InOrder(parse, "response.header.X-Required.missing", "if (bIsResponseSuccess)", "if (Response.StatusCode == 200)",
+            "return Out;", "return ValIO::RejectResponse(Out, TEXT(\"response.unexpected_status\"));");
+        parse.Should().NotContain("Response.MatchesContentType(").And.NotContain("Response.GetBodyAsJsonValue()");
+    }
+
+    /// <summary>Rejects malformed selectors before either header or body predicates are built.</summary>
+    /// <param name="selector">The invalid response key supplied by the IR.</param>
+    [TestCase("20")]
+    [TestCase("600")]
+    [TestCase("2XY")]
+    [TestCase("ZXX")]
+    public void InvalidStatusSelectorFailsBeforeHeaderAndBodyGeneration(string selector)
+    {
+        Action render = () => Render([new() { StatusCode = selector, Type = Bytes, ContentTypes = ["application/json"] }]);
+
+        render.Should().Throw<NotSupportedException>().WithMessage("Unreal response declaration 1 needs an exact HTTP status*");
+    }
+
+    /// <summary>Rejects equivalent status ranges that would produce duplicate checks and reflected fields.</summary>
+    [Test]
+    public void EquivalentStatusRangesCannotBeDeclaredTwice()
+    {
+        Action render = () => Render([new() { StatusCode = "4XX", Type = Bytes }, new() { StatusCode = "4xx", Type = Bytes }]);
+
+        render.Should().Throw<NotSupportedException>().WithMessage("Unreal response declaration 2 duplicates an earlier HTTP status selector.");
+    }
+
     /// <summary>Distinguishes omission from a supplied binary representation with independent reflected storage.</summary>
     /// <param name="optional">Whether the schema allows a missing payload.</param>
     [TestCase(true)]
@@ -215,6 +341,34 @@ public sealed class UEClientResultTests
         }
         parse.Should().NotContain("Out.BodyDefault = Response.GetBodyAsString()").And.NotContain("response.unexpected_status")
             .And.NotContain("incompatible_media_type");
+    }
+
+    /// <summary>Checks that a negotiated text error is decoded using the same media classification as the plugin.</summary>
+    /// <param name="selector">The error range or fallback reached after a successful range is excluded.</param>
+    /// <param name="media">The selected non-JSON representation advertised by the HTTP service.</param>
+    /// <param name="field">The reflected text destination for this error representation.</param>
+    [TestCase("default", "Application/Problem+XML; charset=utf-8", "BodyDefaultAsApplicationProblemXml")]
+    [TestCase("4XX", "application/javascript", "Body4XXAsApplicationJavascript")]
+    [TestCase("4XX", "application/x-www-form-urlencoded", "Body4XXAsApplicationXWwwFormUrlencoded")]
+    public void AlternateTextErrorsNeverEnterTheJsonDecoder(string selector, string media, string field)
+    {
+        var text = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String };
+        var (_, result, parse, _) = Render([
+            new() { StatusCode = "2XX" },
+            new()
+            {
+                StatusCode = selector, Type = Bytes, ContentTypes = ["application/octet-stream", media],
+                MediaTypes = [new() { Name = "application/octet-stream", Type = Bytes }, new() { Name = media, Type = text }]
+            }
+        ]);
+
+        result.Should().Contain($"FString {field};");
+        InOrder(parse, "if (bIsResponseSuccess)", "if (Response.StatusCode / 100 == 2)", "return Out;",
+            "if (bHasHttpError)", $"Response.MatchesContentType(TEXT(\"{media}\"))",
+            "!Response.BodyBytes.IsEmpty() && !Response.IsTextBody()", $"response.{field}.invalid_text",
+            "Response.GetBodyAsString()", $"Out.{field} = MoveTemp(DecodedText);");
+        parse.Should().NotContain("GetBodyAsJson").And.NotContain(".invalid_json")
+            .And.Contain("Response.GetBodyAsString()", Exactly.Once()).And.Contain(".unsupported_media_type");
     }
 
     /// <summary>Routes JSON objects, raw files and text to distinct reflected fields even when the file is declared first.</summary>
@@ -439,14 +593,15 @@ public sealed class UEClientResultTests
     /// <param name="responses">The ordered declarations for exact codes, status ranges and fallback.</param>
     /// <param name="body">The optional request contract for symmetric codec checks.</param>
     /// <param name="models">The DTO declarations referenced by the response representations.</param>
+    /// <param name="httpMethod">An explicit HTTP method for responses whose body rules depend on it.</param>
     /// <returns>The reflected input and output headers, the parser and the entire endpoint source.</returns>
     /// <exception cref="InvalidOperationException">The operation does not define exactly one parser.</exception>
     private static (string Parameters, string Result, string Parse, string Source) Render(
-        IReadOnlyList<IrResponse> responses, IrRequestBody? body = null, IReadOnlyList<IrModel>? models = null)
+        IReadOnlyList<IrResponse> responses, IrRequestBody? body = null, IReadOnlyList<IrModel>? models = null, string? httpMethod = null)
     {
         var operation = new IrOperation
         {
-            MethodName = "Transfer", Path = "/records", HttpMethod = body is null ? "GET" : "POST",
+            MethodName = "Transfer", Path = "/records", HttpMethod = httpMethod ?? (body is null ? "GET" : "POST"),
             PathParameters = [], QueryParameters = [], HeaderParameters = [], RequestBody = body, Responses = responses
         };
         var client = new IrClient { Name = "Records", Operations = [operation] };

@@ -67,7 +67,7 @@ public sealed class UEModelAstBuilder : AstBuilderBase
         for (var index = 0; index < propertiesToUse.Count; index++)
         {
             var property = propertiesToUse[index];
-            var state = UETypeMapper.BuildPresenceField(_naming.PropertyName(property.Name), property.Type,
+            var state = UETypeMapper.BuildPresenceField(_naming.FieldName(property.Name), property.Type,
                 property.IsRequired, category, editAnywhere: fields[index].Specifiers.EditAnywhere, wireName: property.OriginalName,
                 constraints: property.Constraints);
             if (state is not null)
@@ -76,7 +76,7 @@ public sealed class UEModelAstBuilder : AstBuilderBase
         var names = fields.Select(field => field.Name.Name);
         if (baseModelName is not null)
             names = names.Concat(IrInheritancePlan.FlattenProperties(modelLookup[baseModelName], modelLookup)
-                .Select(property => _naming.PropertyName(property.Name)));
+                .Select(property => _naming.FieldName(property.Name)));
         UETypeMapper.EnsureUniqueFieldNames(names);
         var structNode = new UStructDeclarationNode(
             name: new IdentifierNode(structName),
@@ -152,7 +152,7 @@ public sealed class UEModelAstBuilder : AstBuilderBase
         var defaultValue = _typeMapper.InputDefault(property.Type, property.Constraints);
 
         return new UPropertyFieldNode(
-            name: new IdentifierNode(_naming.PropertyName(property.Name)),
+            name: new IdentifierNode(_naming.FieldName(property.Name)),
             type: type,
             specifiers: UETypeMapper.InputSpecifiers(property.Type, property.Constraints, category, parameter: false),
             defaultValue: defaultValue,

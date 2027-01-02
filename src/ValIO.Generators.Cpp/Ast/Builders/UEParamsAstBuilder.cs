@@ -257,7 +257,7 @@ public sealed class UEParamsAstBuilder : AstBuilderBase
         var fields = parameters.Select(parameter => BuildParamField(parameter, category)).ToList();
         foreach (var parameter in parameters)
         {
-            var state = UETypeMapper.BuildPresenceField(_naming.PropertyName(parameter.Name), parameter.Type,
+            var state = UETypeMapper.BuildPresenceField(_naming.FieldName(parameter.Name), parameter.Type,
                 parameter.IsRequired, category, editAnywhere: true, json: false,
                 constraints: parameter.Constraints, parameter: parameter);
             if (state is not null)
@@ -277,7 +277,7 @@ public sealed class UEParamsAstBuilder : AstBuilderBase
         var defaultValue = _typeMapper.InputDefault(param.Type, param.Constraints, param);
 
         return new UPropertyFieldNode(
-            name: new IdentifierNode(_naming.PropertyName(param.Name)),
+            name: new IdentifierNode(_naming.FieldName(param.Name)),
             type: type,
             specifiers: UETypeMapper.InputSpecifiers(param.Type, param.Constraints, category, parameter: true),
             defaultValue: defaultValue,

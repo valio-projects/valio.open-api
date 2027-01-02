@@ -202,9 +202,19 @@ public sealed class RustAstRenderer : RustAstVisitorBase<string>, IRustAstRender
         return sb.ToString();
     }
 
+    /// <inheritdoc />
+    public override string VisitRustExternalModule(RustExternalModuleNode node) =>
+        $"#[path = \"{EscapeStringLiteral(node.SourcePath)}\"]{Environment.NewLine}mod {node.Name.Name};";
+
+    /// <summary>Renders a supported declaration within the module that owns it.</summary>
+    /// <param name="declaration">The module item to render.</param>
+    /// <param name="indent">The enclosing indentation level.</param>
+    /// <returns>The declaration source.</returns>
+    /// <exception cref="NotSupportedException">The declaration has no Rust representation.</exception>
     private string RenderDeclaration(DeclarationNode declaration, int indent) =>
         declaration switch
         {
+            RustExternalModuleNode m => VisitRustExternalModule(m),
             RustStructNode s   => RenderStruct(s, indent),
             RustEnumNode e     => RenderEnum(e, indent),
             RustFunctionNode f => RenderFunction(f, indent),

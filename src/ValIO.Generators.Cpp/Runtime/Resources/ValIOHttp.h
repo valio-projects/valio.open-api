@@ -274,6 +274,9 @@ struct HttpConfig {
     int ProxyPort = 0; ///< Proxy port used when ProxyHost is nonempty.
     std::vector<std::pair<std::string, std::string>> DefaultHeaders; ///< Defaults used only when a request has no matching header.
     RequestPipeline Pipeline; ///< Optional hooks and explicit bounded retry policy.
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+    DiagnosticObserver OnValioDiagnostic; ///< Optional thread-safe observer for generated calls.
+#endif
 };
 
 /// @brief Percent-encodes query, form, or path values using RFC 3986 unreserved characters.
@@ -333,6 +336,12 @@ public:
     /// @param cancellationToken Optional cancellation signal retained for this entire call.
     /// @return A raw HTTP response, cancellation, interception failure, or transport error.
     Expected<Response, Error> Send(const Request& request, CancellationToken cancellationToken = {}) const;
+#if defined(VALIO_HAS_TRANSPORT_DIAGNOSTICS)
+    /// @brief Starts a scope borrowing the observer and generated static operation labels for this call.
+    CallDiagnostics StartCall(std::string_view operation, std::string_view method, std::string_view path) const noexcept;
+    /// @brief Sends one generated operation through the same interception and retry pipeline.
+    Expected<Response, Error> SendWithDiagnostics(const Request& request, CancellationToken cancellationToken, CallDiagnostics* diagnostics) const;
+#endif
 
 private:
     struct Impl;

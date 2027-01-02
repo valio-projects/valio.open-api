@@ -588,12 +588,20 @@ public sealed class CppAstRenderer : CppAstVisitorBase<string>, ICppAstRenderer
         return $"{obj}{op}{node.Member.Name}";
     }
 
+    /// <inheritdoc />
     public override string VisitBinaryExpression(BinaryExpressionNode node)
     {
         var left = Visit(node.Left);
         var right = Visit(node.Right);
         if (node.Operator == BinaryOperator.Assign || node.IsAssignment)
             return $"{left} = {right}";
+        if (node.Operator == BinaryOperator.LogicalAnd)
+        {
+            if (node.Left is BinaryExpressionNode { Operator: BinaryOperator.LogicalOr })
+                left = $"({left})";
+            if (node.Right is BinaryExpressionNode { Operator: BinaryOperator.LogicalOr })
+                right = $"({right})";
+        }
         var op = node.Operator switch
         {
             BinaryOperator.Add => "+",

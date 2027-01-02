@@ -33,7 +33,7 @@ internal sealed partial class UEValidationAstBuilder
             ExpressionNode owner = grouped ? Member(Id("Params"), group) : Id("Params");
             foreach (var parameter in parameters)
             {
-                var value = Member(owner, naming.PropertyName(parameter.Name));
+                var value = Member(owner, naming.FieldName(parameter.Name));
                 var path = "request." + location + "." + parameter.OriginalName;
                 foreach (var check in RequestFieldChecks(parameter.Type, parameter.IsRequired,
                     parameter.Constraints, value, path, [], json: false, parameterGroup: group))
@@ -261,7 +261,7 @@ internal sealed partial class UEValidationAstBuilder
         }
         foreach (var field in properties)
         {
-            var member = Member(value, naming.PropertyName(field.Name));
+            var member = Member(value, naming.FieldName(field.Name));
             foreach (var check in RequestFieldChecks(field.Type, field.IsRequired, field.Constraints, member,
                 path + "." + field.OriginalName, ancestors, depth, json, field.OriginalName))
                 yield return check;
@@ -315,7 +315,7 @@ internal sealed partial class UEValidationAstBuilder
                 required++;
                 continue;
             }
-            var field = Member(value, naming.PropertyName(property.Name));
+            var field = Member(value, naming.FieldName(property.Name));
             var state = Presence(field, property.Type, property.IsRequired, property.OriginalName)!;
             var item = new ConditionalExpressionNode(IsState(state, "Missing"), Number(0), Number(1));
             optional = optional is null ? item : new BinaryExpressionNode(optional, BinaryOperator.Add, item);

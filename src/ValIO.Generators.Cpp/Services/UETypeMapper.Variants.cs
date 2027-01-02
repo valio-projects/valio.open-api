@@ -156,6 +156,19 @@ public sealed partial class UETypeMapper
             media.Equals("text/json", StringComparison.OrdinalIgnoreCase) || media.EndsWith("+json", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>Recognizes non-JSON text representations supported by FValIOResponse::IsTextBody.</summary>
+    /// <param name="contentType">The declared media type, including any parameters.</param>
+    /// <returns>True when the selected representation uses the native text reader.</returns>
+    internal static bool IsTextMedia(string contentType)
+    {
+        var media = contentType.Split(';', 2)[0].Trim();
+        return !IsJsonMedia(media) && (media.StartsWith("text/", StringComparison.OrdinalIgnoreCase) ||
+            media.Equals("application/xml", StringComparison.OrdinalIgnoreCase) ||
+            media.EndsWith("+xml", StringComparison.OrdinalIgnoreCase) ||
+            media.Equals("application/javascript", StringComparison.OrdinalIgnoreCase) ||
+            media.Equals("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase));
+    }
+
     /// <summary>Recognizes the Base64 wire formats accepted by the IR reader without renaming the original annotation.</summary>
     /// <param name="type">The projected value, including any presence wrappers.</param>
     /// <returns>True when the reflected string must pass canonical Base64 validation.</returns>
@@ -259,19 +272,36 @@ public sealed partial class UETypeMapper
     /// <summary>Projects request and response schemas once for the owning operation.</summary>
     /// <param name="operation">The operation registered in the current document.</param>
     /// <returns>An Unreal view retaining all original wire keys and source metadata.</returns>
-    private IrOperation ProjectOperation(IrOperation operation) => new(operation)
+    /// <exception cref="NotSupportedException">The operation declares an invalid or duplicate response selector.</exception>
+    private IrOperation ProjectOperation(IrOperation operation)
     {
-        PathParameters = operation.PathParameters.Select(ResolveParameter).ToArray(),
-        QueryParameters = operation.QueryParameters.Select(ResolveParameter).ToArray(),
-        HeaderParameters = operation.HeaderParameters.Select(ResolveParameter).ToArray(),
-        RequestBody = operation.RequestBody is { } body
-            ? new IrRequestBody(body) { Type = ResolveType(body.Type, null, json: IsJsonMedia(body.ContentType)) } : null,
-        Responses = operation.Responses.Select(response => new IrResponse(response)
+        UEResponseStatus.Validate(operation.Responses);
+        return new IrOperation(operation)
+        {
+            PathParameters = operation.PathParameters.Select(ResolveParameter).ToArray(),
+            QueryParameters = operation.QueryParameters.Select(ResolveParameter).ToArray(),
+            HeaderParameters = operation.HeaderParameters.Select(ResolveParameter).ToArray(),
+            RequestBody = operation.RequestBody is { } body
+                ? new IrRequestBody(body) { Type = ResolveType(body.Type, null, json: IsJsonMedia(body.ContentType)) } : null,
+            Responses = operation.Responses.Select(response => ProjectResponse(operation, response)).ToArray()
+        };
+    }
+
+    /// <summary>Projects only reachable payloads for reflected fields, validation rules and shared decoders.</summary>
+    /// <param name="operation">The operation whose HTTP method governs the response.</param>
+    /// <param name="response">The original representation schemas and response metadata.</param>
+    /// <returns>A response retaining the selector and headers even when HTTP forbids a body.</returns>
+    private IrResponse ProjectResponse(IrOperation operation, IrResponse response)
+    {
+        if (!UEResponseStatus.CanHaveBody(operation, response))
+            return new IrResponse(response) { Type = null, ContentTypes = [], MediaTypes = [] };
+
+        return new IrResponse(response)
         {
             Type = response.Type is null ? null : ResolveType(response.Type, null,
                 json: IsJsonMedia(PrimaryMediaType(response))),
             MediaTypes = response.MediaTypes.Select(media => media.Type is null
                 ? media : new IrResponseMediaType(media) { Type = ResolveType(media.Type, null, json: IsJsonMedia(media.Name)) }).ToArray()
-        }).ToArray()
-    };
+        };
+    }
 }

@@ -55,6 +55,17 @@ public sealed class UENamingConvention
         return ToPascalCase(name);
     }
 
+    /// <summary>Keeps reflected C++ members valid after PascalCase removes the IR's leading separator.</summary>
+    /// <param name="name">The sanitized IR property or parameter name.</param>
+    /// <returns>The native member spelling. The original wire key is kept independently.</returns>
+    internal string FieldName(string name)
+    {
+        var field = PropertyName(name);
+        // PascalCase removes separators. Keep one here so e.g. "3d" and "Field3d" stay distinct under FName.
+        return field.Length == 0 || char.IsAsciiDigit(field[0]) || field is "PI" or "NULL" or "EOF" or "TRUE" or "FALSE"
+            ? "Field_" + field : field;
+    }
+
     /// <summary>
     /// Имя типа делегата: FOn{OperationName}Completed
     /// </summary>

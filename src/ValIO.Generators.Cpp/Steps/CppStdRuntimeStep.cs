@@ -59,10 +59,19 @@ public sealed class CppStdRuntimeStep(ICppAstRenderer renderer) : CppStdStepBase
             AddFixedFile(context, StdRuntimeTemplates.CancellationHeaderFileName);
             AddFixedFile(context, StdRuntimeTemplates.ExpectedHeaderFileName);
             AddFixedFile(context, StdRuntimeTemplates.ErrorHeaderFileName);
-            AddFixedFile(context, StdRuntimeTemplates.HttpHeaderFileName);
+            if (options.TransportDiagnostics)
+            {
+                AddFixedFile(context, "Runtime/ValIODiagnostics.h");
+                AddDiagnosticHeader(context, StdRuntimeTemplates.HttpHeaderFileName, "ValIOHttpBase.h");
+                AddDiagnosticHeader(context, StdRuntimeTemplates.JsonHeaderFileName, "ValIOJsonBase.h");
+            }
+            else
+            {
+                AddFixedFile(context, StdRuntimeTemplates.HttpHeaderFileName);
+                AddFixedFile(context, StdRuntimeTemplates.JsonHeaderFileName);
+            }
             AddFixedFile(context, "Runtime/Impl/ValIORequest.inl");
             AddFixedFile(context, StdRuntimeTemplates.HttpSourceFileName);
-            AddFixedFile(context, StdRuntimeTemplates.JsonHeaderFileName);
             AddIncludeFile(context, "Runtime/ValIOHttpBackend.h", [new CppIncludeDirectiveNode(options.HttpInclude)]);
         }
         return Task.CompletedTask;
@@ -140,6 +149,17 @@ public sealed class CppStdRuntimeStep(ICppAstRenderer renderer) : CppStdStepBase
         if (options.UuidBackend != CppUuidBackend.String)
             includes.Add(new("ValIOUuidJson.h"));
         AddIncludeFile(context, StdRuntimeTemplates.JsonTypesHeaderFileName, includes);
+    }
+
+    /// <summary>Includes the diagnostic contract before the shared runtime regardless of consumer include order.</summary>
+    /// <param name="context">The current generation request.</param>
+    /// <param name="path">The stable path of the public header.</param>
+    /// <param name="baseName">The private name of the unchanged runtime resource.</param>
+    private void AddDiagnosticHeader(GenerationContext context, string path, string baseName)
+    {
+        var source = SourceResource.Read(typeof(CppStdRuntimeStep).Assembly, $"ValIO.Runtime.{Path.GetFileName(path)}");
+        AddRuntimeFile(context, $"Runtime/{baseName}", source);
+        AddIncludeFile(context, path, [new("ValIODiagnostics.h"), new(baseName)]);
     }
 
     /// <summary>Copies a checked-in runtime file to its canonical path in the SDK.</summary>

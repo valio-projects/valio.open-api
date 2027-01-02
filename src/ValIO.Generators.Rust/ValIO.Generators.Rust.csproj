@@ -13,6 +13,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\ValIO.Core\ValIO.Core.csproj" />
+    <EmbeddedResource Include="RuntimeSources/valio_transport_diagnostics.rs" LogicalName="ValIO.Rust.valio_transport_diagnostics.rs" />
+    <EmbeddedResource Include="RuntimeSources/valio_path.rs" LogicalName="ValIO.Rust.valio_path.rs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -38,6 +38,45 @@ public sealed class UERequestWireTests
         undeclared.Should().Throw<NotSupportedException>();
     }
 
+    /// <summary>Separates the punctuation of an OpenAPI path style from the raw values it delimits.</summary>
+    /// <param name="style">The serialization style on the path declaration.</param>
+    /// <param name="explode">Whether a collection repeats the prefix between elements.</param>
+    /// <param name="prefix">The static, escaped prefix preceding the first element.</param>
+    /// <param name="separator">The delimiter between encoded elements.</param>
+    [TestCase(IrParameterStyle.Label, false, ".", ",")]
+    [TestCase(IrParameterStyle.Label, true, ".", ".")]
+    [TestCase(IrParameterStyle.Matrix, false, ";asset%20key=", ",")]
+    [TestCase(IrParameterStyle.Matrix, true, ";asset%20key=", ";asset%20key=")]
+    public void PathCollectionsEscapeValuesBeforeAddingStyleDelimiters(IrParameterStyle style, bool explode,
+        string prefix, string separator)
+    {
+        var source = Render("/assets/{asset key}/{asset key}", path: [new()
+        {
+            Name = "keys", OriginalName = "asset key", Type = new IrArrayType { ElementType = Text },
+            IsRequired = true, Style = style, Explode = explode
+        }]).Source;
+
+        source.Should().Contain("FValIOQueryStringBuilder::EncodeComponent(Item)", Exactly.Once())
+            .And.Contain($"FString(TEXT(\"{prefix}\")) + FString::Join(Parts0, TEXT(\"{separator}\"))")
+            .And.Contain("FString(TEXT(\"/assets/\")) + Segment0 + TEXT(\"/\") + Segment0");
+        if (separator == ".")
+            source.Should().Contain("EncodeComponent(Item).Replace(TEXT(\".\"), TEXT(\"%2E\"))");
+        else
+            source.Should().NotContain("EncodeComponent(Item).Replace(");
+    }
+
+    /// <summary>Retains the encoded matrix key while escaping the path value independently.</summary>
+    [Test]
+    public void MatrixScalarEncodesItsOriginalNameSeparately()
+    {
+        var source = Render("/assets/{asset%key}", path: [new()
+        {
+            Name = "key", OriginalName = "asset%key", Type = Text, IsRequired = true, Style = IrParameterStyle.Matrix
+        }]).Source;
+
+        source.Should().Contain("FString(TEXT(\";asset%25key=\")) + FValIOQueryStringBuilder::EncodeComponent(Params.Key)");
+    }
+
     /// <summary>Verifies scalar wire values and independent escaping of members of a path collection.</summary>
     [Test, SetCulture("ru-RU")]
     public void GroupedPathUsesWireSpellingAndEncodesArrayElementsBeforeJoining()

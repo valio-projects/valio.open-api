@@ -13,6 +13,11 @@ public interface IRustAstVisitor<TResult> : IAstVisitor<TResult>
     TResult VisitRustEnum(RustEnumNode node);
     TResult VisitRustFunction(RustFunctionNode node);
 
+    /// <summary>Visits a private module declaration backed by a generated source file.</summary>
+    /// <param name="node">The module name and source path.</param>
+    /// <returns>The visitor-specific result.</returns>
+    TResult VisitRustExternalModule(RustExternalModuleNode node) => DefaultVisit(node);
+
     /// <summary>Visits a RustBorrowNode syntax node.</summary>
     /// <param name="node">The Rust syntax to visit.</param>
     /// <returns>The visitor-specific result.</returns>
