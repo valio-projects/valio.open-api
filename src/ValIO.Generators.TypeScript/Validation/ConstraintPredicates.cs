@@ -3,9 +3,6 @@ using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.IR.Constraints;
-using ValIO.Core.Plugins;
-using ValIO.Generators.TypeScript.Ast.Builders;
-using ValIO.Generators.TypeScript.Ast.Nodes;
 using static ValIO.Generators.TypeScript.Validation.ValidationAst;
 
 namespace ValIO.Generators.TypeScript.Validation;
@@ -13,12 +10,6 @@ namespace ValIO.Generators.TypeScript.Validation;
 /// <summary>Shares wire-level checks whose semantics differ across validation libraries.</summary>
 internal static class ConstraintPredicates
 {
-    /// <summary>Identifies the generated helper module independently of schema nesting.</summary>
-    private const string Module = "runtime/constraints";
-
-    /// <summary>Names the namespace imported only by schemas that use these checks.</summary>
-    private const string Runtime = "valioConstraints";
-
     /// <summary>Returns the representable range of an integer format in ordinary JavaScript numbers.</summary>
     /// <param name="format">The normalized OpenAPI numeric format.</param>
     /// <returns>Inclusive endpoints, or null when the schema does not declare a known width.</returns>
@@ -48,13 +39,13 @@ internal static class ConstraintPredicates
     /// <returns>A function that accepts an unknown input and returns a boolean.</returns>
     public static ExpressionNode Predicate(string rule, ExpressionNode? bound = null)
     {
-        var predicate = Member(Id(Runtime), rule);
+        var predicate = ValidationRuntimeModule.Constraints.Reference(rule);
         return bound is null ? predicate : Call(predicate, bound);
     }
 
     /// <summary>Reads a numeric text input only when decimal round-tripping is lossless.</summary>
     /// <returns>The preprocess callback for numeric parameters.</returns>
-    internal static ExpressionNode NumberParameter() => Member(Id(Runtime), "numberParameter");
+    internal static ExpressionNode NumberParameter() => ValidationRuntimeModule.Constraints.Reference("numberParameter");
 
     /// <summary>Applies sibling rules of a reference without assuming the target is always an object.</summary>
     /// <param name="rules">The independent keywords carried by this use of the reference.</param>
@@ -87,39 +78,5 @@ internal static class ConstraintPredicates
             yield return (Predicate("whenArray", Predicate("uniqueItems")), "UNIQUE_ITEMS");
         if (rules.Pattern is { Length: > 0 } pattern)
             yield return (Predicate("whenString", Predicate("pattern", new LiteralExpressionNode(pattern, LiteralKind.String))), "FORMAT");
-    }
-
-    /// <summary>Imports the runtime at the final module path, emitting its source on first use.</summary>
-    /// <param name="context">The active generation that owns the module registry.</param>
-    /// <param name="file">The complete schema, operation or client source tree.</param>
-    /// <param name="path">The relative path of the consuming module.</param>
-    /// <returns>The source with the required namespace import, or the unchanged tree.</returns>
-    /// <exception cref="InvalidOperationException">The runtime resource is missing from the package.</exception>
-    internal static SourceFileNode Bind(GenerationContext context, SourceFileNode file, string path)
-    {
-        if (!TypeScriptIdentifierUsage.References(file, Runtime))
-            return file;
-
-        EmitRuntime(context);
-        var relative = Path.GetRelativePath(Path.GetDirectoryName(path)!, Module).Replace('\\', '/');
-        if (!relative.StartsWith('.'))
-            relative = "./" + relative;
-        var imports = file.Imports.Append(new ImportNode([new(Runtime)], relative, ImportKind.Namespace));
-        return new SourceFileNode(imports.ToList(), file.Exports, file.Declarations, file.Metadata, file.FileDocumentation);
-    }
-
-    /// <summary>Provides the shared predicates once for generated validators and standalone runtime adapters.</summary>
-    /// <param name="context">The active generation that owns the module registry.</param>
-    /// <exception cref="InvalidOperationException">The runtime resource is missing from the package.</exception>
-    internal static void EmitRuntime(GenerationContext context)
-    {
-        if (context.StepData.TryAdd("typescript-constraint-runtime", true))
-        {
-            using var resource = typeof(ConstraintPredicates).Assembly.GetManifestResourceStream("ValIO.TypeScript.constraints.ts")
-                ?? throw new InvalidOperationException("The TypeScript constraints runtime is missing.");
-            using var reader = new StreamReader(resource);
-            // These utility names are private to the validators and can overlap user-defined operations.
-            context.GeneratedFiles.Add(new GeneratedFile(Module + ".ts", reader.ReadToEnd()));
-        }
     }
 }

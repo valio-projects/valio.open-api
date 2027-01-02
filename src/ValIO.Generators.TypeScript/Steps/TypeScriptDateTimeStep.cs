@@ -76,6 +76,8 @@ internal sealed class TypeScriptDateTimeStep : ICodeGenerationStep
     {
         TypeScriptModuleFiles.EmitSource(context, "runtime/wire-codec.ts",
             await ZodSchemasStep.ReadRuntimeAsync("wire-codec.ts", ct), []);
+        if (options.UsesDateTimeAdapter || options.UsesCalendarAdapter)
+            ValidationRuntimeModule.WireTime.Emit(context);
         if (options.UsesCalendarAdapter)
             TypeScriptModuleFiles.EmitSource(context, "runtime/calendar-adapter.ts",
                 await ZodSchemasStep.ReadRuntimeAsync("calendar-adapter.ts", ct),
@@ -83,7 +85,7 @@ internal sealed class TypeScriptDateTimeStep : ICodeGenerationStep
                     new(DateTimeProjection.DateCodec, false), new(DateTimeProjection.TimeCodec, false)]);
         if (options.UsesDurationAdapter)
         {
-            ConstraintPredicates.EmitRuntime(context);
+            ValidationRuntimeModule.Constraints.Emit(context);
             TypeScriptModuleFiles.EmitSource(context, "runtime/duration-adapter.ts",
                 await ZodSchemasStep.ReadRuntimeAsync("duration-adapter.ts", ct),
                 [new(DateTimeProjection.Duration, true), new(DateTimeProjection.DurationCodec, false)]);

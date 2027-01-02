@@ -25,6 +25,7 @@
     <InternalsVisibleTo Include="ValIO.Generators.TypeScript.Tests" />
     <EmbeddedResource Include="RuntimeSources/calendar-adapter.ts" LogicalName="ValIO.TypeScript.calendar-adapter.ts" />
     <EmbeddedResource Include="RuntimeSources/duration-adapter.ts" LogicalName="ValIO.TypeScript.duration-adapter.ts" />
+    <EmbeddedResource Include="RuntimeSources/wire-time.ts" LogicalName="ValIO.TypeScript.wire-time.ts" />
     <EmbeddedResource Include="RuntimeSources/wire-codec.ts" LogicalName="ValIO.TypeScript.wire-codec.ts" />
     <EmbeddedResource Include="RuntimeSources/date-time*.ts" LogicalName="ValIO.TypeScript.%(Filename)%(Extension)" />
     <EmbeddedResource Include="RuntimeSources/response-parse-error.ts" LogicalName="ValIO.TypeScript.response-parse-error.ts" />

@@ -85,8 +85,9 @@ public class ValibotAstBuilderTests
     {
         var rendered = Render(Prim(IrPrimitiveKind.DateTime));
         rendered.Should().Contain("v.check(")
-            .And.Contain("Date.parse(value.slice(")
-            .And.Contain(".toISOString().slice(")
+            .And.Contain("valioWireTime.dateTime,")
+            .And.Contain("\"FORMAT\"")
+            .And.NotContain("Date.parse(")
             .And.NotContain("v.isoDateTime()")
             .And.NotContain("v.isoTimestamp()");
     }

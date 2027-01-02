@@ -117,7 +117,7 @@ public class ZodExpressionBuilderTests
     {
         var schema = ZodExpressionBuilder.BuildPrimitiveExpression(IrPrimitiveKind.DateTime, useBigInt: false);
         var rendered = Render(schema);
-        rendered.Should().Contain("z.string().refine(").And.Contain("[Tt]").And.Contain("getUTCMinutes()");
+        rendered.Should().Be("z.string().refine(valioWireTime.dateTime)");
     }
 
     /// <summary>Verifies calendar dates are checked without library-specific ISO interpretation.</summary>
@@ -125,7 +125,7 @@ public class ZodExpressionBuilderTests
     public void Date_AddsDateRefinement()
     {
         var schema = ZodExpressionBuilder.BuildPrimitiveExpression(IrPrimitiveKind.Date, useBigInt: false);
-        Render(schema).Should().Contain("z.string().refine(").And.Contain(".toISOString().slice(");
+        Render(schema).Should().Be("z.string().refine(valioWireTime.date)");
     }
 
     /// <summary>Verifies full times require an explicit RFC 3339 timezone.</summary>
@@ -133,7 +133,7 @@ public class ZodExpressionBuilderTests
     public void Time_AddsTimeRefinement()
     {
         var schema = ZodExpressionBuilder.BuildPrimitiveExpression(IrPrimitiveKind.Time, useBigInt: false);
-        Render(schema).Should().Contain("z.string().refine(").And.Contain("[Zz]");
+        Render(schema).Should().Be("z.string().refine(valioWireTime.time)");
     }
 
     /// <summary>Checks that calendar, pattern and length checks compose across Zod major versions.</summary>

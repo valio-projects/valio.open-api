@@ -2,6 +2,7 @@
 
 import { Temporal } from "@js-temporal/polyfill";
 import { z } from "zod/v4";
+import { calendarTime } from "./wire-time";
 
 /** A calendar day independent of the host time zone. */
 export type ValioDate = Temporal.PlainDate;
@@ -28,12 +29,11 @@ export const valioDateCodec = z.codec(
     },
 );
 
-const timePattern = /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$/;
 const wireTimes = new WeakMap<ValioTime, string>();
 
 /** Preserves an optional wire offset on an unchanged time. New clock readings have no offset. */
 export const valioTimeCodec = z.codec(
-    z.string().regex(timePattern, "Expected HH:mm:ss with optional fractional seconds and offset."),
+    z.string().refine(calendarTime, "Expected HH:mm:ss with optional fractional seconds and offset."),
     z.custom<ValioTime>(value => isCalendarValue(value, Temporal.PlainTime), "Expected a valid Temporal.PlainTime."),
     {
         decode(value) {

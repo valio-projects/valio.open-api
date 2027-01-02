@@ -92,6 +92,13 @@ function writeEvent(view: EventWithTime): Event {
 }
 ```
 
+Zod, Valibot and TypeBox refer to one private `runtime/wire-time.ts` module for calendar dates,
+clock readings and timestamps. Its patterns are compiled once per module. Keep this file when copying
+generated sources. It requires no date library, numeric constraint runtime or time zone configuration.
+The wire validator accepts a possible leap second only at the end of a UTC month for a timestamp.
+A minute-only boundary can be checked for a time without a date. Provider conversions reject an extra
+second because normalizing it to an ordinary second would change the value.
+
 `dateTimeAdapter` requires a `date-time` with an explicit UTC offset. Unchanged instants retain the original
 offset and fractional digits on encode. New instants are written in UTC. Temporal works with nanoseconds.
 Date, Day.js and Luxon work with milliseconds. For a single instant, `parseValioDateTime` from

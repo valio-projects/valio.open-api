@@ -28,7 +28,8 @@ internal static class TypeScriptModuleFiles
     {
         if (ZodJsonValue.Enabled(context.PluginOptions as TypeScriptGenerationOptions))
             module = ZodJsonValue.Bind(module, path);
-        module = ConstraintPredicates.Bind(context, module, path);
+        module = ValidationRuntimeModule.Constraints.Bind(context, module, path);
+        module = ValidationRuntimeModule.WireTime.Bind(context, module, path);
         if (context.PluginOptions is TypeScriptGenerationOptions { ExactJsonNumbers: true, GenerateDefaultValues: true }
             && !module.Imports.Any(import => import.From == TypeScriptExactJson.PackageName && !import.IsTypeOnly)
             && TypeScriptIdentifierUsage.References(module, TypeScriptExactJson.RuntimeName))
