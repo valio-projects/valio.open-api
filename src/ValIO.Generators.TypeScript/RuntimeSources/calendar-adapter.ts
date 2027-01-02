@@ -9,13 +9,22 @@ export type ValioDate = Temporal.PlainDate;
 /** A wall-clock reading without an implied date or time zone. */
 export type ValioTime = Temporal.PlainTime;
 
+/** A proxy can inherit Temporal's prototype without having the provider's internal slots. */
+function isCalendarValue(value: unknown, kind: typeof Temporal.PlainDate | typeof Temporal.PlainTime): boolean {
+    try {
+        return kind === Temporal.PlainDate
+            ? value instanceof Temporal.PlainDate && Temporal.PlainDate.prototype.equals.call(value, value)
+            : value instanceof Temporal.PlainTime && Temporal.PlainTime.prototype.equals.call(value, value);
+    } catch { return false; }
+}
+
 /** Maps an ISO calendar date without converting it through a midnight instant. */
 export const valioDateCodec = z.codec(
     z.iso.date(),
-    z.instanceof(Temporal.PlainDate),
+    z.custom<ValioDate>(value => isCalendarValue(value, Temporal.PlainDate), "Expected a valid Temporal.PlainDate."),
     {
         decode: value => Temporal.PlainDate.from(value),
-        encode: date => date.toString(),
+        encode: date => Temporal.PlainDate.prototype.toString.call(date),
     },
 );
 
@@ -25,7 +34,7 @@ const wireTimes = new WeakMap<ValioTime, string>();
 /** Preserves an optional wire offset on an unchanged time. New clock readings have no offset. */
 export const valioTimeCodec = z.codec(
     z.string().regex(timePattern, "Expected HH:mm:ss with optional fractional seconds and offset."),
-    z.instanceof(Temporal.PlainTime),
+    z.custom<ValioTime>(value => isCalendarValue(value, Temporal.PlainTime), "Expected a valid Temporal.PlainTime."),
     {
         decode(value) {
             // An offset is metadata for a wall-clock reading. Never shift the local fields.
@@ -34,6 +43,6 @@ export const valioTimeCodec = z.codec(
             wireTimes.set(time, value);
             return time;
         },
-        encode: time => wireTimes.get(time) ?? time.toString(),
+        encode: time => wireTimes.get(time) ?? Temporal.PlainTime.prototype.toString.call(time),
     },
 );

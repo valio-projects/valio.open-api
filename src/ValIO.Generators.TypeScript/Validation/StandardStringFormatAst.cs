@@ -1,7 +1,7 @@
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
-using ValIO.Core.Ast.Nodes.Types;
+using ValIO.Core.Ast.Nodes.Statements;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
 using ValIO.Generators.TypeScript.Options;
 using static ValIO.Generators.TypeScript.Validation.ValidationAst;
@@ -72,14 +72,16 @@ internal static class StandardStringFormatAst
         ExpressionNode boundary = And(Equal(Call(Member(instant, "getUTCHours")), 23), Equal(Call(Member(instant, "getUTCMinutes")), 59));
         if (timestamp)
         {
-            var nextDay = new CallExpressionNode(Id("Date"), [new BinaryExpressionNode(Call(Member(instant, "getTime")), BinaryOperator.Add, Number(MillisecondsPerDay))], isNewExpression: true);
+            var nextDay = new CallExpressionNode(Global("Date"), [new BinaryExpressionNode(Call(Member(instant, "getTime")), BinaryOperator.Add, Number(MillisecondsPerDay))], isNewExpression: true);
             boundary = And(boundary, Equal(Call(Member(nextDay, "getUTCDate")), 1));
         }
-        var callback = new ArrowFunctionExpressionNode([
-            new ParameterDeclarationNode(new IdentifierNode("instant"), new SimpleTypeNode(new IdentifierNode("Date")), isRequired: true)
-        ], boundary);
-        var date = new CallExpressionNode(Id("Date"), [normalized], isNewExpression: true);
-        return new BinaryExpressionNode(ordinary, BinaryOperator.LogicalOr, Call(callback, date));
+        // Infer the built-in type even when a wire DTO in the same module is named Date.
+        var date = new CallExpressionNode(Global("Date"), [normalized], isNewExpression: true);
+        var probe = new ArrowFunctionExpressionNode([], new BlockNode([
+            new VariableDeclarationStatementNode(instant.Identifier, initializer: date),
+            new ReturnStatementNode(boundary)
+        ]));
+        return new BinaryExpressionNode(ordinary, BinaryOperator.LogicalOr, Call(probe));
     }
 
     /// <summary>Compares an expression to an integer without converting the underlying value.</summary>
@@ -94,8 +96,8 @@ internal static class StandardStringFormatAst
     private static ExpressionNode CalendarDate(ExpressionNode value)
     {
         var validTime = new UnaryExpressionNode(UnaryOperator.LogicalNot,
-            Call(Member(Id("Number"), "isNaN"), Call(Member(Id("Date"), "parse"), value)));
-        var date = new CallExpressionNode(Id("Date"), [value], isNewExpression: true);
+            Call(Member(Global("Number"), "isNaN"), Call(Member(Global("Date"), "parse"), value)));
+        var date = new CallExpressionNode(Global("Date"), [value], isNewExpression: true);
         var normalized = Call(Member(Call(Member(date, "toISOString")), "slice"), Number(0), Number(10));
         return And(Matches(DatePattern, value), And(validTime, new BinaryExpressionNode(normalized, BinaryOperator.Equal, value)));
     }
@@ -115,8 +117,13 @@ internal static class StandardStringFormatAst
     {
         // ECMAScript dollar also matches before a final line terminator; formats must consume the entire string.
         var completePattern = pattern.EndsWith('$') ? pattern[..^1] + @"(?![\s\S])" : pattern;
-        return Call(Member(new CallExpressionNode(Id("RegExp"), [new LiteralExpressionNode(completePattern, LiteralKind.String)], isNewExpression: true), "test"), value);
+        return Call(Member(new CallExpressionNode(Global("RegExp"), [new LiteralExpressionNode(completePattern, LiteralKind.String)], isNewExpression: true), "test"), value);
     }
+
+    /// <summary>Resolves JavaScript built-ins independently of generated model and schema names.</summary>
+    /// <param name="name">The built-in constructor used by the format validator.</param>
+    /// <returns>A qualified reference to the global constructor.</returns>
+    private static MemberAccessExpressionNode Global(string name) => Member(Id("globalThis"), name);
 
     /// <summary>Combines predicates with short-circuit logical conjunction.</summary>
     /// <param name="left">The first predicate.</param>

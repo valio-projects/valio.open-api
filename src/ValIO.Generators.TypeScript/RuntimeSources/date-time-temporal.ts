@@ -8,9 +8,11 @@ export type ValioInstant = Temporal.Instant;
 
 const wireValues = new WeakMap<ValioInstant, string>();
 
-/** Accepts instants from the selected Temporal implementation. */
+/** Ask the provider to verify its internal slots, including for proxies and prototype-only objects. */
 export function isValioInstant(value: unknown): value is ValioInstant {
-    return value instanceof Temporal.Instant;
+    try {
+        return value instanceof Temporal.Instant && Temporal.Instant.prototype.equals.call(value, value);
+    } catch { return false; }
 }
 
 /** Retains the wire offset and all digits, including any beyond Temporal's nanosecond precision. */
@@ -23,5 +25,5 @@ export function parseValioDateTime(value: string): ValioInstant | undefined {
 
 /** Reuses the immutable original or formats a new instant in UTC without rounding to milliseconds. */
 export function formatValioDateTime(value: ValioInstant): string {
-    return wireValues.get(value) ?? value.toString();
+    return wireValues.get(value) ?? Temporal.Instant.prototype.toString.call(value);
 }

@@ -27,8 +27,8 @@ internal sealed class DateTimeModuleBuilder
     /// <summary>The Zod builder that inserts codecs at selected time fields.</summary>
     private readonly ZodAstBuilder _schemas;
 
-    /// <summary>Maps exported identifiers to extensionless SDK module paths, including forward references.</summary>
-    private readonly Dictionary<string, string> _modules = new(StringComparer.Ordinal);
+    /// <summary>Maps type and value exports independently so a DTO cannot replace a same-named wire validator.</summary>
+    private readonly Dictionary<(string Name, bool TypeOnly), string> _modules = [];
 
     /// <summary>Indexes wire exports and reserves companion symbols before resolving recursive imports.</summary>
     /// <param name="context">The SDK after normal model and schema generation.</param>
@@ -48,24 +48,28 @@ internal sealed class DateTimeModuleBuilder
             { TimeProjection = _projection, AllowLocalTime = options.UsesCalendarAdapter };
         foreach (var (path, exports) in TypeScriptModuleFiles.Exports(context))
             foreach (var export in exports)
-                _modules.TryAdd(export.Name, path[..^3]);
+            {
+                _modules.TryAdd((export.Name, export.IsType), path[..^3]);
+                if (!export.IsType && document.EnumsByName.ContainsKey(export.Name))
+                    _modules.TryAdd((export.Name, true), path[..^3]);
+            }
 
         Reserve(DateTimeProjection.WireCodec, "runtime/wire-codec");
         if (options.UsesDateTimeAdapter)
         {
-            Reserve(DateTimeProjection.Instant, "runtime/date-time-adapter");
+            Reserve(DateTimeProjection.Instant, "runtime/date-time-adapter", typeOnly: true);
             Reserve(DateTimeProjection.InstantCodec, "runtime/date-time-codec");
         }
         if (options.UsesCalendarAdapter)
         {
-            Reserve(DateTimeProjection.Date, "runtime/calendar-adapter");
-            Reserve(DateTimeProjection.Time, "runtime/calendar-adapter");
+            Reserve(DateTimeProjection.Date, "runtime/calendar-adapter", typeOnly: true);
+            Reserve(DateTimeProjection.Time, "runtime/calendar-adapter", typeOnly: true);
             Reserve(DateTimeProjection.DateCodec, "runtime/calendar-adapter");
             Reserve(DateTimeProjection.TimeCodec, "runtime/calendar-adapter");
         }
         if (options.UsesDurationAdapter)
         {
-            Reserve(DateTimeProjection.Duration, "runtime/duration-adapter");
+            Reserve(DateTimeProjection.Duration, "runtime/duration-adapter", typeOnly: true);
             Reserve(DateTimeProjection.DurationCodec, "runtime/duration-adapter");
         }
         var files = context.Configuration.FileOrganization;
@@ -74,7 +78,7 @@ internal sealed class DateTimeModuleBuilder
         {
             var file = naming.ToCamelCase(model.OriginalName);
             var path = files.SeparateModels ? $"{root}/{file}/{file}.time" : $"{root}/{file}.time";
-            Reserve(DateTimeProjection.View(model.Name), path);
+            Reserve(DateTimeProjection.View(model.Name), path, typeOnly: true);
             Reserve(DateTimeProjection.Codec(model.Name), path);
         }
     }
@@ -87,7 +91,7 @@ internal sealed class DateTimeModuleBuilder
     /// <summary>Locates the module where the decoded declaration and its codec are exported together.</summary>
     /// <param name="model">A model with a time projection.</param>
     /// <returns>The extensionless module path relative to the SDK root.</returns>
-    internal string Module(IrModel model) => _modules[DateTimeProjection.View(model.Name)];
+    internal string Module(IrModel model) => _modules[(DateTimeProjection.View(model.Name), true)];
 
     /// <summary>Builds the decoded type and documents both sides of the codec in its type arguments.</summary>
     /// <param name="model">The untouched wire model.</param>
@@ -109,11 +113,13 @@ internal sealed class DateTimeModuleBuilder
     /// <summary>Protects public barrel exports against ambiguous type or codec names.</summary>
     /// <param name="symbol">The projected public name.</param>
     /// <param name="path">The declaring SDK module.</param>
+    /// <param name="typeOnly">Whether the companion exports a type without a runtime value.</param>
     /// <exception cref="InvalidOperationException">An existing SDK module already owns this name.</exception>
-    private void Reserve(string symbol, string path)
+    private void Reserve(string symbol, string path, bool typeOnly = false)
     {
-        if (!_modules.TryAdd(symbol, path))
-            throw new InvalidOperationException($"Time adapter symbol '{symbol}' conflicts with '{_modules[symbol]}'.");
+        if (_modules.TryGetValue((symbol, true), out var prior) || _modules.TryGetValue((symbol, false), out prior))
+            throw new InvalidOperationException($"Time adapter symbol '{symbol}' conflicts with '{prior}'.");
+        _modules.Add((symbol, typeOnly), path);
     }
 
     /// <summary>Imports only symbols used in the rendered tree, excluding inherited members and local recursive names.</summary>
@@ -131,7 +137,7 @@ internal sealed class DateTimeModuleBuilder
                 imports.Add(new ImportNode([new("z")], "zod/v4"));
             else if (name == TypeScriptExactJson.RuntimeName)
                 imports.Add(TypeScriptExactJson.Import());
-            else if (_modules.TryGetValue(name, out var target) && module != target && target != ZodJsonValue.Module)
+            else if (_modules.TryGetValue((name, typeOnly), out var target) && module != target && target != ZodJsonValue.Module)
             {
                 var relative = Path.GetRelativePath(Path.GetDirectoryName(module)!, target).Replace('\\', '/');
                 imports.Add(new ImportNode([new(name)], relative.StartsWith('.') ? relative : "./" + relative, isTypeOnly: typeOnly));
@@ -147,7 +153,7 @@ internal sealed class DateTimeModuleBuilder
     {
         switch (node)
         {
-            case SimpleTypeNode type:
+            case SimpleTypeNode { IsPrimitive: false } type:
                 yield return (type.Name.Name, true);
                 break;
             case IdentifierExpressionNode expression:

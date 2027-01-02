@@ -65,6 +65,10 @@ public sealed class DateTimeProviderTests
             if ("{{provider}}" === "temporal") {
                 const { Temporal } = require("@js-temporal/polyfill");
                 assert.ok(instant instanceof Temporal.Instant);
+                for (const invalid of [Object.create(Temporal.Instant.prototype), new Proxy(instant, {})]) {
+                    assert.equal(isValioInstant(invalid), false);
+                    assert.equal(z.safeEncode(codec, invalid).success, false);
+                }
                 assert.equal(instant.toString(), "2024-02-28T19:32:03.1234567Z");
                 assert.equal(z.encode(codec, instant.add({ nanoseconds: 100 })), "2024-02-28T19:32:03.1234568Z");
                 assert.equal(codec.parse("1969-12-31T23:59:59.9999999Z").epochNanoseconds, -100n);
@@ -123,6 +127,14 @@ public sealed class DateTimeProviderTests
                 assert.equal(valioDateCodec.safeParse(value).success, false);
             assert.equal(z.safeEncode(valioDateCodec, view.clock).success, false);
             assert.equal(z.safeEncode(valioTimeCodec, view.day).success, false);
+            for (const field of ["day", "clock"]) {
+                const good = view[field];
+                for (const invalid of [Object.create(Object.getPrototypeOf(good)), new Proxy(good, {})]) {
+                    const result = z.safeEncode(AppointmentTimeCodec, { ...view, [field]: invalid });
+                    assert.equal(result.success, false);
+                    assert.deepEqual(result.error.issues[0].path, [field]);
+                }
+            }
             console.log("independent calendar passed");
             """, "@js-temporal/polyfill", "luxon");
         output.Should().Contain("independent calendar passed");
