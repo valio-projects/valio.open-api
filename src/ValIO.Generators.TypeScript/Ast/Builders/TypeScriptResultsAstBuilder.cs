@@ -295,23 +295,19 @@ public sealed class TypeScriptResultsAstBuilder : AstBuilderBase
     /// <returns>The remaining numeric literals, or never if every status was declared explicitly.</returns>
     private static TypeNode RemainingSuccessStatuses(IEnumerable<IrResponse> variants)
     {
-        var exact = variants.Where(response => int.TryParse(response.StatusCode, out _))
-            .Select(response => int.Parse(response.StatusCode)).ToHashSet();
+        var exact = TypeScriptResponseBody.ExactStatuses(variants).ToHashSet();
         var remaining = Enumerable.Range(200, 100).Where(status => !exact.Contains(status))
             .Select(status => (TypeNode)new SimpleTypeNode(new IdentifierNode("number"), isPrimitive: true, literalValue: status))
             .ToArray();
         return remaining.Length == 0 ? new SimpleTypeNode(new IdentifierNode("never"), isPrimitive: true) : new UnionTypeNode(remaining);
     }
 
-    /// <summary>
-    /// Парсит status code в TypeNode для literal (200, 400, или number для default)
-    /// </summary>
+    /// <summary>Preserves the numeric literal used to discriminate an exact status at the call site.</summary>
+    /// <param name="statusCode">The operation's wire response key.</param>
+    /// <returns>A number literal for exact statuses, or the numeric type for a fallback.</returns>
     private static TypeNode ParseStatusCodeLiteral(string statusCode)
     {
-        if (statusCode == "default")
-            return new SimpleTypeNode(new IdentifierNode("number"), isPrimitive: true);
-
-        if (int.TryParse(statusCode, out var code))
+        if (TypeScriptResponseBody.TryStatusCode(statusCode, out var code))
         {
             return new SimpleTypeNode(
                 new IdentifierNode("number"),

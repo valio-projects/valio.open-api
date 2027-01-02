@@ -52,6 +52,6 @@ public sealed class AngularPromiseClientStepTests
         if (validation != null)
             service.Should().Contain("const parsedBody = ((params.form !== undefined) ?");
         else
-            service.Should().Contain("response.body as string");
+            service.Should().Contain("response.status === 304").And.Contain("responseData as string");
     }
 }

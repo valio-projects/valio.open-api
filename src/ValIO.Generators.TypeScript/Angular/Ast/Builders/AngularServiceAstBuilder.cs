@@ -446,11 +446,13 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
             responseStatements.Add(TypeScriptCallDiagnostics.Mark("reading"));
         }
         var decoded = TypeScriptNativePayload.Read(operation, responseStatements, data, buffered: "body");
-        if (TypeScriptNativePayload.IsRaw(operation))
-            responseStatements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseData"), type: null,
-                initializer: new CastExpressionNode(new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true), decoded, useAsOperator: true)));
-        ExpressionNode payload = TypeScriptNativePayload.IsRaw(operation) ? Id("responseData")
-            : operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase) ? Id("undefined") : data;
+        // Apply the same body-presence check to buffered JSON and raw media before diagnostics
+        // or a fallback branch can expose a body supplied by a custom Angular backend.
+        responseStatements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseData"), type: null,
+            initializer: TypeScriptNativePayload.IsRaw(operation)
+                ? new CastExpressionNode(new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true), decoded, useAsOperator: true)
+                : decoded));
+        var payload = Id("responseData");
         if (_diagnostics)
             TypeScriptNativeCall.Decoded(responseStatements, payload, _validation.IsEnabled);
         foreach (var response in TypeScriptResponseBody.Variants(operation))

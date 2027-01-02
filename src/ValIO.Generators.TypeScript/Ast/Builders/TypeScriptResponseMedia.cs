@@ -18,7 +18,7 @@ internal static class TypeScriptResponseMedia
     internal static IReadOnlyList<IrResponseMediaType> Alternatives(IrOperation operation, IrResponse response)
     {
         if (operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
-            || (!int.TryParse(response.StatusCode, out var status) && !TypeScriptResponseBody.IsSuccessRange(response.StatusCode))
+            || (!TypeScriptResponseBody.TryStatusCode(response.StatusCode, out var status) && !TypeScriptResponseBody.IsSuccessRange(response.StatusCode))
             || status is 204 or 205 or 304
             || response.MediaTypes.Count < 2 || response.MediaTypes.Any(media => !IsSupported(media))
             || response.MediaTypes.Select(media => TypeScriptRawBody.Media(media.Name)).Distinct(StringComparer.Ordinal).Count() != response.MediaTypes.Count)
@@ -148,13 +148,20 @@ internal static class TypeScriptResponseMedia
     /// <param name="status">The received HTTP status expression.</param>
     /// <param name="code">The documented numeric code or successful range.</param>
     /// <returns>A numeric equality or the inclusive 2XX interval test.</returns>
-    internal static ExpressionNode StatusMatches(ExpressionNode status, string code) =>
-        TypeScriptResponseBody.IsSuccessRange(code)
-            ? new BinaryExpressionNode(
+    /// <exception cref="NotSupportedException">The supplied key is neither an exact HTTP status nor a success range.</exception>
+    internal static ExpressionNode StatusMatches(ExpressionNode status, string code)
+    {
+        if (TypeScriptResponseBody.IsSuccessRange(code))
+            return new BinaryExpressionNode(
                 new BinaryExpressionNode(status, BinaryOperator.GreaterThanOrEqual, new LiteralExpressionNode(200, LiteralKind.Number)),
                 BinaryOperator.LogicalAnd,
-                new BinaryExpressionNode(status, BinaryOperator.LessThan, new LiteralExpressionNode(300, LiteralKind.Number)))
-            : new BinaryExpressionNode(status, BinaryOperator.Equal, new LiteralExpressionNode(int.Parse(code), LiteralKind.Number));
+                new BinaryExpressionNode(status, BinaryOperator.LessThan, new LiteralExpressionNode(300, LiteralKind.Number)));
+
+        if (!TypeScriptResponseBody.TryStatusCode(code, out var value))
+            throw new NotSupportedException($"Expected an exact HTTP status or 2XX, received '{code}'.");
+
+        return new BinaryExpressionNode(status, BinaryOperator.Equal, new LiteralExpressionNode(value, LiteralKind.Number));
+    }
 
     /// <summary>Identifies supported text candidates independently of the first media schema.</summary>
     /// <param name="media">A declared response representation.</param>

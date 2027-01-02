@@ -116,7 +116,7 @@ public sealed class BodylessRangeRuntimeTests
               await check('readRange', 201, 42);
               for (const status of [202, 204, 205]) await check('readRange', status);
               await check('readExact', 200, 'exact');
-              for (const status of [204, 205]) await check('readExact', status);
+              for (const status of [204, 205, 304]) await check('readExact', status);
               await check('readExact', 201, 'undocumented', false);
               await assert.rejects(invoke('readMixed', 200, 42), transport + ' skipped exact validation');
               await assert.rejects(invoke('readRange', 201, 'wrong'), transport + ' skipped range validation');

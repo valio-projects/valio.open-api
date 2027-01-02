@@ -1,3 +1,4 @@
+using System.Globalization;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
@@ -12,6 +13,33 @@ namespace ValIO.Generators.TypeScript.Ast.Builders;
 /// <summary>Builds response decoding that respects protocol and documented no-body responses.</summary>
 public static class TypeScriptResponseBody
 {
+    /// <summary>Parses an exact OpenAPI HTTP status independently of the generator's locale.</summary>
+    /// <param name="code">The response key as read from the specification.</param>
+    /// <param name="status">A three-digit HTTP status on success, otherwise zero.</param>
+    /// <returns>True only for a complete status code in the range 100 through 599.</returns>
+    internal static bool TryStatusCode(string code, out int status)
+    {
+        if (code.Length == 3 && int.TryParse(code, NumberStyles.None, CultureInfo.InvariantCulture, out var value)
+            && value is >= 100 and < 600)
+        {
+            status = value;
+            return true;
+        }
+
+        status = 0;
+        return false;
+    }
+
+    /// <summary>Reads exact response keys once without treating a status range or default as a number.</summary>
+    /// <param name="variants">The response declarations in source order.</param>
+    /// <returns>Declared status numbers, without reordering or expanding ranges.</returns>
+    internal static IEnumerable<int> ExactStatuses(IEnumerable<IrResponse> variants)
+    {
+        foreach (var response in variants)
+            if (TryStatusCode(response.StatusCode, out var value))
+                yield return value;
+    }
+
     /// <summary>Recognizes the successful response range independently of the spelling preserved by the OpenAPI reader.</summary>
     /// <param name="code">The documented response key.</param>
     /// <returns>True for the 2XX range.</returns>
@@ -21,7 +49,7 @@ public static class TypeScriptResponseBody
     /// <param name="code">The documented response key.</param>
     /// <returns>Whether a matching response represents a documented success.</returns>
     internal static bool IsSuccess(string code) =>
-        IsSuccessRange(code) || int.TryParse(code, out var value) && value is >= 200 and < 300;
+        IsSuccessRange(code) || TryStatusCode(code, out var value) && value is >= 200 and < 300;
 
     /// <summary>Projects response contracts for result types, status dispatch and schema selection without modifying the IR.</summary>
     /// <remarks>Exact matches precede the range irrespective of declaration order. A schema cannot override a protocol-level prohibition on content.</remarks>
@@ -39,7 +67,7 @@ public static class TypeScriptResponseBody
                 range = response;
                 continue;
             }
-            if (!int.TryParse(response.StatusCode, out var status) && !includeOther)
+            if (!TryStatusCode(response.StatusCode, out var status) && !includeOther)
                 continue;
             yield return head || status is 204 or 205 or 304 ? WithoutBody(response, response.StatusCode) : response;
         }
@@ -67,7 +95,7 @@ public static class TypeScriptResponseBody
     /// <param name="status">The status returned by the native transport.</param>
     /// <returns>A numeric literal or a reference to the received status.</returns>
     internal static ExpressionNode ResultStatus(IrResponse response, ExpressionNode status) =>
-        int.TryParse(response.StatusCode, out var code) ? new LiteralExpressionNode(code, LiteralKind.Number) : status;
+        TryStatusCode(response.StatusCode, out var code) ? new LiteralExpressionNode(code, LiteralKind.Number) : status;
 
     /// <summary>Preserves the result union when TypeScript cannot narrow a range check to its remaining numeric literals.</summary>
     /// <param name="response">The status contract selected by the current branch.</param>
@@ -89,9 +117,8 @@ public static class TypeScriptResponseBody
         var match = TypeScriptResponseMedia.StatusMatches(status, code);
         if (!IsSuccessRange(code))
             return match;
-        var reserved = operation.Responses.Select(response => response.StatusCode)
-            .Where(value => int.TryParse(value, out var numeric) && numeric is >= 200 and < 300)
-            .Select(int.Parse).Append(204).Append(205).Distinct().Order().ToArray();
+        var reserved = ExactStatuses(operation.Responses).Where(value => value is >= 200 and < 300)
+            .Append(204).Append(205).Distinct().Order().ToArray();
         return new BinaryExpressionNode(match, BinaryOperator.LogicalAnd,
             new UnaryExpressionNode(UnaryOperator.LogicalNot, MatchesAnyStatus(status, reserved)));
     }
@@ -200,7 +227,7 @@ public static class TypeScriptResponseBody
             .Select(TypeScriptRawBody.Media).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)));
         foreach (var group in responsesByMedia)
         {
-            var groupStatuses = group.Select(variant => int.Parse(variant.StatusCode)).Order().ToArray();
+            var groupStatuses = ExactStatuses(group).Order().ToArray();
             var media = new ArrayLiteralExpressionNode(group.Key.Split('\n').Select(value => (ExpressionNode)Str(value)).ToArray());
             selectMedia.Add(new IfStatementNode(MatchesAnyStatus(status, groupStatuses), new BlockNode([new ReturnStatementNode(media)])));
         }
@@ -337,7 +364,7 @@ public static class TypeScriptResponseBody
     /// <param name="variant">The response contract to inspect.</param>
     /// <returns>True when the status-specific result requires decoded data.</returns>
     internal static bool IsTypedHttpFailure(IrResponse variant) => variant.Type is not null
-        && int.TryParse(variant.StatusCode, out var status) && status is >= 400 and < 600;
+        && TryStatusCode(variant.StatusCode, out var status) && status is >= 400 and < 600;
 
     /// <summary>Recognizes a response whose body is absent or advertised as zero bytes.</summary>
     /// <param name="response">The native Fetch response.</param>
@@ -367,9 +394,8 @@ public static class TypeScriptResponseBody
     private static ExpressionNode UndocumentedFailure(IrOperation operation, ExpressionNode response, ExpressionNode status)
     {
         var notSuccessful = new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "ok"));
-        var known = operation.Responses.Select(variant => variant.StatusCode)
-            .Where(code => int.TryParse(code, out _)).Distinct(StringComparer.Ordinal)
-            .Select(code => (ExpressionNode)new LiteralExpressionNode(int.Parse(code), LiteralKind.Number))
+        var known = ExactStatuses(operation.Responses).Distinct()
+            .Select(code => (ExpressionNode)new LiteralExpressionNode(code, LiteralKind.Number))
             .ToArray();
         if (known.Length == 0)
             return notSuccessful;
@@ -417,10 +443,10 @@ public static class TypeScriptResponseBody
         if (string.Equals(operation.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
             return undefined;
 
-        var bodylessStatuses = new HashSet<int> { 204, 205 };
+        var bodylessStatuses = new HashSet<int> { 204, 205, 304 };
         foreach (var response in Variants(operation))
         {
-            if (response.Type == null && int.TryParse(response.StatusCode, out var statusCode))
+            if (response.Type == null && TryStatusCode(response.StatusCode, out var statusCode))
                 bodylessStatuses.Add(statusCode);
         }
 
