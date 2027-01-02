@@ -45,6 +45,7 @@ public sealed class FaradayClientStep : ICodeGenerationStep
 
     /// <inheritdoc/>
     /// <exception cref="InvalidOperationException">The embedded diagnostic runtime is unavailable.</exception>
+    /// <exception cref="NotSupportedException">A path parameter cannot be encoded with a supported style.</exception>
     /// <exception cref="OperationCanceledException">The runtime read was canceled through <paramref name="ct"/>.</exception>
     public async Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
     {

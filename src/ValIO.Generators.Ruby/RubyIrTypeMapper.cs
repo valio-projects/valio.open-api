@@ -4,6 +4,7 @@ using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
+using ValIO.Core.IR.Utilities;
 using ValIO.Generators.Ruby.Options;
 
 namespace ValIO.Generators.Ruby;
@@ -32,6 +33,28 @@ public sealed class RubyIrTypeMapper(RubyGenerationOptions? options = null) : II
     /// <returns>The alias target, or null for an object, enum or unknown declaration.</returns>
     internal IrType? ResolveAlias(IrModelReference reference) =>
         Context?.ModelsByName.GetValueOrDefault(reference.ModelName)?.ScalarType;
+
+    /// <summary>Resolves named scalar and list aliases before choosing a path serialization style.</summary>
+    /// <param name="type">The declared parameter or array element.</param>
+    /// <returns>The unwrapped wire schema.</returns>
+    /// <exception cref="NotSupportedException">A path alias refers to itself.</exception>
+    internal IrType ResolvePathType(IrType type)
+    {
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        while (IrTypeQueries.UnwrapNullableOptional(type) is IrModelReference reference && ResolveAlias(reference) is { } alias)
+        {
+            if (!visited.Add(reference.ModelName))
+                throw new NotSupportedException($"Recursive Ruby path parameter alias '{reference.ModelName}'.");
+            type = alias;
+        }
+        return IrTypeQueries.UnwrapNullableOptional(type);
+    }
+
+    /// <summary>Distinguishes an object model from a scalar enum after resolving aliases.</summary>
+    /// <param name="type">The resolved wire schema.</param>
+    /// <returns>True when the parameter would require object-specific encoding.</returns>
+    internal bool IsObjectModel(IrType type) =>
+        type is IrModelReference reference && Context?.ModelsByName.ContainsKey(reference.ModelName) == true;
 
     /// <inheritdoc />
     public TypeNode MapType(IrType irType) => irType switch

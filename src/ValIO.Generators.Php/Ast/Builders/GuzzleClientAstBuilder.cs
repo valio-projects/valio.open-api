@@ -39,6 +39,7 @@ public sealed class GuzzleClientAstBuilder
     /// <param name="client">The operation group.</param>
     /// <param name="namespace">The generated root namespace.</param>
     /// <returns>The generated client's source tree.</returns>
+    /// <exception cref="NotSupportedException">A path parameter has an unsupported style or schema.</exception>
     public PhpSourceFileNode BuildSourceFile(IrClient client, string @namespace) =>
         BuildSourceFile(client, @namespace, false);
 
@@ -47,6 +48,7 @@ public sealed class GuzzleClientAstBuilder
     /// <param name="namespace">The generated root namespace.</param>
     /// <param name="diagnostics">Whether to emit the diagnostic observer and call phases.</param>
     /// <returns>The generated client's source tree.</returns>
+    /// <exception cref="NotSupportedException">A path parameter has an unsupported style or schema.</exception>
     public PhpSourceFileNode BuildSourceFile(IrClient client, string @namespace, bool diagnostics)
     {
         var ns = NormalizeNamespace($"{@namespace}\\Api");
@@ -100,6 +102,7 @@ public sealed class GuzzleClientAstBuilder
     /// <param name="typeMapper">The PHP type mapper for references emitted from this client.</param>
     /// <param name="runtimeNamespace">The diagnostics helper namespace when diagnostics are enabled.</param>
     /// <returns>The generated method returning the original PSR response.</returns>
+    /// <exception cref="NotSupportedException">A path parameter has an unsupported style or schema.</exception>
     private MethodDeclarationNode BuildOperationMethod(IrOperation op, PhpIrTypeMapper typeMapper, string? runtimeNamespace)
     {
         var methodName = _namingConverter.ToCamelCase(op.MethodName);

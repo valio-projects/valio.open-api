@@ -48,6 +48,7 @@ public sealed class GuzzleClientStep : ICodeGenerationStep
     }
 
     /// <inheritdoc />
+    /// <exception cref="NotSupportedException">A path parameter cannot be encoded with a supported style.</exception>
     public Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
     {
         var opts = context.PluginOptions as PhpGenerationOptions ?? new PhpGenerationOptions();

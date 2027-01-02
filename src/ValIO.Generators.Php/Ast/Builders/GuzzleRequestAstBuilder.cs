@@ -12,34 +12,50 @@ namespace ValIO.Generators.Php.Ast.Builders;
 /// <summary>Builds native Guzzle request options from operation arguments and the selected request media type.</summary>
 internal static class GuzzleRequestAstBuilder
 {
-    /// <summary>Projects a substituted path parameter to an encoded URI segment.</summary>
+    /// <summary>Projects a scalar or list to an encoded simple, label or matrix path parameter.</summary>
     /// <param name="parameter">The declared path parameter.</param>
     /// <param name="typeMapper">The value and enum resolver.</param>
     /// <param name="occupied">The parameter and local names unavailable for temporary variables.</param>
     /// <param name="preparation">The statements that encode collection items before interpolation.</param>
     /// <returns>The parameter's URI substitution expression.</returns>
+    /// <exception cref="NotSupportedException">The declaration uses an unsupported style or object representation.</exception>
     internal static ExpressionNode BuildPathValue(
         IrParameter parameter,
         PhpIrTypeMapper typeMapper,
         HashSet<string> occupied,
         List<StatementNode> preparation)
     {
-        var wire = typeMapper.ResolveWireType(parameter.Type);
-        var value = Variable(parameter.Name);
-        if (wire is IrArrayType array)
+        var prefix = parameter.Style switch
         {
+            null or IrParameterStyle.Simple => "",
+            IrParameterStyle.Label => ".",
+            IrParameterStyle.Matrix => ";" + Uri.EscapeDataString(parameter.OriginalName) + "=",
+            _ => throw new NotSupportedException($"Unsupported path style '{parameter.Style}' for '{parameter.OriginalName}'.")
+        };
+        var wire = typeMapper.ResolveWireType(parameter.Type);
+        var element = wire is IrArrayType array ? typeMapper.ResolveWireType(array.ElementType) : wire;
+        if (element is IrArrayType or IrDictionaryType || element is IrModelReference && !typeMapper.IsBackedEnum(element))
+            throw new NotSupportedException($"Path parameter '{parameter.OriginalName}' requires a scalar or an array of scalars.");
+        var value = Variable(parameter.Name);
+        ExpressionNode encoded;
+        if (wire is IrArrayType)
+        {
+            var separator = parameter.Explode == true && prefix.Length > 0 ? prefix : ",";
             var items = GuzzleClientAstBuilder.AllocateLocal("valioPathItems", occupied);
             var item = GuzzleClientAstBuilder.AllocateLocal("valioPathItem", occupied);
-            var text = WireText(Variable(item.Name), typeMapper.ResolveWireType(array.ElementType), typeMapper);
+            var text = Call(@"\rawurlencode", WireText(Variable(item.Name), element, typeMapper));
+            if (separator == ".")
+                text = Call(@"\str_replace", String("."), String("%2E"), text);
             preparation.Add(new VariableDeclarationStatementNode(items, initializer: Call("array")));
             preparation.Add(new ForEachStatementNode(item, value, new BlockNode([
-                new ExpressionStatementNode(Call(@"\array_push", Variable(items.Name), Call(@"\rawurlencode", text)))
+                new ExpressionStatementNode(Call(@"\array_push", Variable(items.Name), text))
             ])));
-            return Call(@"\implode", String(","), Variable(items.Name));
+            encoded = Call(@"\implode", String(separator), Variable(items.Name));
         }
-        if (wire is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Integer or IrPrimitiveKind.Long })
-            return value;
-        return Call(@"\rawurlencode", WireText(value, wire, typeMapper));
+        else
+            encoded = wire is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Integer or IrPrimitiveKind.Long }
+                ? value : Call(@"\rawurlencode", WireText(value, wire, typeMapper));
+        return prefix.Length == 0 ? encoded : new InterpolatedStringExpressionNode([String(prefix), encoded]);
     }
 
     /// <summary>Builds assignments for supplied parameters and media, preserving omitted optional arguments.</summary>

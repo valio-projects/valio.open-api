@@ -210,6 +210,17 @@ end
 assert(client.by_keys(['a/b', '?#%,+ é'], [State::VALUE_0, State::VALUE_7]) == 'keys-ok', 'Array path result was changed')
 assert(body_events.last[:path] == '/keys/{item-keys}/{states}', 'Array values replaced the diagnostic template')
 
+adapter.get(%r{\A/styled/}) do |env|
+  assert(env.url.path == '/styled/;owner-name=team%2Fa/;item-keys=a%2Cb;item-keys=x%3F%23%25/.x%2Ey.a%2Fb/;ids=a%3Bb,x%3Dy/.p%2Fq/.m%2Cn,o',
+         'Matrix or label path delimiters were lost')
+  assert(URI.decode_www_form(env.url.query).to_h == { 'req' => 'input', 'response' => 'output' },
+         'Faraday locals shadowed public query keywords')
+  [204, {}, '']
+end
+client.styled_keys('team/a', ['a,b', 'x?#%'], ['x.y', 'a/b'], ['a;b', 'x=y'], 'p/q', ['m,n', 'o'],
+                   req: 'input', response: 'output')
+assert(body_events.last[:path] == '/styled/{owner-name}/{item-keys}/{labels}/{ids}/{tag}/{groups}', 'Styled arguments replaced the diagnostic template')
+
 adapter.head('/result') { [200, { 'Content-Type' => 'application/json' }, ''] }
 replies = [[200, '0'], [202, ''], [204, ''], [205, '']]
 adapter.get('/result') do

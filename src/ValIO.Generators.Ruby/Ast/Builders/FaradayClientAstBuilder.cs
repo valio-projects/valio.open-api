@@ -7,7 +7,6 @@ using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
-using ValIO.Core.IR.Utilities;
 using ValIO.Generators.Ruby.Ast.Nodes;
 
 namespace ValIO.Generators.Ruby.Ast.Builders;
@@ -30,12 +29,14 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
     /// <summary>Builds a service with the standard Faraday calling convention.</summary>
     /// <param name="client">The source service and its operations.</param>
     /// <returns>The Ruby service file.</returns>
+    /// <exception cref="NotSupportedException">A path parameter cannot be encoded with a supported style.</exception>
     public RubyFileNode BuildFile(IrClient client) => BuildFile(client, transportDiagnostics: false);
 
     /// <summary>Builds the service and optionally instruments its Faraday calls.</summary>
     /// <param name="client">The source service and its operations.</param>
     /// <param name="transportDiagnostics">Whether to generate the diagnostic observer and call stages.</param>
     /// <returns>The Ruby service file and its runtime requirements.</returns>
+    /// <exception cref="NotSupportedException">A path parameter cannot be encoded with a supported style.</exception>
     public RubyFileNode BuildFile(IrClient client, bool transportDiagnostics)
     {
         var className = ToServiceClassName(client.Name);
@@ -82,11 +83,12 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
     /// <param name="op">The source operation.</param>
     /// <param name="transportDiagnostics">Whether to instrument the operation.</param>
     /// <returns>The method and its request statements.</returns>
+    /// <exception cref="NotSupportedException">The operation declares an unsupported path parameter.</exception>
     private RubyMethodNode BuildOperationMethod(IrOperation op, bool transportDiagnostics)
     {
         var methodName = namingConverter.ToSnakeCase(op.MethodName);
         var parameters = new List<ParameterDeclarationNode>();
-        var used = new HashSet<string>(StringComparer.Ordinal) { "req", "response" };
+        var used = new HashSet<string>(StringComparer.Ordinal);
         if (op.RequestBody is not null)
             used.Add("body");
         var names = new Dictionary<IrParameter, string>(ReferenceEqualityComparer.Instance);
@@ -113,11 +115,8 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
             parameters.Add(new(new(names[p]), type: null, defaultValue: new LiteralExpressionNode(null, LiteralKind.Null)));
         }
 
-        var diagnosticName = "_valio_call";
-        while (transportDiagnostics && parameters.Any(parameter => parameter.Name.Name == diagnosticName))
-            diagnosticName += "_";
-
-        var body = BuildMethodBody(op, names, transportDiagnostics ? Ref(diagnosticName) : null);
+        var diagnosticName = RubyArgumentNames.Allocate("_valio_call", used);
+        var body = BuildMethodBody(op, names, used, transportDiagnostics ? Ref(diagnosticName) : null);
         if (transportDiagnostics)
         {
             var path = op.Path.Split('?', '#')[0];
@@ -147,9 +146,12 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
     /// <summary>Builds the HTTP request block and the response body expression.</summary>
     /// <param name="op">The current HTTP operation.</param>
     /// <param name="names">The local parameter names, independent of the wire keys.</param>
+    /// <param name="used">Identifiers reserved by the method signature and diagnostic observer.</param>
     /// <param name="diagnostic">The per-call diagnostic state, when enabled.</param>
     /// <returns>The executable statements for the generated method.</returns>
-    private BlockNode BuildMethodBody(IrOperation op, IReadOnlyDictionary<IrParameter, string> names, IdentifierExpressionNode? diagnostic)
+    /// <exception cref="NotSupportedException">The operation declares an unsupported path parameter.</exception>
+    private BlockNode BuildMethodBody(IrOperation op, IReadOnlyDictionary<IrParameter, string> names, HashSet<string> used,
+        IdentifierExpressionNode? diagnostic)
     {
         var statements = new List<StatementNode>();
         foreach (var parameter in op.PathParameters)
@@ -158,10 +160,11 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
                 statements.Add(RequireValue(Ref(names[parameter]), $"path parameter {parameter.OriginalName}"));
         }
 
-        var path = OpenApiPathExpressionBuilder.Build(op, parameter => EncodePathValue(parameter.Type, Ref(names[parameter])));
+        var path = OpenApiPathExpressionBuilder.Build(op, parameter => EncodePathValue(parameter, Ref(names[parameter])));
         var verb = op.HttpMethod.ToLowerInvariant();
         var call = new CallExpressionNode(Member(Ref("@conn"), verb), [path]);
-        var request = Ref("req");
+        var request = Ref(RubyArgumentNames.Allocate("req", used));
+        var response = Ref(RubyArgumentNames.Allocate("response", used));
         var block = new List<StatementNode>();
         foreach (var parameter in op.QueryParameters)
         {
@@ -205,31 +208,46 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
             block.Add(DiagnosticCall(diagnostic, "sending"));
         }
 
-        var send = new RubyCallWithBlockNode(call, new("req"), new BlockNode(block));
-        statements.Add(new VariableDeclarationStatementNode(new("response"), initializer: send));
+        var send = new RubyCallWithBlockNode(call, request.Identifier, new BlockNode(block));
+        statements.Add(new VariableDeclarationStatementNode(response.Identifier, initializer: send));
         if (diagnostic is not null)
-            statements.Add(DiagnosticCall(diagnostic, "receive", Ref("response")));
-        statements.Add(new ExpressionStatementNode(Member(Ref("response"), "body")));
+            statements.Add(DiagnosticCall(diagnostic, "receive", response));
+        statements.Add(new ExpressionStatementNode(Member(response, "body")));
         return new BlockNode(statements);
     }
 
-    /// <summary>Escapes each item before inserting the delimiters of a simple-style path array.</summary>
-    /// <param name="type">The declared path parameter type, including named collection aliases.</param>
+    /// <summary>Escapes each item before inserting simple, label or matrix delimiters.</summary>
+    /// <param name="parameter">The declared path style, original name and value schema.</param>
     /// <param name="value">The argument holding the original scalar or array.</param>
-    /// <returns>The encoded scalar or comma-delimited list.</returns>
-    private ExpressionNode EncodePathValue(IrType type, ExpressionNode value)
+    /// <returns>The encoded value with the declared separator and prefix.</returns>
+    /// <exception cref="NotSupportedException">The parameter uses an unsupported path style or object representation.</exception>
+    private ExpressionNode EncodePathValue(IrParameter parameter, ExpressionNode value)
     {
-        type = IrTypeQueries.UnwrapNullableOptional(type);
-        if (type is IrModelReference reference && typeMapper.ResolveAlias(reference) is { } alias)
-            return EncodePathValue(alias, value);
-        if (type is not IrArrayType)
-            return EncodeSegment(value);
-
-        var map = new CallExpressionNode(Member(value, "map"));
-        var items = new RubyCallWithBlockNode(map, new("item"), new BlockNode([
-            new ExpressionStatementNode(EncodeSegment(Ref("item")))
-        ]));
-        return new CallExpressionNode(Member(items, "join"), [Text(",")]);
+        var prefix = parameter.Style switch
+        {
+            null or IrParameterStyle.Simple => "",
+            IrParameterStyle.Label => ".",
+            IrParameterStyle.Matrix => ";" + Uri.EscapeDataString(parameter.OriginalName) + "=",
+            _ => throw new NotSupportedException($"Unsupported path style '{parameter.Style}' for '{parameter.OriginalName}'.")
+        };
+        var type = typeMapper.ResolvePathType(parameter.Type);
+        var element = type is IrArrayType array ? typeMapper.ResolvePathType(array.ElementType) : type;
+        if (element is IrArrayType or IrDictionaryType || typeMapper.IsObjectModel(element))
+            throw new NotSupportedException($"Path parameter '{parameter.OriginalName}' requires a scalar or an array of scalars.");
+        ExpressionNode encoded;
+        if (type is IrArrayType)
+        {
+            var separator = parameter.Explode == true && prefix.Length > 0 ? prefix : ",";
+            var map = new CallExpressionNode(Member(value, "map"));
+            var item = EncodeSegment(Ref("item"));
+            if (separator == ".")
+                item = new CallExpressionNode(Member(item, "gsub"), [Text("."), Text("%2E")]);
+            var items = new RubyCallWithBlockNode(map, new("item"), new BlockNode([new ExpressionStatementNode(item)]));
+            encoded = new CallExpressionNode(Member(items, "join"), [Text(separator)]);
+        }
+        else
+            encoded = EncodeSegment(value);
+        return prefix.Length == 0 ? encoded : new BinaryExpressionNode(Text(prefix), BinaryOperator.Add, encoded);
     }
 
     /// <summary>Escapes a path substitution once, replacing form encoding's plus sign with a path-safe space.</summary>

@@ -102,6 +102,14 @@ verify($requests[10]->getUri()->getPath() === '/keys/a%2Fb,%3F%23%25%2C%2B%20%C3
     $requests[10]->getUri()->getQuery() === '' && $requests[10]->getUri()->getFragment() === '',
     'simple path arrays must preserve delimiters and escape each scalar or enum value');
 
+$queue->append(new Response(204));
+$client->styledKeys('team/a', ['a,b', 'x?#%'], ['x.y', 'a/b'], ['a;b', 'x=y'], 'p/q', ['m,n', 'o']);
+verify(end($history)['request']->getUri()->getPath() === '/styled/;owner-name=team%2Fa/;item-keys=a%2Cb;item-keys=x%3F%23%25/.x%2Ey.a%2Fb/;ids=a%3Bb,x%3Dy/.p%2Fq/.m%2Cn,o',
+    'matrix and label delimiters must remain distinct from item data');
+if (is_file($runtime)) {
+    verify(end($diagnostics)['path'] === '/styled/{owner-name}/{item-keys}/{labels}/{ids}/{tag}/{groups}', 'styled arguments must not replace the path template');
+}
+
 foreach ([['HEAD', 200, ''], ['GET', 200, '0'], ['GET', 202, ''], ['GET', 204, ''], ['GET', 205, '']] as [$method, $status, $content]) {
     $result = new Response($status, ['Content-Type' => 'application/json'], $content);
     $queue->append($result);

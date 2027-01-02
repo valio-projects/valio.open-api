@@ -89,6 +89,28 @@ async def check_validation():
         replies.append(httpx.Response(204))
         await invoke(client.by_keys, "1/2", ["a,b", "c/d"])
         assert sent[-1].url.raw_path == b"/keys/1%2F2/a%2Cb,c%2Fd"
+        replies.append(httpx.Response(204))
+        await invoke(client.styled_keys, "team/a", ["a,b", "x?#%"], ["x.y", "a/b"], ["a;b", "x=y"], "p/q", ["m,n", "o"])
+        assert sent[-1].url.raw_path == b"/styled/;owner-name=team%2Fa/;item-keys=a%2Cb;item-keys=x%3F%23%25/.x%2Ey.a%2Fb/;ids=a%3Bb,x%3Dy/.p%2Fq/.m%2Cn,o"
+
+        assert get_type_hints(client.negotiated)["return"] == int | str | bytes | None
+        replies.append(httpx.Response(200, text="42"))
+        count = await invoke(client.negotiated)
+        assert type(count) is int and count == 42
+        replies.append(httpx.Response(200, content=b'"label"', headers={"Content-Type": "Application/Json; charset=utf-8"}))
+        assert await invoke(client.negotiated) == "label"
+        replies.append(httpx.Response(200, content=b"\xff", headers={"Content-Type": "application/octet-stream"}))
+        assert await invoke(client.negotiated) == b"\xff"
+        replies.append(httpx.Response(201, content=b"not a number"))
+        assert await invoke(client.negotiated) is None
+        for invalid in (httpx.Response(200, text="sensitive"), httpx.Response(200, json=42)):
+            replies.append(invalid)
+            try:
+                await invoke(client.negotiated)
+            except ValidationError as error:
+                assert "sensitive" not in str(error)
+            else:
+                raise AssertionError("The negotiated reader accepted a different representation's payload")
 
         replies.append(httpx.Response(200, text="unquoted café"))
         assert await invoke(client.plain_text, "café") == "unquoted café"

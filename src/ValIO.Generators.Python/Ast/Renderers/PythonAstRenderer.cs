@@ -427,7 +427,7 @@ public sealed class PythonAstRenderer : PythonAstVisitorBase<string>, IPythonAst
     public override string VisitPythonKeywordUnpack(PythonKeywordUnpackNode node) => $"**{Visit(node.Dictionary)}";
 
     /// <inheritdoc/>
-    public override string VisitPythonTypeExpression(PythonTypeExpressionNode node) => RenderType(node.Type);
+    public override string VisitPythonTypeExpression(PythonTypeExpressionNode node) => RenderType(node.Type!);
 
     /// <inheritdoc/>
     public override string VisitInterpolatedStringExpression(InterpolatedStringExpressionNode node)
@@ -475,8 +475,9 @@ public sealed class PythonAstRenderer : PythonAstVisitorBase<string>, IPythonAst
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitForEachStatement(ForEachStatementNode node) =>
-        $"for {node.Variable.Name} in {Visit(node.Collection)}:\n{Visit(node.Body)}";
+        $"for {node.Variable.Name} in {Visit(node.Collection)}:\n{IndentLines(Visit(node.Body), 1)}";
 
     public override string VisitExpressionStatement(ExpressionStatementNode node) =>
         Visit(node.Expression);

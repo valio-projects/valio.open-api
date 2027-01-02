@@ -35,6 +35,20 @@ public sealed class FaradayDiagnosticsTests
             } }
           } },
           "paths": {
+            "/styled/{owner-name}/{item-keys}/{labels}/{ids}/{tag}/{groups}": { "get": {
+              "operationId": "styled_keys", "tags": ["Items"],
+              "parameters": [
+                { "name": "owner-name", "in": "path", "required": true, "style": "matrix", "explode": false, "schema": { "type": "string" } },
+                { "name": "item-keys", "in": "path", "required": true, "style": "matrix", "explode": true, "schema": { "type": "array", "items": { "type": "string" } } },
+                { "name": "labels", "in": "path", "required": true, "style": "label", "explode": true, "schema": { "type": "array", "items": { "type": "string" } } },
+                { "name": "ids", "in": "path", "required": true, "style": "matrix", "explode": false, "schema": { "type": "array", "items": { "type": "string" } } },
+                { "name": "tag", "in": "path", "required": true, "style": "label", "explode": false, "schema": { "type": "string" } },
+                { "name": "groups", "in": "path", "required": true, "style": "label", "explode": false, "schema": { "type": "array", "items": { "type": "string" } } },
+                { "name": "response", "in": "query", "schema": { "type": "string" } },
+                { "name": "req", "in": "query", "schema": { "type": "string" } }
+              ],
+              "responses": { "204": { "description": "Acknowledged" } }
+            } },
             "/result": {
               "head": {
                 "operationId": "head_result", "tags": ["Items"],

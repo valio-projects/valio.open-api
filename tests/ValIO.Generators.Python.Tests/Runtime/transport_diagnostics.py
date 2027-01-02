@@ -131,6 +131,13 @@ async def check_transport_diagnostics():
             assert events[-1]["status"] == status
         replies.append(httpx.Response(200, content=b"null"))
         await fails(ValidationError, "response-validation", "response_validation_failed", client.get_result)
+        replies.append(httpx.Response(200, text="sensitive"))
+        await fails(ValidationError, "response-validation", "response_validation_failed", client.negotiated)
+        replies.append(httpx.Response(200, content=b"{", headers={"Content-Type": "application/json"}))
+        await fails(json.JSONDecodeError, "response-json", "invalid_json", client.negotiated)
+        replies.append(httpx.Response(204))
+        await invoke(client.styled_keys, "sensitive", ["sensitive"], ["a.b"], ["x"], "sensitive", ["x", "y"])
+        assert events[-1]["path"] == "/styled/{owner-name}/{item-keys}/{labels}/{ids}/{tag}/{groups}"
         transport.headers["X-Trace-Id"] = trace_id
         hook = async_remove_id if use_async else remove_id
         transport.event_hooks["request"].append(hook)

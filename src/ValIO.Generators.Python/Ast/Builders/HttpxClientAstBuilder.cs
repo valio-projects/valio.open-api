@@ -28,7 +28,7 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
     /// <param name="client">The grouped operations to generate.</param>
     /// <param name="options">The Python client generation mode.</param>
     /// <returns>The generated module containing an injected HTTPX client facade.</returns>
-    /// <exception cref="NotSupportedException">An operation declares incompatible successful response bodies.</exception>
+    /// <exception cref="NotSupportedException">An operation declares incompatible success schemas or an unsupported path representation.</exception>
     public PythonModuleNode BuildModule(
         IrClient client,
         PythonGenerationOptions options)
@@ -75,9 +75,15 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
         imports.Add(new PythonImportNode("pydantic", new[] { "TypeAdapter" }));
         if (options.TransportDiagnostics)
             imports.Add(new PythonImportNode(".", ["transport_diagnostics"], alias: "_valio_diagnostics"));
-        var hasPathParameters = client.Operations.Any(operation => operation.PathParameters.Count > 0);
-        if (hasPathParameters)
+        var helpers = new List<DeclarationNode>();
+        var paths = client.Operations.SelectMany(operation => operation.PathParameters).ToArray();
+        if (paths.Length > 0)
+        {
             imports.Add(new PythonImportNode("urllib.parse", new[] { "quote" }));
+            helpers.Add(BuildPathSegment());
+            if (paths.Any(parameter => PathType(parameter.Type) is IrArrayType))
+                helpers.Add(BuildPathList());
+        }
 
         foreach (var kvp in modelImports)
             imports.Add(new PythonImportNode(kvp.Value, new[] { kvp.Key }));
@@ -91,7 +97,7 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
             documentation: BuildClientDocstring(client));
 
         return new PythonModuleNode(
-            declarations: hasPathParameters ? [BuildPathSegment(), classNode] : [classNode],
+            declarations: [.. helpers, classNode],
             imports: imports,
             typeCheckingImports: typeCheckingImports,
             futureImports: new[] { new PythonImportNode("__future__", new[] { "annotations" }) });
@@ -142,7 +148,7 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
     /// <param name="uuidNeeded">Whether UUID annotations require an import.</param>
     /// <param name="anyNeeded">Whether unconstrained annotations require an import.</param>
     /// <returns>The generated Python operation declaration.</returns>
-    /// <exception cref="NotSupportedException">Successful response bodies have incompatible types.</exception>
+    /// <exception cref="NotSupportedException">Successful responses have incompatible types or the path cannot be encoded.</exception>
     private PythonFunctionDeclarationNode BuildOperationMethod(
         IrOperation op,
         bool isAsync,
@@ -162,8 +168,11 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
 
         foreach (var p in op.PathParameters)
         {
-            var annotation = typeMapper.MapType(p.Type);
-            ScanForImports(p.Type, modelImports,
+            var wireType = PathType(p.Type);
+            var annotation = typeMapper.MapType(wireType);
+            if (AllowsNull(p.Type))
+                annotation = AddNone(annotation);
+            ScanForImports(wireType, modelImports,
                 datetimeImports, ref uuidNeeded, ref anyNeeded);
             parameters.Add(new PythonParameterNode(
                 new IdentifierNode(PythonKeywords.Avoid(namingConverter.ToSnakeCase(p.Name))),
@@ -211,30 +220,27 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
         if (successResponse?.Type is { } selectedType && representations.Any(response =>
                 response.Type is not null && !IrTypeComparer.AreSemanticallyEqual(selectedType, response.Type, ignorePresence: false)))
             throw new NotSupportedException($"Python operation '{op.MethodName}' declares incompatible successful response bodies.");
-        TypeNode? returnType = null;
-        TypeNode? payloadType = null;
-        string? responseModelName = null;
-        if (successResponse?.Type != null)
+        var payloads = representations.SelectMany(Payloads).ToArray();
+        var types = new List<IrType>();
+        foreach (var payload in payloads)
         {
-            returnType = IsOctetStream(successResponse.ContentTypes.FirstOrDefault())
-                ? new SimpleTypeNode(new("bytes"), isPrimitive: true)
-                : typeMapper.MapType(successResponse.Type);
-            ScanForImports(successResponse.Type, modelImports,
-                datetimeImports, ref uuidNeeded, ref anyNeeded);
-            var referencedName = TryGetSimpleModelName(successResponse.Type);
-            responseModelName = referencedName is not null && ModelsByName.ContainsKey(referencedName) ? referencedName : null;
-            if (representations.Length != successfulResponses.Length)
-            {
-                payloadType = returnType;
-                returnType = AddNone(returnType);
-            }
+            if (types.Any(type => IrTypeComparer.AreSemanticallyEqual(type, payload.Type, ignorePresence: false)))
+                continue;
+            types.Add(payload.Type);
+            ScanForImports(payload.Type, modelImports, datetimeImports, ref uuidNeeded, ref anyNeeded);
         }
-        else
+        TypeNode returnType = types.Count switch
         {
-            returnType = new SimpleTypeNode(new IdentifierNode("None"), isPrimitive: true);
-        }
+            0 => new SimpleTypeNode(new("None"), isPrimitive: true),
+            1 => typeMapper.MapType(types[0]),
+            _ => new UnionTypeNode([.. types.Select(typeMapper.MapType)])
+        };
+        var bodyless = representations.Length != successfulResponses.Length ||
+                       representations.Any(item => item.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
+        if (bodyless && types.Count > 0)
+            returnType = AddNone(returnType);
 
-        var body = BuildMethodBody(op, isAsync, responseModelName, successResponse?.Type, payloadType, methodName, diagnostics);
+        var body = BuildMethodBody(op, isAsync, payloads, bodyless || types.Count > 1, methodName, diagnostics);
 
         return new PythonFunctionDeclarationNode(
             new IdentifierNode(methodName),
@@ -264,14 +270,14 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
     /// <summary>Builds HTTPX wire calls and validates successful typed response bodies.</summary>
     /// <param name="op">The operation with source wire names and transport metadata.</param>
     /// <param name="isAsync">Whether to await the HTTPX operation.</param>
-    /// <param name="responseModelName">The direct Pydantic response model, if any.</param>
-    /// <param name="responseType">The declared success payload.</param>
-    /// <param name="payloadType">The narrower payload annotation when a bodyless status also permits returning None.</param>
+    /// <param name="payloads">The declared successful representations ordered by status and media preference.</param>
+    /// <param name="narrowType">Whether each reader must validate a narrower schema than the method's return annotation.</param>
     /// <param name="methodName">The generated method whose annotations supply adapter types.</param>
     /// <param name="diagnostics">Whether to track request and response stages around the native calls.</param>
     /// <returns>The function statements in execution order.</returns>
-    private BlockNode BuildMethodBody(IrOperation op, bool isAsync, string? responseModelName, IrType? responseType,
-        TypeNode? payloadType, string methodName, bool diagnostics)
+    /// <exception cref="NotSupportedException">A path parameter cannot be represented by the supported scalar and array styles.</exception>
+    private BlockNode BuildMethodBody(IrOperation op, bool isAsync, IReadOnlyList<ResponsePayload> payloads,
+        bool narrowType, string methodName, bool diagnostics)
     {
         var statements = new List<StatementNode>();
         foreach (var (parameters, location) in new[] { (op.PathParameters, "path"), (op.QueryParameters, "query"), (op.HeaderParameters, "header") })
@@ -364,7 +370,7 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
         var status = Member(response, "status_code");
         var request = Member(response, "request");
         AddResponseGuards(op, statements, diagnostics);
-        if (responseType is null or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Void or IrPrimitiveKind.Null })
+        if (payloads.Count == 0)
         {
             statements.Add(new ReturnStatementNode(None()));
             return new BlockNode(statements);
@@ -372,45 +378,101 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
         statements.Add(ReturnNoneIf(Equal(status, Number(204))));
         statements.Add(ReturnNoneIf(Equal(status, Number(205))));
         statements.Add(ReturnNoneIf(Equal(Member(request, "method"), Text("HEAD"))));
-        if (IrTypeQueries.UnwrapNullableOptional(responseType) is IrPrimitiveType
+        if (payloads.Any(payload => !payload.Primary))
+        {
+            var header = Call(Member(Member(response, "headers"), "get"), Text("content-type"), Text(""));
+            var media = new IndexAccessExpressionNode(Call(Member(header, "split"), Text(";"), Number(1)), Number(0));
+            statements.Add(Local("_valio_media", Call(Member(Call(Member(media, "strip")), "lower"))));
+        }
+        // Check the negotiated alternatives first. A missing Content-Type keeps the original first representation.
+        foreach (var item in payloads.Where(payload => !payload.Primary))
+        {
+            if (SuccessCondition(op, item.Response) is not { } statusMatch) continue;
+            var isMedia = Equal(Ref("_valio_media"), Text(item.Media));
+            statements.Add(new IfStatementNode(new BinaryExpressionNode(statusMatch, BinaryOperator.LogicalAnd, isMedia),
+                ReadPayload(item, methodName, diagnostics, narrowType)));
+        }
+        var primary = payloads[0];
+        foreach (var item in payloads.Where(payload => payload.Primary && payload.IsText != primary.IsText))
+            if (SuccessCondition(op, item.Response) is { } matches)
+                statements.Add(new IfStatementNode(matches, ReadPayload(item, methodName, diagnostics, narrowType)));
+        statements.AddRange(ReadPayload(primary, methodName, diagnostics, narrowType).Statements);
+        return new BlockNode(statements);
+    }
+
+    /// <summary>Pairs a response status with the media and schema used by its HTTPX reader.</summary>
+    /// <param name="Response">The status declaration for exact or wildcard selection.</param>
+    /// <param name="Media">The normalized media type without parameters.</param>
+    /// <param name="Type">The payload schema independent of other representations.</param>
+    /// <param name="Primary">Whether this is the first declared representation for the status.</param>
+    private sealed record ResponsePayload(IrResponse Response, string Media, IrType Type, bool Primary)
+    {
+        /// <summary>Gets whether HTTPX provides the input to validation as decoded text.</summary>
+        /// <value>True for text media, including text/plain with a declared scalar schema.</value>
+        public bool IsText => Media.StartsWith("text/", StringComparison.Ordinal);
+    }
+
+    /// <summary>Retains the primary representation and any typed alternatives supplied by the reader.</summary>
+    /// <param name="response">A successful response known to have a body schema.</param>
+    /// <returns>One reader specification per declared representation with a known schema.</returns>
+    private static IEnumerable<ResponsePayload> Payloads(IrResponse response)
+    {
+        var media = response.ContentTypes.FirstOrDefault() ?? "";
+        yield return CreatePayload(response, media, response.Type!, true);
+        foreach (var item in response.MediaTypes.Skip(1))
+            if (item.Type is { } type)
+                yield return CreatePayload(response, item.Name, type, false);
+    }
+
+    /// <summary>Keeps the declared and validated Python types consistent with the HTTPX wire reader.</summary>
+    /// <param name="response">The enclosing success status.</param>
+    /// <param name="media">The declared media type, including any optional parameters.</param>
+    /// <param name="type">The schema provided by the reader.</param>
+    /// <param name="primary">Whether this is the default representation for the status.</param>
+    /// <returns>The normalized representation, always using bytes for raw octet streams.</returns>
+    private static ResponsePayload CreatePayload(IrResponse response, string media, IrType type, bool primary) =>
+        new(response, media.Split(';', 2)[0].Trim().ToLowerInvariant(),
+            IsOctetStream(media) ? new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.Binary } : type, primary);
+
+    /// <summary>Decodes a single response representation and validates text and JSON against its schema.</summary>
+    /// <param name="item">The selected successful representation.</param>
+    /// <param name="methodName">The generated operation used for type hints and decoder diagnostics.</param>
+    /// <param name="diagnostics">Whether to emit parsing and validation phases.</param>
+    /// <param name="narrowType">Whether to validate against the specific representation's annotation.</param>
+    /// <returns>Statements that return the typed value or propagate the native decoder error.</returns>
+    private BlockNode ReadPayload(ResponsePayload item, string methodName, bool diagnostics, bool narrowType)
+    {
+        var response = Ref("response");
+        if (item.Type is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Null or IrPrimitiveKind.Void })
+            return new BlockNode([new ReturnStatementNode(None())]);
+        if (IrTypeQueries.UnwrapNullableOptional(item.Type) is IrPrimitiveType
             { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File })
-        {
-            statements.Add(new ReturnStatementNode(Member(response, "content")));
-            return new BlockNode(statements);
-        }
+            return new BlockNode([new ReturnStatementNode(Member(response, "content"))]);
 
-        var representations = op.Responses.Where(item => item.StatusCode.StartsWith('2') && HasBody(op, item)).ToList();
-        foreach (var item in representations)
+        var statements = new List<StatementNode>();
+        if (item.IsText)
+            statements.Add(Local("payload", Member(response, "text")));
+        else
         {
-            var media = item.ContentTypes.FirstOrDefault();
-            var field = IsOctetStream(media) ? "content" :
-                media?.StartsWith("text/", StringComparison.OrdinalIgnoreCase) == true ? "text" : null;
-            if (field == null) continue;
-            var raw = new ReturnStatementNode(Member(response, field));
-            if (representations.Count == 1)
-            {
-                statements.Add(raw);
-                return new BlockNode(statements);
-            }
-            if (SuccessCondition(op, item) is { } matches)
-                statements.Add(new IfStatementNode(matches, new BlockNode([raw])));
+            if (diagnostics)
+                statements.Add(Observe("parsing"));
+            // Python 3.10 lacks exception notes. Keep the original decoder exception type in both modes.
+            var note = Call(Member(Ref("error"), "add_note"), Text($"{methodName}: expected a valid JSON response body."));
+            var annotate = new IfStatementNode(Call(Ref("hasattr"), Ref("error"), Text("add_note")),
+                new BlockNode([new ExpressionStatementNode(note)]));
+            statements.Add(new TryCatchStatementNode(
+                new BlockNode([Local("payload", Call(Member(response, "json")))]),
+                [new CatchClauseNode(new BlockNode([annotate, new ThrowStatementNode()]),
+                    new SimpleTypeNode(new("ValueError")), new("error"))]));
         }
-        if (diagnostics)
-            statements.Add(Observe("parsing"));
-
-        // Python 3.10 lacks exception notes. Keep the original decoder exception type in both modes.
-        var note = Call(Member(Ref("error"), "add_note"), Text($"{methodName}: expected a valid JSON response body."));
-        var annotate = new IfStatementNode(Call(Ref("hasattr"), Ref("error"), Text("add_note")),
-            new BlockNode([new ExpressionStatementNode(note)]));
-        statements.Add(new TryCatchStatementNode(
-            new BlockNode([Local("payload", Call(Member(response, "json")))]),
-            [new CatchClauseNode(new BlockNode([annotate, new ThrowStatementNode()]),
-                new SimpleTypeNode(new("ValueError")), new("error"))]));
         var payload = Ref("payload");
         if (diagnostics)
             statements.Add(Observe("validating", payload));
-        if (responseModelName is not null && responseType is IrNullableType or IrOptionalType)
+        var referencedName = TryGetSimpleModelName(item.Type);
+        var responseModelName = referencedName is not null && ModelsByName.ContainsKey(referencedName) ? referencedName : null;
+        if (responseModelName is not null && item.Type is IrNullableType or IrOptionalType)
             statements.Add(ReturnNoneIf(new BinaryExpressionNode(payload, BinaryOperator.Is, None())));
+        var payloadType = narrowType ? typeMapper.MapType(item.Type) : null;
         var validate = responseModelName is not null
             ? Member(Ref(responseModelName), "model_validate")
             : Member(TypeAdapter(methodName, "return", hideInput: true, payloadType), "validate_python");
@@ -592,16 +654,71 @@ public sealed class HttpxClientAstBuilder(IrDocumentContext documentContext, INa
             ]));
     }
 
-    /// <summary>Separates simple-style array delimiters from the escaped values within a route.</summary>
+    /// <summary>Encodes array items before adding the style delimiter, keeping literal dots distinct from label separators.</summary>
+    /// <returns>A module-level function independent of operation parameters that may shadow Python builtins.</returns>
+    private static PythonFunctionDeclarationNode BuildPathList()
+    {
+        var separator = Ref("separator");
+        var item = Ref("item");
+        var encoded = Call(Ref("_valio_path_segment"), item);
+        var parts = Ref("parts");
+        var text = new SimpleTypeNode(new("str"), isPrimitive: true);
+        return new PythonFunctionDeclarationNode(new("_valio_path_list"),
+            [new(new("values"), new SimpleTypeNode(new("list"), isPrimitive: true)), new(new("separator"), text)],
+            text, new BlockNode([
+                Local("parts", Call(Ref("list"))),
+                new ForEachStatementNode(item.Identifier, Ref("values"), new BlockNode([
+                    Local("encoded", encoded),
+                    new IfStatementNode(Equal(separator, Text(".")), new BlockNode([
+                        Assign(Ref("encoded"), Call(Member(Ref("encoded"), "replace"), Text("."), Text("%2E")))
+                    ])),
+                    new ExpressionStatementNode(Call(Member(parts, "append"), Ref("encoded")))
+                ])),
+                new ReturnStatementNode(Call(Member(separator, "join"), parts))
+            ]));
+    }
+
+    /// <summary>Resolves named scalar and collection parameters before selecting their path formatter.</summary>
+    /// <param name="type">The declared path value.</param>
+    /// <returns>The wire type underlying any named alias.</returns>
+    /// <exception cref="NotSupportedException">The named value chain is recursive.</exception>
+    private IrType PathType(IrType type)
+    {
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        while (IrTypeQueries.UnwrapNullableOptional(type) is IrModelReference reference &&
+               ModelsByName.GetValueOrDefault(reference.ModelName)?.ScalarType is { } alias)
+        {
+            if (!visited.Add(reference.ModelName))
+                throw new NotSupportedException($"Recursive Python path parameter alias '{reference.ModelName}'.");
+            type = alias;
+        }
+        return IrTypeQueries.UnwrapNullableOptional(type);
+    }
+
+    /// <summary>Separates simple, label and matrix path delimiters from escaped scalar and array values.</summary>
     /// <param name="parameter">The operation parameter referenced by the path.</param>
     /// <returns>The formatted argument expression.</returns>
+    /// <exception cref="NotSupportedException">The declaration is not a supported path style or contains an object.</exception>
     private ExpressionNode PathParameter(IrParameter parameter)
     {
+        var prefix = parameter.Style switch
+        {
+            null or IrParameterStyle.Simple => "",
+            IrParameterStyle.Label => ".",
+            IrParameterStyle.Matrix => ";" + Uri.EscapeDataString(parameter.OriginalName) + "=",
+            _ => throw new NotSupportedException($"Unsupported path style '{parameter.Style}' for '{parameter.OriginalName}'.")
+        };
+        var type = PathType(parameter.Type);
+        var element = type is IrArrayType array ? PathType(array.ElementType) : type;
+        if (element is IrArrayType or IrDictionaryType ||
+            element is IrModelReference model && ModelsByName.ContainsKey(model.ModelName))
+            throw new NotSupportedException($"Path parameter '{parameter.OriginalName}' requires a scalar or an array of scalars.");
         var value = Ref(ParameterName(parameter));
-        var encode = Ref("_valio_path_segment");
-        return IrTypeQueries.UnwrapNullableOptional(parameter.Type) is IrArrayType
-            ? Call(Member(Text(","), "join"), Call(Ref("map"), encode, value))
-            : Call(encode, value);
+        var separator = parameter.Explode == true && prefix.Length > 0 ? prefix : ",";
+        var encoded = type is IrArrayType
+            ? Call(Ref("_valio_path_list"), value, Text(separator))
+            : Call(Ref("_valio_path_segment"), value);
+        return prefix.Length == 0 ? encoded : new BinaryExpressionNode(Text(prefix), BinaryOperator.Add, encoded);
     }
 
     /// <summary>Uses the operation annotation as the Pydantic adapter's exact expected type.</summary>

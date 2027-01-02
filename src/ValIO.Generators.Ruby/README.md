@@ -9,9 +9,10 @@ Optional bodies remain positional. For an optional nullable JSON body, `service.
 omits the body and `service.update(nil)` sends JSON `null`. The client preserves declared JSON
 media types (including `+json`), text content types and raw octet streams.
 
-Pass unescaped path arguments. Each substitution is encoded as one URI segment.
-For simple-style path arrays, the client escapes each item before joining them
-with commas, so `['a/b', 'c,d']` becomes `a%2Fb,c%2Cd`. Query
+Pass unescaped path arguments. The client supports `simple`, `label` and `matrix` for scalar values
+and arrays of scalars. Generation rejects object-valued paths. Array items are escaped before adding
+delimiters, so `['a/b', 'c,d']` becomes `a%2Fb,c%2Cd` in simple style or
+`;key=a%2Fb;key=c%2Cd` for an exploded matrix parameter named `key`. Query
 and header keyword arguments use Ruby names while the request uses the OpenAPI wire keys.
 An explicit header overrides the Faraday connection default for that request. Generated
 models use their original property names when passed to `JSON.generate`. Optional fields

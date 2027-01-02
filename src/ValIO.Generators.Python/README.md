@@ -32,9 +32,13 @@ use the actual HTTPX request when available, so changes by request hooks take ef
 attached metadata. Forward only the diagnostic to telemetry. Native exceptions retain request
 and response details that may contain sensitive data.
 
-The client encodes path parameters as segments, with separate escaping for each simple array item.
-Optional query and header parameters are omitted when absent. Declared text and octet-stream
-responses use HTTPX text and bytes respectively. HEAD, 204, 205 and declared bodyless
+The client supports `simple`, `label` and `matrix` path parameters for scalars and arrays of scalars.
+Each item is escaped before adding the style's delimiters. Generation rejects object-valued paths.
+Optional query and header parameters are omitted when absent. For a success status with several
+representations, the client selects the declared schema by the response `Content-Type`, ignoring case
+and media parameters. A missing header uses the first declared representation. Text and JSON both
+pass through Pydantic, so a text count declared as an integer returns an `int`. Octet streams return bytes.
+HEAD, 204, 205 and declared bodyless
 success responses return `None` after required header checks. An exact status takes
 precedence over a `2XX` range. A method that returns `int | None` for a 200 count and
 a 204 acknowledgement still rejects JSON `null` when the 200 schema requires an integer.

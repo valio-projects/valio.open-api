@@ -50,7 +50,7 @@ public sealed class HttpxClientStep : ICodeGenerationStep
     /// <param name="ct">The cancellation token supplied by the generation pipeline.</param>
     /// <returns>A completed task after client modules have been added to the output.</returns>
     /// <exception cref="InvalidOperationException">The generator package is missing its diagnostics runtime.</exception>
-    /// <exception cref="NotSupportedException">The client contains incompatible successful response bodies.</exception>
+    /// <exception cref="NotSupportedException">The client contains incompatible success schemas or unsupported path parameters.</exception>
     public Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
     {
         var opts = context.PluginOptions as PythonGenerationOptions ?? new PythonGenerationOptions();
