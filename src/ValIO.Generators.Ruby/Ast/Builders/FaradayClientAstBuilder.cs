@@ -7,6 +7,7 @@ using ValIO.Core.Interfaces;
 using ValIO.Core.IR;
 using ValIO.Core.IR.Enums;
 using ValIO.Core.IR.Types;
+using ValIO.Core.IR.Utilities;
 using ValIO.Generators.Ruby.Ast.Nodes;
 
 namespace ValIO.Generators.Ruby.Ast.Builders;
@@ -157,7 +158,7 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
                 statements.Add(RequireValue(Ref(names[parameter]), $"path parameter {parameter.OriginalName}"));
         }
 
-        var path = OpenApiPathExpressionBuilder.Build(op, parameter => EncodeSegment(Ref(names[parameter])));
+        var path = OpenApiPathExpressionBuilder.Build(op, parameter => EncodePathValue(parameter.Type, Ref(names[parameter])));
         var verb = op.HttpMethod.ToLowerInvariant();
         var call = new CallExpressionNode(Member(Ref("@conn"), verb), [path]);
         var request = Ref("req");
@@ -210,6 +211,25 @@ public sealed class FaradayClientAstBuilder(INamingConverter namingConverter, Ru
             statements.Add(DiagnosticCall(diagnostic, "receive", Ref("response")));
         statements.Add(new ExpressionStatementNode(Member(Ref("response"), "body")));
         return new BlockNode(statements);
+    }
+
+    /// <summary>Escapes each item before inserting the delimiters of a simple-style path array.</summary>
+    /// <param name="type">The declared path parameter type, including named collection aliases.</param>
+    /// <param name="value">The argument holding the original scalar or array.</param>
+    /// <returns>The encoded scalar or comma-delimited list.</returns>
+    private ExpressionNode EncodePathValue(IrType type, ExpressionNode value)
+    {
+        type = IrTypeQueries.UnwrapNullableOptional(type);
+        if (type is IrModelReference reference && typeMapper.ResolveAlias(reference) is { } alias)
+            return EncodePathValue(alias, value);
+        if (type is not IrArrayType)
+            return EncodeSegment(value);
+
+        var map = new CallExpressionNode(Member(value, "map"));
+        var items = new RubyCallWithBlockNode(map, new("item"), new BlockNode([
+            new ExpressionStatementNode(EncodeSegment(Ref("item")))
+        ]));
+        return new CallExpressionNode(Member(items, "join"), [Text(",")]);
     }
 
     /// <summary>Escapes a path substitution once, replacing form encoding's plus sign with a path-safe space.</summary>

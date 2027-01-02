@@ -15,6 +15,7 @@ internal static class GuzzleDiagnosticsAstBuilder
     /// <param name="occupied">The argument and local names already in use.</param>
     /// <param name="guards">The existing argument validation statements.</param>
     /// <param name="method">The HTTP method literal.</param>
+    /// <param name="pathPreparation">The statements encoding path collection items before URI interpolation.</param>
     /// <param name="path">The original path interpolation expression.</param>
     /// <param name="optionsPreparation">The request option serialization statements.</param>
     /// <param name="requestOptions">The native request options when serialization supplies them.</param>
@@ -25,6 +26,7 @@ internal static class GuzzleDiagnosticsAstBuilder
         HashSet<string> occupied,
         IReadOnlyList<StatementNode> guards,
         LiteralExpressionNode method,
+        IReadOnlyList<StatementNode> pathPreparation,
         ExpressionNode path,
         IReadOnlyList<StatementNode> optionsPreparation,
         ExpressionNode? requestOptions)
@@ -56,6 +58,7 @@ internal static class GuzzleDiagnosticsAstBuilder
             new TryCatchStatementNode(new BlockNode([
                 .. guards,
                 new ExpressionStatementNode(Invoke(call, "serializing")),
+                .. pathPreparation,
                 new VariableDeclarationStatementNode(uri, initializer: path),
                 .. optionsPreparation,
                 new VariableDeclarationStatementNode(reply, initializer: request),

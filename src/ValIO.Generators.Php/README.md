@@ -6,7 +6,7 @@ The **PHP** generator plugin (`LanguageId = "php"`). Generates models and a Guzz
 
 ### Request and model contracts
 
-Generated clients use the declared OpenAPI names for path substitutions, query parameters, and headers. Scalar path values are encoded as URI components, and backed enum values travel in their declared string or integer form. Named value schemas use their underlying PHP types. DTOs with renamed properties use `JsonSerializable` to preserve the original JSON keys while keeping their public PHP property names.
+Generated clients use the declared OpenAPI names for path substitutions, query parameters, and headers. Scalar path values are encoded as URI components, and backed enum values travel in their declared string or integer form. For simple-style path arrays, the client escapes each item before joining them with commas, so `['a/b', 'c,d']` becomes `a%2Fb,c%2Cd`. Named value schemas use their underlying PHP types. DTOs with renamed properties use `JsonSerializable` to preserve the original JSON keys while keeping their public PHP property names.
 
 JSON requests use the declared media type, including `+json` media. A nullable JSON body can carry an explicit `null`, and an optional omitted body leaves Guzzle's body options unset. Text sends scalar wire values. Binary bodies accept `SplFileInfo` and are sent as streams. Text is sent without character set conversion. Multipart bodies and custom collection serialization styles require separate handling.
 

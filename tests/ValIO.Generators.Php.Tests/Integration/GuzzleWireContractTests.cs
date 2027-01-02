@@ -35,6 +35,8 @@ public sealed class GuzzleWireContractTests
         var client = files.Single(file => file.RelativePath == "Api/WireApi.php").Content;
         client.Should().Contain(@"sendText(\Fixtures\Wire\Models\Selection $selection_name, bool $body, ?float $filter_threshold = null, ?\Fixtures\Wire\Models\Mode $X_Mode = null)")
             .And.Contain("$filter_threshold < 0.25")
+            .And.Contain("byKeys(array $item_keys, array $choices)")
+            .And.Contain(@"\implode(',', $valioPathItems)")
             .And.Contain("sendOptionalJson(?float $body = null)")
             .And.Contain(@"sendBinary(?\SplFileInfo $body = null)");
     }

@@ -125,8 +125,9 @@ public sealed class GuzzleClientAstBuilder
         }
         parameters = parameters.OrderBy(parameter => parameter.DefaultValue is not null).ToList();
 
+        var pathPreparation = new List<StatementNode>();
         var pathExpr = OpenApiPathExpressionBuilder.Build(op,
-            parameter => GuzzleRequestAstBuilder.BuildPathValue(parameter, typeMapper));
+            parameter => GuzzleRequestAstBuilder.BuildPathValue(parameter, typeMapper, occupied, pathPreparation));
         var method = new LiteralExpressionNode(op.HttpMethod.ToUpperInvariant(), LiteralKind.String);
         StatementNode[] guards =
         [
@@ -139,8 +140,8 @@ public sealed class GuzzleClientAstBuilder
         var optionsPreparation = GuzzleRequestAstBuilder.BuildOptions(op, typeMapper, optionsName, bodyName, bodyPosition);
         var options = optionsPreparation.Count == 0 ? null : GuzzleRequestAstBuilder.Variable(optionsName.Name);
         var body = runtimeNamespace is null
-            ? new BlockNode([.. guards, .. optionsPreparation, new ReturnStatementNode(BuildRequest(method, pathExpr, options))])
-            : GuzzleDiagnosticsAstBuilder.BuildBody(op, runtimeNamespace, occupied, guards, method, pathExpr, optionsPreparation, options);
+            ? new BlockNode([.. guards, .. pathPreparation, .. optionsPreparation, new ReturnStatementNode(BuildRequest(method, pathExpr, options))])
+            : GuzzleDiagnosticsAstBuilder.BuildBody(op, runtimeNamespace, occupied, guards, method, pathPreparation, pathExpr, optionsPreparation, options);
 
         var doc = BuildOperationDoc(op);
 

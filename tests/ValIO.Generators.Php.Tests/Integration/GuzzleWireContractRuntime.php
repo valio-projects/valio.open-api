@@ -42,7 +42,7 @@ verify(Mode::from(0)->value === 0 && Mode::from(2147483648)->value === 214748364
 
 $reply = new Response(200, ['Content-Type' => 'application/octet-stream'], "\xff\0response");
 $reply->getBody()->seek(2);
-$handler = HandlerStack::create(new MockHandler([...array_fill(0, 8, new Response(204)), $reply, new Response(204)]));
+$handler = HandlerStack::create(new MockHandler([...array_fill(0, 8, new Response(204)), $reply, new Response(204), new Response(204)]));
 $history = [];
 $handler->push(Middleware::history($history));
 $transport = new Client([
@@ -74,9 +74,10 @@ file_put_contents($payload, "\0\xffrequest");
 verify($client->sendBinary(new SplFileInfo($payload)) === $reply && $reply->getBody()->tell() === 2,
     'raw alternate media response preserves PSR identity and stream cursor');
 $client->sendStructured($settings);
+$client->byKeys(['a/b', '?#%,+ é'], [$choice, Selection::from('standby+%? #')]);
 
 $requests = array_column($history, 'request');
-verify(count($requests) === 10, 'native Guzzle observed the expected requests');
+verify(count($requests) === 11, 'native Guzzle observed the expected requests');
 verify($requests[0]->getUri()->getPath() === '/test/on%2Foff' && $requests[0]->getUri()->getQuery() === 'filter.threshold=1.25', 'enum path escaping and numeric query wire format');
 verify($requests[0]->getHeaderLine('X-Mode') === (string) PHP_INT_MIN, 'numeric enum serialized in header');
 verify($requests[0]->getHeaderLine('X-Default') === 'preserved', 'client default headers retained');
@@ -96,6 +97,9 @@ $structured = json_decode((string) $requests[9]->getBody(), true, flags: JSON_TH
 verify($structured['trace-label'] === 'supplied' && !array_key_exists('trace_label', $structured) &&
     $structured['selection'] === 'on/off' && $structured['thresholds'] === [0.25] &&
     array_key_exists('nullable', $structured) && $structured['nullable'] === null, 'JSON DTO preserves declared wire keys and values');
+verify($requests[10]->getUri()->getPath() === '/keys/a%2Fb,%3F%23%25%2C%2B%20%C3%A9/on%2Foff,standby%2B%25%3F%20%23' &&
+    $requests[10]->getUri()->getQuery() === '' && $requests[10]->getUri()->getFragment() === '',
+    'simple path arrays must preserve delimiters and escape each scalar or enum value');
 
 if (is_file($runtime)) {
     $count = count($history);

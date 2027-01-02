@@ -12,6 +12,7 @@ internal static class PhpNativeRuntime
     /// <param name="fixture">The file name of the PHP consumer fixture.</param>
     /// <param name="files">The generated sources to materialize.</param>
     /// <returns>A task that completes after PHP and its assertions exit.</returns>
+    /// <exception cref="OperationCanceledException">The PHP process exceeded the 30-second timeout.</exception>
     internal static async Task RunAsync(string fixture, IReadOnlyList<GeneratedFile> files)
     {
         var autoload = Environment.GetEnvironmentVariable("VALIO_PHP_GUZZLE_AUTOLOAD");

@@ -15,11 +15,28 @@ internal static class GuzzleRequestAstBuilder
     /// <summary>Projects a substituted path parameter to an encoded URI segment.</summary>
     /// <param name="parameter">The declared path parameter.</param>
     /// <param name="typeMapper">The value and enum resolver.</param>
+    /// <param name="occupied">The parameter and local names unavailable for temporary variables.</param>
+    /// <param name="preparation">The statements that encode collection items before interpolation.</param>
     /// <returns>The parameter's URI substitution expression.</returns>
-    internal static ExpressionNode BuildPathValue(IrParameter parameter, PhpIrTypeMapper typeMapper)
+    internal static ExpressionNode BuildPathValue(
+        IrParameter parameter,
+        PhpIrTypeMapper typeMapper,
+        HashSet<string> occupied,
+        List<StatementNode> preparation)
     {
         var wire = typeMapper.ResolveWireType(parameter.Type);
         var value = Variable(parameter.Name);
+        if (wire is IrArrayType array)
+        {
+            var items = GuzzleClientAstBuilder.AllocateLocal("valioPathItems", occupied);
+            var item = GuzzleClientAstBuilder.AllocateLocal("valioPathItem", occupied);
+            var text = WireText(Variable(item.Name), typeMapper.ResolveWireType(array.ElementType), typeMapper);
+            preparation.Add(new VariableDeclarationStatementNode(items, initializer: Call("array")));
+            preparation.Add(new ForEachStatementNode(item, value, new BlockNode([
+                new ExpressionStatementNode(Call(@"\array_push", Variable(items.Name), Call(@"\rawurlencode", text)))
+            ])));
+            return Call(@"\implode", String(","), Variable(items.Name));
+        }
         if (wire is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Integer or IrPrimitiveKind.Long })
             return value;
         return Call(@"\rawurlencode", WireText(value, wire, typeMapper));

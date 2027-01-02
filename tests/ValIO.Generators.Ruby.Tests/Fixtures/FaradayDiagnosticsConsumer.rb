@@ -201,3 +201,11 @@ reply = client.send_wire('a/b ?#%+é', summary, filter_by: 'private-value + &', 
 assert(reply == 'wire-ok', 'Faraday result was changed')
 assert(body_events[-2].values_at(:path, :requestId) == ['/wire/{item-id}', REQUEST_ID], 'Wrong request metadata')
 assert(!body_events.inspect.include?('private-'), 'Wire values leaked into diagnostics')
+
+adapter.get(%r{\A/keys/}) do |env|
+  assert(env.url.path == '/keys/a%2Fb,%3F%23%25%2C%2B%20%C3%A9/0,7' && env.url.query.nil? && env.url.fragment.nil?,
+         'Simple path arrays must preserve delimiters and escape each scalar or enum value')
+  [200, {}, 'keys-ok']
+end
+assert(client.by_keys(['a/b', '?#%,+ é'], [State::VALUE_0, State::VALUE_7]) == 'keys-ok', 'Array path result was changed')
+assert(body_events.last[:path] == '/keys/{item-keys}/{states}', 'Array values replaced the diagnostic template')

@@ -271,6 +271,9 @@ public sealed class RubyAstRenderer : RubyAstVisitorBase<string>, IRubyAstRender
     /// <inheritdoc/>
     public override string VisitRubyCallWithBlock(RubyCallWithBlockNode node)
     {
+        if (node.Body.Statements is [ExpressionStatementNode { Expression: CallExpressionNode expression }])
+            return $"{Visit(node.Call)} {{ |{node.Parameter.Name}| {Visit(expression)} }}";
+
         var lines = new List<string> { $"{Visit(node.Call)} do |{node.Parameter.Name}|" };
         if (node.Body.Statements.Count == 0)
             lines.Add($"{Indent(1)}# no parameters");

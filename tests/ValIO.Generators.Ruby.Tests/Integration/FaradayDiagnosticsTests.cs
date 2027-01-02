@@ -24,6 +24,7 @@ public sealed class FaradayDiagnosticsTests
             "Label": { "type": "string", "enum": ["ready", "paused"] },
             "Count": { "type": "integer", "nullable": true },
             "Counts": { "type": "array", "items": { "$ref": "#/components/schemas/Count" } },
+            "Keys": { "type": "array", "items": { "type": "string" } },
             "Flag": { "type": "boolean" },
             "Summary": { "type": "object", "properties": {
               "items": { "$ref": "#/components/schemas/Counts" },
@@ -34,6 +35,14 @@ public sealed class FaradayDiagnosticsTests
             } }
           } },
           "paths": {
+            "/keys/{item-keys}/{states}": { "get": {
+              "operationId": "by_keys", "tags": ["Items"],
+              "parameters": [
+                { "name": "item-keys", "in": "path", "required": true, "style": "simple", "schema": { "$ref": "#/components/schemas/Keys" } },
+                { "name": "states", "in": "path", "required": true, "schema": { "type": "array", "items": { "$ref": "#/components/schemas/State" } } }
+              ],
+              "responses": { "204": { "description": "acknowledged" } }
+            } },
             "/wire/{item-id}": { "post": {
               "operationId": "send_wire", "tags": ["Items"],
               "parameters": [
@@ -172,6 +181,7 @@ public sealed class FaradayDiagnosticsTests
         var files = generated.GeneratedFiles.ToDictionary(file => file.RelativePath, file => file.Content);
         files["generated/api/items_service.rb"].Should()
             .Contain("::URI.encode_www_form_component(item_id.to_s).gsub('+', '%20')")
+            .And.Contain("item_keys.map() { |item| ::URI.encode_www_form_component(item.to_s).gsub('+', '%20') }.join(',')")
             .And.Contain("req.params['filter.by'] = filter_by")
             .And.Contain("req.params['class'] = class_ unless class_.nil?")
             .And.Contain("req.headers['X-Mode'] = x_mode.to_s unless x_mode.nil?")
@@ -182,6 +192,7 @@ public sealed class FaradayDiagnosticsTests
 
     /// <summary>Runs a generated consumer using a real Faraday connection and adapter.</summary>
     /// <returns>The native request and failure checks.</returns>
+    /// <exception cref="InvalidOperationException">The embedded consumer is missing or Ruby could not start.</exception>
     [Category("NativeIntegration")]
     [Test]
     public async Task NativeFaradayPreservesResultsAndReportsSafeMetadata()
