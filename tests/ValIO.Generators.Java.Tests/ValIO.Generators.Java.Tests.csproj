@@ -24,6 +24,7 @@
 
 
     <ItemGroup>
+        <EmbeddedResource Include="Integration/JavaDiagnosticsConsumer.java" LogicalName="ValIO.Tests.JavaDiagnosticsConsumer.java" />
         <Compile Include="../Shared/AllOfModelsContractTests.cs" Link="Fixtures/AllOfModelsContractTests.cs" />
     </ItemGroup>
 

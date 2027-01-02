@@ -13,8 +13,28 @@ callback receives the actual native call before execution. Retain that call and 
 abort an active request, or pass `Call::cancel` when the operation is already canceled. A callback does
 not automatically link arbitrary `CompletableFuture` cancellation to the HTTP call.
 
+Enable `transportDiagnostics: true` to generate `ValioCallDiagnostic` and an additional constructor
+accepting a final `Consumer<ValioCallDiagnostic>` argument. The original constructor remains available.
+The observer receives `request_sent` before execution, `response_received` when headers arrive, and
+a failure event if the operation fails. Each event includes the operation ID, verb and route template.
+Available status codes, validated UUID request and response IDs, trace IDs and parsed retry delays
+come from the native exchange. Payloads, resolved URLs, arbitrary headers and exception messages
+stay out of events. Concurrent calls can invoke the same observer on different threads. OkHttp owns
+retries and redirects within each call, so only the final response is observed.
+
+The same flag enables typed failures, including when using the original constructor.
+`ValioCallException` extends `IOException`. Invalid arguments use
+`ValioCallException.InvalidRequest` (an `IllegalArgumentException`) and timeouts use
+`ValioCallException.Timeout` (a `SocketTimeoutException`). Cancellation keeps the native exception.
+Each wrapper exposes the observer event through `diagnostic()`. Use `diagnostic().kind()` for
+`ValioCallDiagnostic.Code` or `diagnostic().code()` for the portable string. Read the original
+exception locally with `getCause()`. The cause may contain private input and should stay out of logs.
+
 Success bodies are decoded with their actual generic collection types; non-2xx responses throw
 `IOException`. Optional query/header values are omitted when null and source wire names are preserved.
+Each path argument stays in its own encoded segment. Form-style query arrays repeat their name by
+default. Non-exploded arrays use their declared delimiter. HEAD and bodyless successes skip decoding.
+A declared bodyless alternative to a typed success returns `null`.
 The application owns temporal Jackson modules and enum wire codecs; compiling model declarations does
 not prove those runtime conversions. Arbitrary composition fields still use `Object` and do not enforce
 exact `oneOf` matching.

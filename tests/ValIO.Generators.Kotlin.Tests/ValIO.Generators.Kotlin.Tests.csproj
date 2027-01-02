@@ -23,6 +23,8 @@
 
 
     <ItemGroup>
+        <EmbeddedResource Include="Runtime/Audit.kt" LogicalName="ValIO.Tests.Kotlin.Audit.kt" />
+        <EmbeddedResource Include="Runtime/contract.json" LogicalName="ValIO.Tests.Kotlin.contract.json" />
         <Compile Include="../Shared/AllOfModelsContractTests.cs" Link="Fixtures/AllOfModelsContractTests.cs" />
     </ItemGroup>
 

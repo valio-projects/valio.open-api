@@ -21,6 +21,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="RuntimeSources/ValioCallDiagnostic.java" LogicalName="ValIO.Resources.ValioCallDiagnostic.java" />
+    <EmbeddedResource Include="RuntimeSources/ValioCallException.java" LogicalName="ValIO.Resources.ValioCallException.java" />
     <EmbeddedResource Include="Resources/build.gradle.kts" LogicalName="ValIO.Resources.build.gradle.kts" />
   </ItemGroup>
 

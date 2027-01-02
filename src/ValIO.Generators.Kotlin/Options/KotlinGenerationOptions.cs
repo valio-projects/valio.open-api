@@ -13,4 +13,8 @@ public sealed class KotlinGenerationOptions
 
     /// <summary>Whether to also emit Gradle/build files. Disabled by default.</summary>
     public bool GenerateBuildFiles { get; set; } = false;
+
+    /// <summary>Enables the optional observer and typed exceptions with native causes in generated OkHttp clients.</summary>
+    /// <value>True to generate diagnostic events and their runtime support. Defaults to false.</value>
+    public bool TransportDiagnostics { get; set; }
 }

@@ -20,7 +20,6 @@ namespace ValIO.Generators.Kotlin.Ast.Builders;
 /// <param name="typeMapper">The Kotlin type mapper.</param>
 public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, KotlinIrTypeMapper typeMapper)
 {
-
     /// <summary>Builds a caller-owned OkHttp service with coroutine-aware native request cancellation.</summary>
     /// <param name="client">The operation group.</param>
     /// <param name="apiPackage">The client declaration package.</param>
@@ -31,7 +30,22 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
         IrClient client,
         string apiPackage,
         string modelsPackage,
-        IReadOnlySet<string> knownModelNames)
+        IReadOnlySet<string> knownModelNames) =>
+        BuildFile(client, apiPackage, modelsPackage, knownModelNames, transportDiagnostics: false);
+
+    /// <summary>Builds an OkHttp service with cancellation and optional transport observation.</summary>
+    /// <param name="client">The operation group.</param>
+    /// <param name="apiPackage">The client declaration package.</param>
+    /// <param name="modelsPackage">The generated model package.</param>
+    /// <param name="knownModelNames">The finalized model and enum names.</param>
+    /// <param name="transportDiagnostics">Whether to generate the optional call observer.</param>
+    /// <returns>The service and its cancellation adapter.</returns>
+    public KotlinFileNode BuildFile(
+        IrClient client,
+        string apiPackage,
+        string modelsPackage,
+        IReadOnlySet<string> knownModelNames,
+        bool transportDiagnostics)
     {
         var className = ToClassName(client.Name);
         var importScan = new KotlinTypeImportScanner.Result();
@@ -59,12 +73,22 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
                 isConstructorParameter: true),
         };
 
+        if (transportDiagnostics)
+        {
+            var observer = new GenericTypeNode(new IdentifierNode("Function1"), [
+                new SimpleTypeNode(new IdentifierNode($"{apiPackage}.ValioCallDiagnostic")),
+                new SimpleTypeNode(new IdentifierNode("Unit")),
+            ], isNullable: true);
+            ctorProps.Add(new KotlinPropertyNode(new IdentifierNode("onValioDiagnostic"), observer,
+                defaultValueLiteral: "null", visibility: "private"));
+        }
+
         var methods = new List<DeclarationNode>();
         foreach (var op in client.Operations)
         {
-            methods.Add(BuildOperationMethod(op, importScan));
+            methods.Add(BuildOperationMethod(op, importScan, transportDiagnostics));
         }
-        methods.Add(KotlinCancellableCallAstBuilder.Build());
+        methods.Add(KotlinCancellableCallAstBuilder.Build(transportDiagnostics));
 
         var classNode = new KotlinClassDeclarationNode(
             new IdentifierNode(className),
@@ -111,10 +135,12 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
     /// <summary>Builds a public suspend operation preserving its source payload types.</summary>
     /// <param name="op">The source operation.</param>
     /// <param name="importScan">The recursive type imports for this client.</param>
+    /// <param name="transportDiagnostics">Whether to observe this operation.</param>
     /// <returns>The operation declaration.</returns>
     private KotlinFunctionDeclarationNode BuildOperationMethod(
         IrOperation op,
-        KotlinTypeImportScanner.Result importScan)
+        KotlinTypeImportScanner.Result importScan,
+        bool transportDiagnostics)
     {
         var methodName = KotlinReservedNames.Avoid(namingConverter.ToCamelCase(op.MethodName));
         var parameters = new List<KotlinParameterNode>();
@@ -123,36 +149,43 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
         {
             KotlinTypeImportScanner.Walk(p.Type, importScan);
             parameters.Add(new KotlinParameterNode(
-                new IdentifierNode(KotlinReservedNames.Avoid(namingConverter.ToCamelCase(p.Name))),
+                new IdentifierNode(ParameterName(p)),
                 typeMapper.MapType(p.Type)));
         }
 
         if (op.RequestBody != null)
         {
             KotlinTypeImportScanner.Walk(op.RequestBody.Type, importScan);
-            parameters.Add(new KotlinParameterNode(
-                new IdentifierNode("body"),
-                typeMapper.MapType(op.RequestBody.Type)));
+            var bodyType = typeMapper.MapType(op.RequestBody.Type);
+            if (op.RequestBody.IsJson && (TryGetSimpleModelName(op.RequestBody.Type) is null || bodyType is NullableTypeNode))
+                importScan.StandardImports.Add("kotlinx.serialization.encodeToString");
+            if (!op.RequestBody.IsJson && Unwrap(op.RequestBody.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.File })
+                importScan.StandardImports.Add("okhttp3.RequestBody.Companion.asRequestBody");
+            parameters.Add(new KotlinParameterNode(new IdentifierNode("body"),
+                op.RequestBody.IsRequired ? bodyType : Nullable(bodyType), op.RequestBody.IsRequired ? null : "null"));
         }
 
-        foreach (var p in op.QueryParameters)
+        foreach (var p in op.QueryParameters.Concat(op.HeaderParameters))
         {
             KotlinTypeImportScanner.Walk(p.Type, importScan);
             var annotation = typeMapper.MapType(p.Type);
             string? defaultValue = null;
             if (!p.IsRequired)
             {
-                annotation = annotation is NullableTypeNode ? annotation : new NullableTypeNode(annotation);
+                annotation = Nullable(annotation);
                 defaultValue = "null";
             }
             parameters.Add(new KotlinParameterNode(
-                new IdentifierNode(KotlinReservedNames.Avoid(namingConverter.ToCamelCase(p.Name))),
+                new IdentifierNode(ParameterName(p)),
                 annotation,
                 defaultValue));
         }
 
-        // Pick the first 2xx response as success.
-        var successResponse = op.Responses.FirstOrDefault(r => r.StatusCode.StartsWith('2'));
+        var successes = op.Responses.Where(r => r.StatusCode.StartsWith('2')).ToArray();
+        var successResponse = op.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase) ? null :
+            successes.FirstOrDefault(r => r.StatusCode is not ("204" or "205") && r.Type is not null);
+        var bodyless = successes.Where(r => r.StatusCode is "204" or "205" || r.Type is null)
+            .Select(r => int.TryParse(r.StatusCode, out var status) ? status : 0).Where(status => status > 0).ToArray();
         TypeNode returnType;
         string? responseModelName = null;
         string? responseModelNameForList = null;
@@ -164,7 +197,8 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
             returnType = typeMapper.MapType(successResponse.Type);
             responseModelName = TryGetSimpleModelName(successResponse.Type);
             responseModelNameForList = TryGetArrayOfSimpleModelName(successResponse.Type);
-            isBinaryReturn = successResponse.Type is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File };
+            isBinaryReturn = Unwrap(successResponse.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File };
+            if (isBinaryReturn) returnType = new SimpleTypeNode(new IdentifierNode("ByteArray"));
         }
         else
         {
@@ -172,12 +206,19 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
             isVoidReturn = true;
         }
 
-        var jsonResponse = successResponse?.ContentTypes.Any(media =>
-            media.Equals("application/json", StringComparison.OrdinalIgnoreCase) ||
-            media.EndsWith("+json", StringComparison.OrdinalIgnoreCase)) == true;
+        var media = successResponse?.ContentTypes.FirstOrDefault()?.Split(';', 2)[0].Trim();
+        var jsonResponse = media?.Equals("application/json", StringComparison.OrdinalIgnoreCase) == true ||
+            media?.EndsWith("+json", StringComparison.OrdinalIgnoreCase) == true;
+        string? observation = null;
+        if (transportDiagnostics)
+        {
+            observation = "valioObservation";
+            while (parameters.Any(parameter => parameter.Name.Name == observation)) observation += "_";
+        }
         var response = BuildResponse(methodName, responseModelName, responseModelNameForList,
-            isVoidReturn, isBinaryReturn, jsonResponse ? returnType : null);
-        var body = BuildMethodBody(op, response);
+            isVoidReturn, isBinaryReturn, jsonResponse ? returnType : null, observation, bodyless);
+        if (!isVoidReturn && bodyless.Length > 0) returnType = Nullable(returnType);
+        var body = BuildMethodBody(op, response, observation);
 
         return new KotlinFunctionDeclarationNode(
             new IdentifierNode(methodName),
@@ -209,29 +250,50 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
     /// <summary>Builds a structured OkHttp request and decodes its response inside the cancellation-aware call.</summary>
     /// <param name="op">The source operation.</param>
     /// <param name="response">The validated response reader inside the resource scope.</param>
+    /// <param name="observation">The optional local observation binding.</param>
     /// <returns>The coroutine context expression with its nested response lambda.</returns>
-    private KotlinTrailingLambdaCallNode BuildMethodBody(IrOperation op, BlockNode response)
+    private KotlinTrailingLambdaCallNode BuildMethodBody(IrOperation op, BlockNode response, string? observation)
     {
-        var route = OpenApiPathExpressionBuilder.Build(op, parameter =>
-            Ref(KotlinReservedNames.Avoid(namingConverter.ToCamelCase(parameter.Name))));
-        var path = route.Parts.ToList();
-        if (path.Count > 0 && path[0] is LiteralExpressionNode { Value: string leading })
-            path[0] = Text(leading.TrimStart('/'));
-
         var urlBuilder = Ref("urlBuilder");
-        var statements = new List<StatementNode>
+        var statements = new List<StatementNode>();
+        foreach (var parameter in op.PathParameters)
         {
-            Let("urlBuilder", Call(Member(Ref("baseUrl"), "newBuilder"))),
-            Statement(Call(Member(urlBuilder, "addPathSegments"), new InterpolatedStringExpressionNode(path))),
-        };
+            var argument = Ref(ParameterName(parameter));
+            if (typeMapper.MapType(parameter.Type) is NullableTypeNode)
+                statements.Add(Statement(Call(Ref("requireNotNull"), argument)));
+            if (Unwrap(parameter.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String } &&
+                op.Path.Split('/').Contains("{" + parameter.OriginalName + "}", StringComparer.Ordinal))
+            {
+                var invalid = new BinaryExpressionNode(new BinaryExpressionNode(argument, BinaryOperator.Equal, Text(".")),
+                    BinaryOperator.LogicalOr, new BinaryExpressionNode(argument, BinaryOperator.Equal, Text("..")));
+                statements.Add(new IfStatementNode(invalid, new BlockNode([new ThrowStatementNode(
+                    Call(Ref("IllegalArgumentException"), Text("Invalid path segment.")))])));
+            }
+        }
+        if (op.RequestBody is { IsRequired: true, IsJson: false } requiredBody &&
+            typeMapper.MapType(requiredBody.Type) is NullableTypeNode &&
+            Unwrap(requiredBody.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File })
+            statements.Add(Statement(Call(Ref("requireNotNull"), Ref("body"))));
+        if (observation is not null)
+            statements.Add(DiagnosticPhase(observation, "REQUEST_SERIALIZATION"));
+        statements.Add(Let("urlBuilder", Call(Member(Ref("baseUrl"), "newBuilder"))));
+        foreach (var segment in op.Path.TrimStart('/').Split('/'))
+        {
+            var value = OpenApiPathExpressionBuilder.Build(new IrOperation(op) { Path = segment },
+                parameter => Ref(ParameterName(parameter)));
+            statements.Add(Statement(Call(Member(urlBuilder, "addPathSegment"), value)));
+        }
 
         foreach (var parameter in op.QueryParameters)
         {
-            var argument = Ref(KotlinReservedNames.Avoid(namingConverter.ToCamelCase(parameter.Name)));
-            var add = Statement(Call(Member(urlBuilder, "addQueryParameter"),
-                Text(parameter.OriginalName), Call(Member(argument, "toString"))));
-            var present = new BinaryExpressionNode(argument, BinaryOperator.NotEqual, Null());
-            statements.Add(parameter.IsRequired ? add : new IfStatementNode(present, new BlockNode([add])));
+            var argument = Ref(ParameterName(parameter));
+            var repeated = Unwrap(parameter.Type) is IrArrayType &&
+                (parameter.Style is null or IrParameterStyle.Form) && parameter.Explode != false;
+            var value = repeated ? Call(Member(Ref("valioItem"), "toString")) : WireValue(parameter, argument);
+            StatementNode add = Statement(Call(Member(urlBuilder, "addQueryParameter"), Text(parameter.OriginalName), value));
+            if (repeated)
+                add = new ForEachStatementNode(new IdentifierNode("valioItem"), argument, new BlockNode([add]));
+            statements.Add(WhenPresent(parameter, argument, add));
         }
 
         statements.Add(Let("url", Call(Member(urlBuilder, "build"))));
@@ -243,34 +305,68 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
         ExpressionNode requestBody = Null();
         if (op.RequestBody is { } sourceBody)
         {
+            ExpressionNode encoded;
             if (sourceBody.IsJson)
             {
                 var model = TryGetSimpleModelName(sourceBody.Type);
                 var json = Member(Ref("json"), "encodeToString");
                 var body = Ref("body");
-                var encode = model is null ? Call(json, body) : Call(json, Serializer(model), body);
-                statements.Add(Let("jsonBody", encode));
-                statements.Add(Let("requestBody", ToRequestBody(Ref("jsonBody"), "application/json")));
+                var encode = model is null || typeMapper.MapType(sourceBody.Type) is NullableTypeNode
+                    ? Call(json, body) : Call(json, Serializer(model), body);
+                encoded = ToRequestBody(encode, sourceBody.ContentType ?? "application/json");
+            }
+            else if (Unwrap(sourceBody.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.File })
+            {
+                var media = Call(Member(Text(sourceBody.ContentType ?? "application/octet-stream"), "toMediaType"));
+                encoded = Call(Member(Ref("body"), "asRequestBody"), media);
             }
             else
             {
-                var plain = Coalesce(Call(Member(Ref("body"), "toString", safe: true)), Text(""));
-                statements.Add(Let("requestBody", ToRequestBody(plain, "application/octet-stream")));
+                var binary = Unwrap(sourceBody.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray };
+                ExpressionNode plain = binary ? Ref("body") : Call(Member(Ref("body"), "toString"));
+                encoded = ToRequestBody(plain, sourceBody.ContentType ?? "application/octet-stream");
             }
+            if (!sourceBody.IsRequired)
+                encoded = new ConditionalExpressionNode(new BinaryExpressionNode(Ref("body"), BinaryOperator.Equal, Null()),
+                    verb is "POST" or "PUT" or "PATCH" ? Call(Member(Text(""), "toRequestBody")) : Null(), encoded);
+            statements.Add(Let("requestBody", encoded));
             requestBody = Ref("requestBody");
         }
         else if (verb is "POST" or "PUT" or "PATCH" or "DELETE")
         {
             requestBody = ToRequestBody(Text(""), "application/json");
         }
+        if (observation is not null)
+            statements.Add(DiagnosticPhase(observation, "REQUEST_VALIDATION"));
+        foreach (var header in op.HeaderParameters)
+        {
+            var argument = Ref(ParameterName(header));
+            var add = Statement(Call(Member(requestBuilder, "header"), Text(header.OriginalName), WireValue(header, argument)));
+            var sanitized = new ThrowStatementNode(Call(Ref("IllegalArgumentException"),
+                Text($"Invalid header '{header.OriginalName}'.")));
+            var guarded = new TryCatchStatementNode(new BlockNode([add]), [
+                new CatchClauseNode(new BlockNode([sanitized]), new SimpleTypeNode(new IdentifierNode("IllegalArgumentException")),
+                    new IdentifierNode("_"))
+            ]);
+            statements.Add(WhenPresent(header, argument, observation is null ? guarded : add));
+        }
         statements.Add(Statement(Call(Member(requestBuilder, "method"), Text(verb), requestBody)));
         statements.Add(Let("request", Call(Member(requestBuilder, "build"))));
 
-        var execute = Call(Ref(KotlinCancellableCallAstBuilder.MethodName), Ref("request"));
+        if (observation is not null)
+            statements.Add(DiagnosticPhase(observation, "TRANSPORT"));
+        var execute = observation is null
+            ? Call(Ref(KotlinCancellableCallAstBuilder.MethodName), Ref("request"))
+            : Call(Ref(KotlinCancellableCallAstBuilder.MethodName), Ref("request"), Ref(observation));
         var use = new KotlinTrailingLambdaCallNode(Call(Member(execute, "use")), response, new("response"));
         statements.Add(Statement(use));
-        return new KotlinTrailingLambdaCallNode(Call(Ref("withContext"), Member(Ref("Dispatchers"), "IO")),
+        var run = new KotlinTrailingLambdaCallNode(Call(Ref("withContext"), Member(Ref("Dispatchers"), "IO")),
             new BlockNode(statements));
+        if (observation is null) return run;
+
+        var observe = Call(Ref("observeValioCall"), Text(op.OriginalMethodName), Text(verb),
+            Text(op.Path.Split(['?', '#'], 2)[0]), Member(Ref("this"), "onValioDiagnostic"));
+        return new KotlinTrailingLambdaCallNode(observe, new BlockNode([Statement(run)]), new IdentifierNode(observation));
     }
 
     /// <summary>Checks the response and turns the received payload into the declared value.</summary>
@@ -280,17 +376,25 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
     /// <param name="isVoidReturn">Whether completion itself is the result.</param>
     /// <param name="isBinaryReturn">Whether the caller receives raw bytes.</param>
     /// <param name="jsonType">The declared JSON type for scalar, nullable and generic responses.</param>
+    /// <param name="observation">The optional local observation binding.</param>
+    /// <param name="bodyless">Explicit success statuses with no representation.</param>
     /// <returns>The statements and result inside the resource scope.</returns>
     private static BlockNode BuildResponse(string operation, string? model, string? listModel, bool isVoidReturn,
-        bool isBinaryReturn, TypeNode? jsonType)
+        bool isBinaryReturn, TypeNode? jsonType, string? observation, IReadOnlyList<int> bodyless)
     {
         var response = Ref("response");
         var failure = new UnaryExpressionNode(UnaryOperator.LogicalNot, Member(response, "isSuccessful"));
         var message = new InterpolatedStringExpressionNode([Text($"{operation}: HTTP "), Member(response, "code")]);
-        var statements = new List<StatementNode>
+        var statements = new List<StatementNode>();
+        var httpFailure = new List<StatementNode>();
+        if (observation is not null)
         {
-            new IfStatementNode(failure, new BlockNode([Statement(Call(Ref("error"), message))])),
-        };
+            statements.Add(DiagnosticCall(observation, "received"));
+            httpFailure.Add(DiagnosticPhase(observation, "HTTP"));
+        }
+        httpFailure.Add(Statement(Call(Ref("error"), message)));
+        statements.Add(new IfStatementNode(failure, new BlockNode(httpFailure)));
+        var payloadStart = statements.Count;
         var responseBody = Member(response, "body");
         if (isVoidReturn)
         {
@@ -313,24 +417,101 @@ public sealed class OkHttpClientAstBuilder(INamingConverter namingConverter, Kot
             }
             else
             {
-                statements.Add(new IfStatementNode(Call(Member(raw, "isBlank")),
-                    new BlockNode([Statement(Call(Ref("error"), Text($"{operation}: Empty JSON response body.")))])));
+                var blankJson = new List<StatementNode>();
+                if (observation is not null)
+                    blankJson.Add(DiagnosticPhase(observation, "RESPONSE_JSON"));
+                blankJson.Add(Statement(Call(Ref("error"), Text($"{operation}: Empty JSON response body."))));
+                statements.Add(new IfStatementNode(Call(Member(raw, "isBlank")), new BlockNode(blankJson)));
                 var reader = Member(Ref("json"), "decodeFromString");
                 var decode = jsonType is NullableTypeNode || model is null && listModel is null
                     ? new CallExpressionNode(reader, [raw], genericTypeArgument: jsonType)
                     : Call(reader, model is not null ? Serializer(model) :
                         Call(Ref("kotlinx.serialization.builtins.ListSerializer"), Serializer(listModel!)), raw);
                 // Serialization exceptions can quote the source JSON. Keep transport and cancellation failures intact.
+                var decodeFailure = new List<StatementNode>();
+                if (observation is not null)
+                    decodeFailure.Add(DiagnosticCall(observation, "decodingFailed", Ref("json"), raw));
+                decodeFailure.Add(new ThrowStatementNode(observation is null
+                    ? Call(Ref("kotlinx.serialization.SerializationException"), Text($"{operation}: Invalid JSON response body."))
+                    : Ref("decodingError")));
                 statements.Add(new TryCatchStatementNode(new BlockNode([Statement(decode)]), [
-                    new CatchClauseNode(new BlockNode([
-                        new ThrowStatementNode(Call(Ref("kotlinx.serialization.SerializationException"),
-                            Text($"{operation}: Invalid JSON response body.")))
-                    ]), new SimpleTypeNode(new IdentifierNode("IllegalArgumentException")), new IdentifierNode("_"))
+                    new CatchClauseNode(new BlockNode(decodeFailure),
+                        new SimpleTypeNode(new IdentifierNode("IllegalArgumentException")),
+                        new IdentifierNode(observation is null ? "_" : "decodingError"))
                 ]));
             }
         }
+        if (!isVoidReturn && bodyless.Count > 0)
+        {
+            var noBody = bodyless.Select(status => (ExpressionNode)new BinaryExpressionNode(Member(response, "code"),
+                BinaryOperator.Equal, new LiteralExpressionNode(status, LiteralKind.Number)))
+                .Aggregate((left, right) => new BinaryExpressionNode(left, BinaryOperator.LogicalOr, right));
+            return new BlockNode([.. statements.Take(payloadStart), new IfStatementNode(noBody,
+                new BlockNode([Statement(Null())]), new BlockNode(statements.Skip(payloadStart).ToArray()))]);
+        }
         return new BlockNode(statements);
     }
+
+    /// <summary>Keeps request parameters distinct from generated local bindings.</summary>
+    /// <param name="parameter">The declared path, query or header parameter.</param>
+    /// <returns>The Kotlin argument name shared by the signature and its references.</returns>
+    private string ParameterName(IrParameter parameter)
+    {
+        var name = namingConverter.ToCamelCase(parameter.Name);
+        return name is "body" or "json" or "baseUrl" or "urlBuilder" or "url" or "requestBuilder" or "request" or
+            "requestBody" or "response" or "raw" or "valioItem" ? name + "_" : KotlinReservedNames.Avoid(name);
+    }
+
+    /// <summary>Skips missing optional or nullable parameters instead of serializing null as text.</summary>
+    /// <param name="parameter">The declared parameter.</param>
+    /// <param name="value">The argument to test.</param>
+    /// <param name="write">The builder action for present values.</param>
+    /// <returns>The direct or guarded action.</returns>
+    private StatementNode WhenPresent(IrParameter parameter, ExpressionNode value, StatementNode write) =>
+        parameter.IsRequired && typeMapper.MapType(parameter.Type) is not NullableTypeNode ? write :
+            new IfStatementNode(new BinaryExpressionNode(value, BinaryOperator.NotEqual, Null()), new BlockNode([write]));
+
+    /// <summary>Serializes one scalar or a delimited array without collection debug formatting.</summary>
+    /// <param name="parameter">The declared serialization style.</param>
+    /// <param name="argument">The Kotlin value to project.</param>
+    /// <returns>The text for one query or header value.</returns>
+    private static ExpressionNode WireValue(IrParameter parameter, ExpressionNode argument) =>
+        Unwrap(parameter.Type) is IrArrayType
+            ? Call(Member(argument, "joinToString"), Text(parameter.Style switch
+            {
+                IrParameterStyle.SpaceDelimited => " ", IrParameterStyle.PipeDelimited => "|", _ => ",",
+            }))
+            : Call(Member(argument, "toString"));
+
+    /// <summary>Finds the underlying wire type through optional wrappers.</summary>
+    /// <param name="type">The declared schema type.</param>
+    /// <returns>The unwrapped schema type.</returns>
+    private static IrType Unwrap(IrType type) => type switch
+    {
+        IrOptionalType optional => Unwrap(optional.InnerType),
+        IrNullableType nullable => Unwrap(nullable.InnerType),
+        _ => type,
+    };
+
+    /// <summary>Adds Kotlin nullability once for an absent argument or bodyless success.</summary>
+    /// <param name="type">The mapped Kotlin type.</param>
+    /// <returns>A nullable Kotlin type.</returns>
+    private static TypeNode Nullable(TypeNode type) => type is NullableTypeNode ? type : new NullableTypeNode(type);
+
+    /// <summary>Updates the failure phase of an observed call.</summary>
+    /// <param name="observation">The optional observation held by the operation.</param>
+    /// <param name="phase">The runtime phase constant.</param>
+    /// <returns>The null-safe phase update statement.</returns>
+    private static StatementNode DiagnosticPhase(string observation, string phase) =>
+        DiagnosticCall(observation, "enter", Member(Ref("ValioDiagnosticPhase"), phase));
+
+    /// <summary>Calls a diagnostic hook for an instrumented operation.</summary>
+    /// <param name="observation">The optional observation held by the operation.</param>
+    /// <param name="method">The selected diagnostic hook.</param>
+    /// <param name="arguments">The structured hook arguments.</param>
+    /// <returns>The null-safe hook call statement.</returns>
+    private static StatementNode DiagnosticCall(string observation, string method, params ExpressionNode[] arguments) =>
+        Statement(Call(Member(Ref(observation), method, safe: true), arguments));
 
     /// <summary>Builds the serialization call on a known model type.</summary>
     /// <param name="model">The referenced Kotlin model.</param>

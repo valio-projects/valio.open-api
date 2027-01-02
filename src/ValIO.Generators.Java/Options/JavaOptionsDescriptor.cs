@@ -3,13 +3,16 @@ using ValIO.Core.Plugins;
 
 namespace ValIO.Generators.Java.Options;
 
+/// <summary>Parses and describes the Java generator's project and client settings.</summary>
 public sealed class JavaOptionsDescriptor : IGeneratorOptionsDescriptor
 {
+    /// <summary>Lists the transports implemented by the Java generator.</summary>
     private static readonly OptionChoice[] HttpClientChoices =
     [
         new("okhttp", "OkHttp 3.x", "java.httpClient.okhttp.desc"),
     ];
 
+    /// <inheritdoc/>
     public object? ParseOptions(Dictionary<string, JsonElement> rawOptions, out IReadOnlyList<string> errors)
     {
         var errorList = new List<string>();
@@ -40,10 +43,19 @@ public sealed class JavaOptionsDescriptor : IGeneratorOptionsDescriptor
             };
         }
 
+        if (rawOptions.TryGetValue("transportDiagnostics", out var diagnostics))
+        {
+            if (diagnostics.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                opts.TransportDiagnostics = diagnostics.GetBoolean();
+            else
+                errorList.Add("Option 'transportDiagnostics' must be a boolean.");
+        }
+
         errors = errorList.AsReadOnly();
         return opts;
     }
 
+    /// <inheritdoc/>
     public IReadOnlyList<string> ValidateOptions(object options)
     {
         if (options is not JavaGenerationOptions opts) return ["Invalid options type"];
@@ -55,6 +67,7 @@ public sealed class JavaOptionsDescriptor : IGeneratorOptionsDescriptor
         return errors.AsReadOnly();
     }
 
+    /// <inheritdoc/>
     public IReadOnlyList<OptionDescription> GetOptionDescriptions() =>
     [
         new(
@@ -77,6 +90,14 @@ public sealed class JavaOptionsDescriptor : IGeneratorOptionsDescriptor
             Group:          "Clients"),
 
         new(
+            Name:           "transportDiagnostics",
+            Description:    "Generate typed OkHttp failures retaining their native cause and an optional observer for safe metadata.",
+            DefaultValue:   "false",
+            IsRequired:     false,
+            Kind:           OptionKind.Bool,
+            Group:          "Clients"),
+
+        new(
             Name:           "generateBuildFiles",
             Description:    "Also emit build.gradle.kts + gradle.properties with required dependencies.",
             DefaultValue:   "false",
@@ -86,6 +107,10 @@ public sealed class JavaOptionsDescriptor : IGeneratorOptionsDescriptor
             Group:          "Project"),
     ];
 
+    /// <summary>Maps supported aliases to the canonical OkHttp identifier.</summary>
+    /// <param name="value">The raw option value.</param>
+    /// <param name="errors">The destination for invalid option diagnostics.</param>
+    /// <returns>The canonical transport name or null on error.</returns>
     private static string? NormalizeHttpClient(string? value, List<string> errors)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -101,6 +126,10 @@ public sealed class JavaOptionsDescriptor : IGeneratorOptionsDescriptor
         };
     }
 
+    /// <summary>Reports a transport selection error while leaving the option unset.</summary>
+    /// <param name="errors">The destination for option errors.</param>
+    /// <param name="message">The validation message.</param>
+    /// <returns>Null for the rejected value.</returns>
     private static string? AddError(List<string> errors, string message)
     {
         errors.Add(message);

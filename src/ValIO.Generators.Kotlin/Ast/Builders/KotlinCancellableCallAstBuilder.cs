@@ -16,51 +16,93 @@ internal static class KotlinCancellableCallAstBuilder
 
     /// <summary>Builds a cancellable adapter that buffers response bytes before resuming its caller.</summary>
     /// <remarks>Keeping the continuation suspended during body reads preserves cancellation of the native call.</remarks>
+    /// <param name="transportDiagnostics">Whether to capture metadata from the native callbacks.</param>
     /// <returns>The structured private suspend function.</returns>
-    internal static KotlinFunctionDeclarationNode Build()
+    internal static KotlinFunctionDeclarationNode Build(bool transportDiagnostics = false)
     {
         var continuationType = Generic("CancellableContinuation", Type("Response"));
         var cancellation = FunctionObject([Type("Throwable", nullable: true)], ["cause"],
             new BlockNode([Statement(Call(Id("call"), "cancel"))]));
         var undelivered = FunctionObject([Type("Throwable"), Type("Response"), Type("CoroutineContext")],
             ["cause", "undelivered", "context"], new BlockNode([Statement(Call(Id("undelivered"), "close"))]));
+        var fail = new List<StatementNode>();
+        if (transportDiagnostics) fail.Add(NativeFailure());
+        fail.Add(Statement(FailContinuation("error")));
         var failure = new KotlinFunctionDeclarationNode(new IdentifierNode("onFailure"),
             [Parameter("call", Type("Call")), Parameter("error", Type("IOException"))], Type("Unit"),
-            structuredBody: new BlockNode([Statement(FailContinuation("error"))]), isOverride: true);
+            structuredBody: new BlockNode(fail), isOverride: true);
 
         var noBody = new BinaryExpressionNode(Id("sourceBody"), BinaryOperator.Equal, Null());
         var readBytes = new ConditionalExpressionNode(noBody, Call(Id("ByteArray"), null, Number(0)), Call(Id("sourceBody"), "bytes"));
         var contentType = new ConditionalExpressionNode(noBody, Null(), Call(Id("sourceBody"), "contentType"));
         var bufferedBody = Call(Id("bytes"), "toResponseBody", contentType);
         var bufferedResponse = Call(Call(Call(Id("response"), "newBuilder"), "body", bufferedBody), "build");
+        var read = new List<StatementNode>();
+        if (transportDiagnostics) read.Add(Observe("receiving", Id("response")));
+        read.AddRange([
+            Variable("sourceBody", ResponsePayload()),
+            Variable("bytes", readBytes),
+            Variable("buffered", bufferedResponse),
+            Statement(Call(Id("response"), "close")),
+            Statement(Call(Id("continuation"), "resume", Id("buffered"), undelivered)),
+        ]);
         var receive = new KotlinFunctionDeclarationNode(new IdentifierNode("onResponse"),
             [Parameter("call", Type("Call")), Parameter("response", Type("Response"))], Type("Unit"),
             structuredBody: new BlockNode([
-                new TryCatchStatementNode(new BlockNode([
-                    Variable("sourceBody", new MemberAccessExpressionNode(Id("response"), new IdentifierNode("body"))),
-                    Variable("bytes", readBytes),
-                    Variable("buffered", bufferedResponse),
-                    Statement(Call(Id("response"), "close")),
-                    Statement(Call(Id("continuation"), "resume", Id("buffered"), undelivered)),
-                ]), [new CatchClauseNode(new BlockNode([
-                    Statement(Call(Id("response"), "close")), Statement(FailContinuation("error")),
+                new TryCatchStatementNode(new BlockNode(read), [new CatchClauseNode(new BlockNode([
+                    Statement(Call(Id("response"), "close")), .. fail,
                 ]), Type("Exception"), new IdentifierNode("error"))]),
             ]), isOverride: true);
         var callback = new KotlinObjectExpressionNode(Type("Callback"), [failure, receive]);
+        var enqueue = new List<StatementNode>();
+        if (transportDiagnostics) enqueue.Add(Observe("sending", Call(Id("call"), "request")));
+        enqueue.Add(Statement(Call(Id("call"), "enqueue", callback)));
         var start = FunctionObject([continuationType], ["continuation"], new BlockNode([
             Variable("call", Call(Id("client"), "newCall", Id("request"))),
             Statement(Call(Id("continuation"), "invokeOnCancellation", cancellation)),
             new IfStatementNode(new UnaryExpressionNode(UnaryOperator.LogicalNot,
                 new MemberAccessExpressionNode(Id("continuation"), new IdentifierNode("isActive"))),
                 new BlockNode([new ReturnStatementNode()])),
-            new TryCatchStatementNode(new BlockNode([Statement(Call(Id("call"), "enqueue", callback))]),
-                [new CatchClauseNode(new BlockNode([Statement(FailContinuation("error"))]), Type("Exception"), new IdentifierNode("error"))]),
+            new TryCatchStatementNode(new BlockNode(enqueue),
+                [new CatchClauseNode(new BlockNode(fail), Type("Exception"), new IdentifierNode("error"))]),
         ]));
         var suspend = new CallExpressionNode(Id("suspendCancellableCoroutine"), [start], genericTypeArgument: Type("Response"));
-        return new KotlinFunctionDeclarationNode(new IdentifierNode(MethodName), [Parameter("request", Type("Request"))], Type("Response"),
+        var parameters = new List<KotlinParameterNode> { Parameter("request", Type("Request")) };
+        if (transportDiagnostics) parameters.Add(Parameter("observation", Type("ValioCallObservation", nullable: true)));
+        return new KotlinFunctionDeclarationNode(new IdentifierNode(MethodName), parameters, Type("Response"),
             isSuspend: true, visibility: "private", structuredBody: new BlockNode([new ReturnStatementNode(suspend)]),
             documentation: new CommentNode("Suspends through response-body reading, cancels the native Call with its coroutine, and closes undelivered responses.", CommentKind.MultiLine));
     }
+
+    /// <summary>Prevents an unused error stream or a bodyless HTTP status from shadowing the received status.</summary>
+    /// <returns>The payload to buffer for a successful response with a possible representation.</returns>
+    private static ExpressionNode ResponsePayload()
+    {
+        var response = Id("response");
+        var success = new MemberAccessExpressionNode(response, new IdentifierNode("isSuccessful"));
+        var status = new MemberAccessExpressionNode(response, new IdentifierNode("code"));
+        var request = new MemberAccessExpressionNode(response, new IdentifierNode("request"));
+        var method = new MemberAccessExpressionNode(request, new IdentifierNode("method"));
+        ExpressionNode skip = new UnaryExpressionNode(UnaryOperator.LogicalNot, success);
+        skip = new BinaryExpressionNode(skip, BinaryOperator.LogicalOr, new BinaryExpressionNode(method,
+            BinaryOperator.Equal, new LiteralExpressionNode("HEAD", LiteralKind.String)));
+        foreach (var code in new[] { 204, 205 })
+            skip = new BinaryExpressionNode(skip, BinaryOperator.LogicalOr,
+                new BinaryExpressionNode(status, BinaryOperator.Equal, Number(code)));
+        return new ConditionalExpressionNode(skip, Null(), new MemberAccessExpressionNode(response, new IdentifierNode("body")));
+    }
+
+    /// <summary>Records the native timeout or cancellation state without changing the failed continuation.</summary>
+    /// <returns>The observation call executed before delivery of the native exception.</returns>
+    private static StatementNode NativeFailure() => Observe("nativeFailure", Id("error"), Call(Id("call"), "isCanceled"));
+
+    /// <summary>Invokes a native transport hook when an observer is present.</summary>
+    /// <param name="member">The selected diagnostic hook.</param>
+    /// <param name="arguments">The native values needed by the hook.</param>
+    /// <returns>The null-safe invocation statement.</returns>
+    private static StatementNode Observe(string member, params ExpressionNode[] arguments) => Statement(
+        new CallExpressionNode(new MemberAccessExpressionNode(Id("observation"), new IdentifierNode(member), useOptionalChaining: true),
+            arguments));
 
     /// <summary>Builds an anonymous Kotlin function implementation with a structured body.</summary>
     /// <param name="parameterTypes">The function parameter types.</param>

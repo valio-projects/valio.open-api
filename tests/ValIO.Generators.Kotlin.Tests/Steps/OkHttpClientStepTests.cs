@@ -107,6 +107,8 @@ public class OkHttpClientStepTests
         clientFile.Content.Should().Contain("json.decodeFromString(User.serializer(), raw)");
     }
 
+    /// <summary>Keeps path input containing slashes inside a single OkHttp segment.</summary>
+    /// <returns>The generated path construction assertions.</returns>
     [Test]
     public async Task PathParametersAreInterpolatedAsStringTemplates()
     {
@@ -115,6 +117,8 @@ public class OkHttpClientStepTests
 
         var clientFile = ctx.GeneratedFiles.First(f =>
             f.RelativePath.Replace('\\', '/').Contains("/api/", StringComparison.Ordinal));
-        clientFile.Content.Should().Contain("urlBuilder.addPathSegments(\"users/${id}\")");
+        clientFile.Content.Should().Contain("urlBuilder.addPathSegment(\"users\")")
+            .And.Contain("urlBuilder.addPathSegment(\"${id}\")")
+            .And.NotContain("addPathSegments(");
     }
 }

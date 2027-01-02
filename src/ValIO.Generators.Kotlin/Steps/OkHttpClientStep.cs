@@ -1,6 +1,7 @@
 using ValIO.Core.Interfaces;
 using ValIO.Core.Plugins;
 using ValIO.Generators.Kotlin.Ast.Builders;
+using ValIO.Generators.Kotlin.Ast.Nodes;
 using ValIO.Generators.Kotlin.Ast.Renderers;
 using ValIO.Generators.Kotlin.Options;
 
@@ -52,6 +53,7 @@ public sealed class OkHttpClientStep : ICodeGenerationStep
     /// <param name="context">The request containing language options, shared indexes, and output files.</param>
     /// <param name="ct">The cancellation token supplied by the generation pipeline.</param>
     /// <returns>A completed task after the client source files have been added.</returns>
+    /// <exception cref="InvalidOperationException">The enabled diagnostics resource is missing from the package.</exception>
     public Task ExecuteAsync(GenerationContext context, CancellationToken ct = default)
     {
         var opts = context.PluginOptions as KotlinGenerationOptions ?? new KotlinGenerationOptions();
@@ -63,11 +65,18 @@ public sealed class OkHttpClientStep : ICodeGenerationStep
         var builder = new OkHttpClientAstBuilder(_namingConverter, _typeMapper);
         foreach (var client in context.IrDocument.Clients)
         {
-            var file = builder.BuildFile(client, apiPackage, modelsPackage, knownNames);
+            var file = builder.BuildFile(client, apiPackage, modelsPackage, knownNames, opts.TransportDiagnostics);
             var content = _renderer.Render(file);
             var className = ToClassName(client.Name);
             var relativePath = $"{apiDir}/{className}.kt";
             context.GeneratedFiles.Add(new GeneratedFile(relativePath, content));
+        }
+
+        if (opts.TransportDiagnostics)
+        {
+            var header = _renderer.Render(new KotlinFileNode(apiPackage));
+            context.GeneratedFiles.Add(new GeneratedFile($"{apiDir}/ValioCallDiagnostic.kt",
+                header + SourceResource.Read(typeof(OkHttpClientStep).Assembly, "ValIO.Kotlin.ValioCallDiagnostic.kt")));
         }
 
         return Task.CompletedTask;

@@ -1,5 +1,5 @@
 using System.Collections.Immutable;
-using System.Text;
+using ValIO.Core.Ast.Builders;
 using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
@@ -36,9 +36,18 @@ public sealed class OkHttpClientAstBuilder
     /// <param name="client">The operation group.</param>
     /// <param name="rootPackage">The root Java package.</param>
     /// <returns>The generated source AST.</returns>
-    public JavaSourceFileNode BuildSourceFile(IrClient client, string rootPackage)
+    public JavaSourceFileNode BuildSourceFile(IrClient client, string rootPackage) =>
+        BuildSourceFile(client, rootPackage, transportDiagnostics: false);
+
+    /// <summary>Builds the client and optionally wires the observer into each native call.</summary>
+    /// <param name="client">The operation group.</param>
+    /// <param name="rootPackage">The root Java package.</param>
+    /// <param name="transportDiagnostics">Whether to generate the diagnostic constructor and per-call state.</param>
+    /// <returns>The generated source AST.</returns>
+    /// <exception cref="NotSupportedException">A Java response type has no Jackson type descriptor.</exception>
+    public JavaSourceFileNode BuildSourceFile(IrClient client, string rootPackage, bool transportDiagnostics)
     {
-        var pkg = NormalizePackage($"{rootPackage}.api");
+        var pkg = ApiPackage(rootPackage);
         var className = BuildClassName(client.Name);
 
         var importTargets = new SortedSet<string>(StringComparer.Ordinal)
@@ -81,6 +90,23 @@ public sealed class OkHttpClientAstBuilder
             new ExpressionStatementNode(AssignThis("baseUrl", "baseUrl")),
             new ExpressionStatementNode(AssignThis("mapper",  "mapper")),
         ]);
+        var fields = new List<PropertyDeclarationNode> { clientField, baseUrlField, mapperField };
+        var methods = new List<DeclarationNode>();
+        if (transportDiagnostics)
+        {
+            var observer = new IdentifierNode("onValioDiagnostic");
+            var observerType = new GenericTypeNode(new IdentifierNode("Consumer"),
+                [new SimpleTypeNode(new IdentifierNode("ValioCallDiagnostic"))]);
+            fields.Add(new PropertyDeclarationNode(observer, observerType, isReadOnly: true));
+            methods.Add(new MethodDeclarationNode(
+                name: new IdentifierNode(className),
+                parameters: [.. ctorParams, new ParameterDeclarationNode(observer, observerType)],
+                body: new BlockNode([.. ctorBody.Statements, new ExpressionStatementNode(AssignThis(observer.Name, observer.Name))]),
+                documentation: new CommentNode("The optional observer receives immutable metadata for each operation.", CommentKind.MultiLine)));
+            ctorBody = new BlockNode([new ExpressionStatementNode(new CallExpressionNode(
+                new IdentifierExpressionNode(new IdentifierNode("this")),
+                [.. ctorParams.Select(p => new IdentifierExpressionNode(p.Name)), new LiteralExpressionNode(null, LiteralKind.Null)]))]);
+        }
         var ctor = new MethodDeclarationNode(
             name: new IdentifierNode(className),
             returnType: null,
@@ -88,17 +114,16 @@ public sealed class OkHttpClientAstBuilder
             body: ctorBody,
             accessModifier: AccessModifier.Public);
 
-        var methods = new List<DeclarationNode>();
         foreach (var op in client.Operations)
         {
-            methods.Add(BuildOperationMethod(op, importTargets, modelsPackage));
-            methods.Add(BuildOperationMethod(op, importTargets, modelsPackage, exposeCall: true));
+            methods.Add(BuildOperationMethod(op, importTargets, modelsPackage, transportDiagnostics));
+            methods.Add(BuildOperationMethod(op, importTargets, modelsPackage, transportDiagnostics, exposeCall: true));
         }
 
         var cls = new JavaClassDeclarationNode(
             name: new IdentifierNode(className),
             isFinal: true,
-            fields: new[] { clientField, baseUrlField, mapperField },
+            fields: fields,
             constructor: ctor,
             members: methods);
 
@@ -116,9 +141,12 @@ public sealed class OkHttpClientAstBuilder
     /// <param name="op">The source operation.</param>
     /// <param name="importTargets">The imports accumulated for this source file.</param>
     /// <param name="modelsPackage">The generated declaration package.</param>
+    /// <param name="transportDiagnostics">Whether to observe the request, response and failure phases.</param>
     /// <param name="exposeCall">Whether a callback exposes the native Call before transport execution for cancellation.</param>
     /// <returns>The generated method declaration.</returns>
-    private MethodDeclarationNode BuildOperationMethod(IrOperation op, ISet<string> importTargets, string modelsPackage, bool exposeCall = false)
+    /// <exception cref="NotSupportedException">A Java response type has no Jackson type descriptor.</exception>
+    private MethodDeclarationNode BuildOperationMethod(IrOperation op, ISet<string> importTargets, string modelsPackage,
+        bool transportDiagnostics, bool exposeCall = false)
     {
         var methodName = _namingConverter.ToCamelCase(op.MethodName);
 
@@ -130,8 +158,17 @@ public sealed class OkHttpClientAstBuilder
             {
                 var parameter = BuildParam(source, importTargets, modelsPackage);
                 parameters.Add(parameter);
-                if (source.IsRequired && parameter.Type is not SimpleTypeNode { IsPrimitive: true } && !AllowsNull(source.Type))
+                if (source.IsRequired && parameter.Type is not SimpleTypeNode { IsPrimitive: true } &&
+                    (location == "path" || !AllowsNull(source.Type)))
                     statements.Add(RejectNull(parameter.Name.Name, $"{methodName}: Required {location} parameter '{source.OriginalName}' is null."));
+                if (location == "path" && Unwrap(source.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String } &&
+                    op.Path.Split('/').Contains("{" + source.OriginalName + "}", StringComparer.Ordinal))
+                {
+                    var value = Id(parameter.Name.Name);
+                    statements.Add(new IfStatementNode(new BinaryExpressionNode(Call(Text("."), "equals", value),
+                        BinaryOperator.LogicalOr, Call(Text(".."), "equals", value)),
+                        Failure("IllegalArgumentException", $"{methodName}: Invalid path segment.")));
+                }
             }
         }
         if (op.RequestBody != null)
@@ -147,18 +184,20 @@ public sealed class OkHttpClientAstBuilder
                 statements.Add(RejectNull("body", $"{methodName}: Required request body is null."));
         }
 
-        var returnType = ResolveReturnType(op, importTargets, modelsPackage, out var returnTypeToken, out var nullableResponse);
+        var returnType = ResolveReturnType(op, importTargets, modelsPackage, out var returnTypeToken, out var nullableResponse,
+            out var nativeReader);
         if (exposeCall)
             parameters.Add(new ParameterDeclarationNode(new IdentifierNode("callReady"),
                 new GenericTypeNode(new IdentifierNode("Consumer"), [new SimpleTypeNode(new IdentifierNode("Call"))])));
 
+        if (transportDiagnostics) statements.Add(Diagnostic("serializing"));
         var urlInit = BuildUrlExpression(op, statements);
         statements.Add(new VariableDeclarationStatementNode(
             name: new IdentifierNode("url"),
             type: new SimpleTypeNode(new IdentifierNode("HttpUrl")),
             initializer: urlInit));
 
-        var requestInit = BuildRequestExpression(op, statements);
+        var requestInit = BuildRequestExpression(op, statements, transportDiagnostics);
         statements.Add(new VariableDeclarationStatementNode(
             name: new IdentifierNode("request"),
             type: new SimpleTypeNode(new IdentifierNode("Request")),
@@ -174,12 +213,17 @@ public sealed class OkHttpClientAstBuilder
                     arguments: new ExpressionNode[] { new IdentifierExpressionNode(new IdentifierNode("request")) }),
                 member: new IdentifierNode("execute")),
             arguments: ImmutableList<ExpressionNode>.Empty);
-        if (exposeCall)
+        if (transportDiagnostics) statements.Add(Diagnostic("transport", "request"));
+        if (exposeCall || transportDiagnostics)
         {
             statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("call"),
                 new SimpleTypeNode(new IdentifierNode("Call")),
                 new CallExpressionNode(new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("client")), new IdentifierNode("newCall")),
                     [new IdentifierExpressionNode(new IdentifierNode("request"))])));
+            if (transportDiagnostics) statements.Add(Diagnostic("track", "call"));
+        }
+        if (exposeCall)
+        {
             statements.Add(new IfStatementNode(new BinaryExpressionNode(new IdentifierExpressionNode(new IdentifierNode("callReady")),
                 BinaryOperator.NotEqual, new LiteralExpressionNode(null, LiteralKind.Null)), new BlockNode([
                     new ExpressionStatementNode(new CallExpressionNode(new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("callReady")), new IdentifierNode("accept")),
@@ -191,7 +235,8 @@ public sealed class OkHttpClientAstBuilder
                         [new LiteralExpressionNode("Canceled", LiteralKind.String)], isNewExpression: true)),
                 ])));
         }
-        var responseResource = exposeCall ? "Response response = call.execute()" : $"Response response = {ExpressionToString(responseInitExpr)}";
+        if (transportDiagnostics) statements.Add(Diagnostic("sent"));
+        var responseResource = exposeCall || transportDiagnostics ? "Response response = call.execute()" : $"Response response = {ExpressionToString(responseInitExpr)}";
 
         var status = new CallExpressionNode(new MemberAccessExpressionNode(
             new IdentifierExpressionNode(new IdentifierNode("response")), new IdentifierNode("isSuccessful")));
@@ -205,17 +250,32 @@ public sealed class OkHttpClientAstBuilder
                         isNewExpression: true)),
                 ])),
         };
-        if (returnTypeToken != null)
+        if (transportDiagnostics) tryStatements.Insert(0, Diagnostic("received", "response"));
+        if (returnTypeToken != null || nativeReader != null)
         {
+            foreach (var reply in op.Responses.Where(r => r.Type is null || r.StatusCode is "204" or "205"))
+            {
+                if (!int.TryParse(reply.StatusCode, out var code) || code is < 200 or >= 300) continue;
+                tryStatements.Add(new IfStatementNode(new BinaryExpressionNode(Call(Id("response"), "code"),
+                    BinaryOperator.Equal, new LiteralExpressionNode(code, LiteralKind.Number)),
+                    new BlockNode([new ReturnStatementNode(new LiteralExpressionNode(null, LiteralKind.Null))])));
+            }
             var responseBody = new CallExpressionNode(new MemberAccessExpressionNode(
                 new IdentifierExpressionNode(new IdentifierNode("response")), new IdentifierNode("body")));
             tryStatements.Add(new IfStatementNode(new BinaryExpressionNode(responseBody,
                 BinaryOperator.Equal, new LiteralExpressionNode(null, LiteralKind.Null)),
-                Failure("IOException", $"{methodName}: Missing response body.")));
+                Failure("IOException", $"{methodName}: Missing response body.", transportDiagnostics ? Diagnostic("invalidResponse") : null)));
+            if (nativeReader != null)
+                tryStatements.Add(new ReturnStatementNode(Call(responseBody, nativeReader)));
+        }
+        if (returnTypeToken != null)
+        {
+            var responseBody = Call(Id("response"), "body");
             var source = new CallExpressionNode(new MemberAccessExpressionNode(responseBody, new IdentifierNode("source")));
             tryStatements.Add(new IfStatementNode(
                 new CallExpressionNode(new MemberAccessExpressionNode(source, new IdentifierNode("exhausted"))),
-                Failure("IOException", $"{methodName}: Empty JSON response body.")));
+                Failure("IOException", $"{methodName}: Empty JSON response body.", transportDiagnostics ? Diagnostic("invalidJson") : null)));
+            if (transportDiagnostics) tryStatements.Add(Diagnostic("processing"));
             var readValueCall = new CallExpressionNode(
                 target: new MemberAccessExpressionNode(
                     @object: new IdentifierExpressionNode(new IdentifierNode("mapper")),
@@ -232,11 +292,13 @@ public sealed class OkHttpClientAstBuilder
             };
             if (!nullableResponse)
                 decode.Add(new IfStatementNode(new BinaryExpressionNode(decoded, BinaryOperator.Equal, new LiteralExpressionNode(null, LiteralKind.Null)),
-                    Failure("IOException", $"{methodName}: JSON response body is null.")));
+                    Failure("IOException", $"{methodName}: JSON response body is null.", transportDiagnostics ? Diagnostic("invalidResponse") : null)));
             decode.Add(new ReturnStatementNode(decoded));
             // Jackson exceptions may quote the offending input. Translate only decoding failures.
             tryStatements.Add(new TryCatchStatementNode(new BlockNode(decode), [
-                new CatchClauseNode(Failure("IOException", $"{methodName}: Invalid JSON response body."),
+                new CatchClauseNode(transportDiagnostics
+                        ? new BlockNode([Diagnostic("decodingFailed", "_invalidJson"), new ThrowStatementNode(Id("_invalidJson"))])
+                        : Failure("IOException", $"{methodName}: Invalid JSON response body."),
                     new SimpleTypeNode(new IdentifierNode("com.fasterxml.jackson.core.JsonProcessingException")), new IdentifierNode("_invalidJson"))
             ]));
         }
@@ -253,7 +315,7 @@ public sealed class OkHttpClientAstBuilder
             metadata: tryMetadata);
         statements.Add(tryCatch);
 
-        var body = new BlockNode(statements);
+        var body = transportDiagnostics ? ObserveOperation(op, statements) : new BlockNode(statements);
 
         var docLines = new List<string>();
         if (!string.IsNullOrWhiteSpace(op.Summary))
@@ -282,6 +344,39 @@ public sealed class OkHttpClientAstBuilder
             metadata: methodMetadata);
     }
 
+    /// <summary>Wraps the entire operation so early guards and late streaming failures preserve the original exception.</summary>
+    /// <param name="operation">The contract from which to take the operation ID, verb and route template.</param>
+    /// <param name="statements">The operation's existing validation, serialization and OkHttp statements.</param>
+    /// <returns>The per-call state declaration and instrumented operation.</returns>
+    private static BlockNode ObserveOperation(IrOperation operation, IReadOnlyList<StatementNode> statements)
+    {
+        var attempt = new IdentifierNode("ValioCallDiagnostic.Attempt");
+        var failure = new IdentifierNode("_valioFailure");
+        var path = operation.Path.Split(['?', '#'], 2)[0];
+        return new BlockNode([
+            new VariableDeclarationStatementNode(new IdentifierNode("_valio"), new SimpleTypeNode(attempt),
+                new CallExpressionNode(new IdentifierExpressionNode(attempt), [
+                    new LiteralExpressionNode(operation.OriginalMethodName, LiteralKind.String),
+                    new LiteralExpressionNode(operation.HttpMethod.ToUpperInvariant(), LiteralKind.String),
+                    new LiteralExpressionNode(path, LiteralKind.String),
+                    BuildThis("onValioDiagnostic")
+                ], isNewExpression: true)),
+            new TryCatchStatementNode(new BlockNode(statements), [
+                new CatchClauseNode(new BlockNode([new ThrowStatementNode(Call(Id("_valio"), "failed",
+                    new IdentifierExpressionNode(failure)))]), new SimpleTypeNode(new IdentifierNode("Exception")), failure)
+            ])
+        ]);
+    }
+
+    /// <summary>Invokes a phase transition on the current operation's private diagnostic state.</summary>
+    /// <param name="member">The runtime method for the current phase.</param>
+    /// <param name="argument">The local variable passed to the runtime, if needed.</param>
+    /// <returns>A structured Java call statement.</returns>
+    private static ExpressionStatementNode Diagnostic(string member, string? argument = null) =>
+        new(new CallExpressionNode(new MemberAccessExpressionNode(
+            new IdentifierExpressionNode(new IdentifierNode("_valio")), new IdentifierNode(member)),
+            argument is null ? [] : [new IdentifierExpressionNode(new IdentifierNode(argument))]));
+
     /// <summary>Recognizes contracts that explicitly permit null even when supplied as required arguments.</summary>
     /// <param name="type">The operation parameter or request schema.</param>
     /// <returns>True when a null reference can represent this schema.</returns>
@@ -303,11 +398,14 @@ public sealed class OkHttpClientAstBuilder
     /// <summary>Constructs an exception using only a contract-derived diagnostic.</summary>
     /// <param name="type">The Java exception type.</param>
     /// <param name="message">The static diagnostic associated with this operation.</param>
+    /// <param name="phase">An optional transition before throwing a sanitized exception.</param>
     /// <returns>A block that throws without attaching the rejected value or parser exception.</returns>
-    private static BlockNode Failure(string type, string message) => new([
-        new ThrowStatementNode(new CallExpressionNode(new IdentifierExpressionNode(new IdentifierNode(type)),
-            [new LiteralExpressionNode(message, LiteralKind.String)], isNewExpression: true))
-    ]);
+    private static BlockNode Failure(string type, string message, StatementNode? phase = null)
+    {
+        var failure = new ThrowStatementNode(new CallExpressionNode(new IdentifierExpressionNode(new IdentifierNode(type)),
+            [new LiteralExpressionNode(message, LiteralKind.String)], isNewExpression: true));
+        return new BlockNode(phase is null ? [failure] : [phase, failure]);
+    }
 
     /// <summary>Builds a Java method parameter and its recursive declaration imports.</summary>
     /// <param name="p">The source parameter.</param>
@@ -319,8 +417,7 @@ public sealed class OkHttpClientAstBuilder
         var typeNode = _typeMapper.MapType(p.Type, preferUnboxed: p.IsRequired);
         foreach (var im in _typeMapper.CollectImports(p.Type)) importTargets.Add(im);
         CollectModelImports(p.Type, importTargets, modelsPackage);
-        var name = _namingConverter.ToCamelCase(p.Name);
-        if (JavaReservedWords.Reserved.Contains(name)) name += "_";
+        var name = ParameterName(p.Name);
         return new ParameterDeclarationNode(
             name: new IdentifierNode(name),
             type: typeNode,
@@ -333,15 +430,16 @@ public sealed class OkHttpClientAstBuilder
     /// <param name="modelsPackage">The generated declaration package.</param>
     /// <param name="returnClassToken">The Jackson class or JavaType expression used for deserialization.</param>
     /// <param name="nullableResponse">Whether the selected schema accepts a JSON null document.</param>
+    /// <param name="nativeReader">The OkHttp body reader for a raw byte stream or plain string, otherwise null.</param>
     /// <returns>The Java payload type or void.</returns>
     private TypeNode? ResolveReturnType(IrOperation op, ISet<string> importTargets, string modelsPackage,
-        out ExpressionNode? returnClassToken, out bool nullableResponse)
+        out ExpressionNode? returnClassToken, out bool nullableResponse, out string? nativeReader)
     {
         returnClassToken = null;
         nullableResponse = false;
-        // Pick the first 2xx success response with a payload; else void.
-        var success = op.Responses.FirstOrDefault(r =>
-            (int.TryParse(r.StatusCode, out var code) && code >= 200 && code < 300 || r.StatusCode == "2XX") && r.Type != null);
+        nativeReader = null;
+        var success = op.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase) ? null :
+            op.Responses.FirstOrDefault(r => r.StatusCode.StartsWith('2') && r.StatusCode is not ("204" or "205") && r.Type != null);
         if (success?.Type == null)
         {
             return new SimpleTypeNode(new IdentifierNode("void"), isPrimitive: true);
@@ -352,6 +450,21 @@ public sealed class OkHttpClientAstBuilder
         foreach (var im in _typeMapper.CollectImports(success.Type)) importTargets.Add(im);
 
         CollectModelImports(success.Type, importTargets, modelsPackage);
+        var media = success.ContentTypes.FirstOrDefault()?.Split(';', 2)[0].Trim();
+        if (Unwrap(success.Type) is IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String } &&
+            media?.StartsWith("text/", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            nativeReader = "string";
+            return typeNode;
+        }
+        if (typeNode is ArrayTypeNode)
+        {
+            if (media?.Equals("application/json", StringComparison.OrdinalIgnoreCase) == true ||
+                media?.EndsWith("+json", StringComparison.OrdinalIgnoreCase) == true)
+                returnClassToken = Id("byte[].class");
+            else nativeReader = "bytes";
+            return typeNode;
+        }
         returnClassToken = typeNode is SimpleTypeNode simple
             ? new IdentifierExpressionNode(new IdentifierNode(simple.Name.Name + ".class"))
             : BuildJacksonType(typeNode);
@@ -439,31 +552,12 @@ public sealed class OkHttpClientAstBuilder
                 new SimpleTypeNode(new IdentifierNode("HttpUrl.Builder")), chain));
             chain = new IdentifierExpressionNode(new IdentifierNode("_urlBuilder"));
         }
-        foreach (var q in op.QueryParameters)
+        foreach (var query in op.QueryParameters)
         {
-            var paramName = _namingConverter.ToCamelCase(q.Name);
-            if (JavaReservedWords.Reserved.Contains(paramName)) paramName += "_";
-            var argument = new IdentifierExpressionNode(new IdentifierNode(paramName));
-            ExpressionNode valueExpr = argument;
-            // Coerce non-strings to String via String.valueOf(...)
-            if (!IsStringType(q.Type))
-            {
-                valueExpr = new CallExpressionNode(
-                    target: new MemberAccessExpressionNode(
-                        @object: new IdentifierExpressionNode(new IdentifierNode("String")),
-                        member: new IdentifierNode("valueOf")),
-                    arguments: new ExpressionNode[] { valueExpr });
-            }
-            var withQuery = new CallExpressionNode(
-                target: new MemberAccessExpressionNode(
-                    @object: chain,
-                    member: new IdentifierNode("addQueryParameter")),
-                arguments: new ExpressionNode[]
-                {
-                    new LiteralExpressionNode(q.OriginalName, LiteralKind.String),
-                    valueExpr,
-                });
-            statements.Add(WhenPresent(q, argument, new ExpressionStatementNode(withQuery)));
+            var value = Id(ParameterName(query.Name));
+            var write = WireParameter(query, value, query: true, text => new ExpressionStatementNode(
+                Call(chain, "addQueryParameter", Text(query.OriginalName), text)));
+            statements.AddRange(WhenPresent(query, value, write));
         }
 
         chain = new CallExpressionNode(
@@ -480,46 +574,8 @@ public sealed class OkHttpClientAstBuilder
     /// <returns>The Java path expression.</returns>
     private ExpressionNode BuildPathExpression(IrOperation op)
     {
-        // Build a Java string concatenation expression of literal segments and path params.
-        // Strip leading slash to play nice with addPathSegments.
-        var path = op.Path.TrimStart('/');
-        if (!path.Contains('{'))
-        {
-            return new LiteralExpressionNode(path, LiteralKind.String);
-        }
-
-        var parts = new List<ExpressionNode>();
-        var sb = new StringBuilder();
-        int i = 0;
-        while (i < path.Length)
-        {
-            if (path[i] == '{')
-            {
-                if (sb.Length > 0)
-                {
-                    parts.Add(new LiteralExpressionNode(sb.ToString(), LiteralKind.String));
-                    sb.Clear();
-                }
-                var end = path.IndexOf('}', i);
-                if (end < 0) { sb.Append(path[i++]); continue; }
-                var paramName = path.Substring(i + 1, end - i - 1);
-                var parameter = op.PathParameters.FirstOrDefault(candidate => candidate.OriginalName == paramName);
-                var sanitized = _namingConverter.ToCamelCase(parameter?.Name ?? paramName);
-                if (JavaReservedWords.Reserved.Contains(sanitized)) sanitized += "_";
-                // Wrap with String.valueOf(...) to support any param type.
-                parts.Add(new CallExpressionNode(
-                    target: new MemberAccessExpressionNode(
-                        @object: new IdentifierExpressionNode(new IdentifierNode("String")),
-                        member: new IdentifierNode("valueOf")),
-                    arguments: new ExpressionNode[] { new IdentifierExpressionNode(new IdentifierNode(sanitized)) }));
-                i = end + 1;
-            }
-            else
-            {
-                sb.Append(path[i++]);
-            }
-        }
-        if (sb.Length > 0) parts.Add(new LiteralExpressionNode(sb.ToString(), LiteralKind.String));
+        var parts = OpenApiPathExpressionBuilder.Build(op, parameter =>
+            Call(Id("String"), "valueOf", Id(ParameterName(parameter.Name)))).Parts.ToList();
 
         // Chain "+" left-to-right; ensure first part is a string literal.
         if (parts.Count == 0) return new LiteralExpressionNode(string.Empty, LiteralKind.String);
@@ -539,8 +595,9 @@ public sealed class OkHttpClientAstBuilder
     /// <summary>Builds a request with a real JSON body or an empty body required by the HTTP verb.</summary>
     /// <param name="op">The source operation.</param>
     /// <param name="statements">The operation body receiving separate header guards.</param>
+    /// <param name="transportDiagnostics">Whether to classify a rejected header as a validation error.</param>
     /// <returns>The built OkHttp request.</returns>
-    private ExpressionNode BuildRequestExpression(IrOperation op, List<StatementNode> statements)
+    private ExpressionNode BuildRequestExpression(IrOperation op, List<StatementNode> statements, bool transportDiagnostics)
     {
         // new Request.Builder().url(url).{method}(body|nothing).build()
         ExpressionNode chain = new CallExpressionNode(
@@ -554,69 +611,32 @@ public sealed class OkHttpClientAstBuilder
                 member: new IdentifierNode("url")),
             arguments: new ExpressionNode[] { new IdentifierExpressionNode(new IdentifierNode("url")) });
 
-        var method = op.HttpMethod.ToLowerInvariant();
-        switch (method)
+        var verb = op.HttpMethod.ToUpperInvariant();
+        ExpressionNode absent = verb is "POST" or "PUT" or "PATCH"
+            ? Call(Id("okhttp3.RequestBody"), "create", Text(""), new LiteralExpressionNode(null, LiteralKind.Null))
+            : new LiteralExpressionNode(null, LiteralKind.Null);
+        ExpressionNode payload = absent;
+        if (op.RequestBody is { } body)
         {
-            case "get":
-            case "delete":
-            case "head":
-                chain = new CallExpressionNode(
-                    target: new MemberAccessExpressionNode(
-                        @object: chain,
-                        member: new IdentifierNode(method)),
-                    arguments: ImmutableList<ExpressionNode>.Empty);
-                break;
-            default:
-                // For POST/PUT/PATCH: pass a RequestBody if provided, else use empty body.
-                if (op.RequestBody is not null)
-                {
-                    // The injected ObjectMapper serializes the actual request payload.
-                    chain = new CallExpressionNode(
-                        target: new MemberAccessExpressionNode(
-                            @object: chain,
-                            member: new IdentifierNode(method)),
-                        arguments: new ExpressionNode[]
-                        {
-                            new CallExpressionNode(
-                                target: new MemberAccessExpressionNode(
-                                    @object: new IdentifierExpressionNode(new IdentifierNode("okhttp3.RequestBody")),
-                                    member: new IdentifierNode("create")),
-                                arguments: new ExpressionNode[]
-                                {
-                                    new CallExpressionNode(
-                                        target: new MemberAccessExpressionNode(
-                                            @object: new IdentifierExpressionNode(new IdentifierNode("mapper")),
-                                            member: new IdentifierNode("writeValueAsBytes")),
-                                        arguments: new ExpressionNode[]
-                                        {
-                                            new IdentifierExpressionNode(new IdentifierNode("body")),
-                                        }),
-                                    new CallExpressionNode(new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("okhttp3.MediaType")), new IdentifierNode("get")),
-                                        [new LiteralExpressionNode("application/json", LiteralKind.String)]),
-                                }),
-                        });
-                }
-                else
-                {
-                    chain = new CallExpressionNode(
-                        target: new MemberAccessExpressionNode(
-                            @object: chain,
-                            member: new IdentifierNode(method)),
-                        arguments: new ExpressionNode[]
-                        {
-                            new CallExpressionNode(
-                                target: new MemberAccessExpressionNode(
-                                    @object: new IdentifierExpressionNode(new IdentifierNode("okhttp3.RequestBody")),
-                                    member: new IdentifierNode("create")),
-                                arguments: new ExpressionNode[]
-                                {
-                                    new LiteralExpressionNode(string.Empty, LiteralKind.String),
-                                    new LiteralExpressionNode(null, LiteralKind.Null),
-                                }),
-                        });
-                }
-                break;
+            var media = body.ContentType ?? "application/json";
+            var binary = !body.IsJson && Unwrap(body.Type) is IrPrimitiveType
+                { PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File };
+            ExpressionNode encoded = binary ? Id("body") :
+                media.StartsWith("text/", StringComparison.OrdinalIgnoreCase) ? Call(Id("String"), "valueOf", Id("body")) :
+                Call(Id("mapper"), "writeValueAsBytes", Id("body"));
+            payload = Call(Id("okhttp3.RequestBody"), "create", encoded, Call(Id("okhttp3.MediaType"), "get", Text(media)));
+            if (!body.IsRequired)
+                payload = new ConditionalExpressionNode(new BinaryExpressionNode(Id("body"), BinaryOperator.Equal,
+                    new LiteralExpressionNode(null, LiteralKind.Null)), absent, payload);
+            if (transportDiagnostics)
+            {
+                statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("_valioBody"),
+                    new SimpleTypeNode(new IdentifierNode("okhttp3.RequestBody")), payload));
+                payload = Id("_valioBody");
+            }
         }
+        if (transportDiagnostics) statements.Add(Diagnostic("invalidRequest"));
+        chain = Call(chain, "method", Text(verb), payload);
 
         if (op.HeaderParameters.Count > 0)
         {
@@ -626,19 +646,15 @@ public sealed class OkHttpClientAstBuilder
         }
         foreach (var header in op.HeaderParameters)
         {
-            var name = _namingConverter.ToCamelCase(header.Name);
-            if (JavaReservedWords.Reserved.Contains(name)) name += "_";
-            var value = new IdentifierExpressionNode(new IdentifierNode(name));
-            var withHeader = new CallExpressionNode(new MemberAccessExpressionNode(chain, new IdentifierNode("header")),
-                [new LiteralExpressionNode(header.OriginalName, LiteralKind.String),
-                    new CallExpressionNode(new MemberAccessExpressionNode(new IdentifierExpressionNode(new IdentifierNode("String")), new IdentifierNode("valueOf")), [value])]);
-            // OkHttp's invalid-header exception can include the full value.
-            var safeHeader = new TryCatchStatementNode(new BlockNode([new ExpressionStatementNode(withHeader)]), [
-                new CatchClauseNode(Failure("IllegalArgumentException",
-                    $"{_namingConverter.ToCamelCase(op.MethodName)}: Invalid header '{header.OriginalName}'."),
-                    new SimpleTypeNode(new IdentifierNode("IllegalArgumentException")), new IdentifierNode("_invalidHeader"))
+            var value = Id(ParameterName(header.Name));
+            var write = WireParameter(header, value, query: false, text => new ExpressionStatementNode(
+                Call(chain, "header", Text(header.OriginalName), text)));
+            // Native header errors can include the rejected value. Keep them only as the diagnostic cause.
+            var rejected = Failure("IllegalArgumentException", $"{_namingConverter.ToCamelCase(op.MethodName)}: Invalid header '{header.OriginalName}'.");
+            var safeHeader = new TryCatchStatementNode(new BlockNode(write), [
+                new CatchClauseNode(rejected, new SimpleTypeNode(new IdentifierNode("IllegalArgumentException")), new IdentifierNode("_invalidHeader"))
             ]);
-            statements.Add(WhenPresent(header, value, safeHeader));
+            statements.AddRange(WhenPresent(header, value, transportDiagnostics ? write : [safeHeader]));
         }
         chain = new CallExpressionNode(
             target: new MemberAccessExpressionNode(
@@ -652,23 +668,87 @@ public sealed class OkHttpClientAstBuilder
     /// <summary>Guards only one optional argument so each builder operation appears once.</summary>
     /// <param name="parameter">The source query or header parameter.</param>
     /// <param name="argument">The corresponding Java argument.</param>
-    /// <param name="statement">The action that writes this value to the builder.</param>
-    /// <returns>The action itself for required arguments or a standalone null check otherwise.</returns>
-    private static StatementNode WhenPresent(IrParameter parameter, ExpressionNode argument, StatementNode statement) =>
-        parameter.IsRequired ? statement : new IfStatementNode(
+    /// <param name="statements">The actions that write this value to the builder.</param>
+    /// <returns>The actions for required arguments or a standalone null check otherwise.</returns>
+    private static IReadOnlyList<StatementNode> WhenPresent(IrParameter parameter, ExpressionNode argument,
+        IReadOnlyList<StatementNode> statements) =>
+        parameter.IsRequired && !AllowsNull(parameter.Type) ? statements : [new IfStatementNode(
             new BinaryExpressionNode(argument, BinaryOperator.NotEqual, new LiteralExpressionNode(null, LiteralKind.Null)),
-            new BlockNode([statement]));
+            new BlockNode(statements))];
 
-    /// <summary>Determines whether a query value can be passed directly as a string.</summary>
-    /// <param name="t">The source query type.</param>
-    /// <returns>Whether the unwrapped value is a string.</returns>
-    private static bool IsStringType(IrType t) => t switch
+    /// <summary>Projects scalars, repeated query entries and delimited arrays without collection debug syntax.</summary>
+    /// <param name="parameter">The declared wire style and value type.</param>
+    /// <param name="value">The request argument.</param>
+    /// <param name="query">Whether form-style arrays may repeat their wire name.</param>
+    /// <param name="write">The builder action for one serialized field.</param>
+    /// <returns>The ordered statements, including any required loop.</returns>
+    private static IReadOnlyList<StatementNode> WireParameter(IrParameter parameter, IdentifierExpressionNode value, bool query,
+        Func<ExpressionNode, StatementNode> write)
     {
-        IrPrimitiveType p => p.PrimitiveKind == ValIO.Core.IR.Enums.IrPrimitiveKind.String,
-        IrNullableType n => IsStringType(n.InnerType),
-        IrOptionalType o => IsStringType(o.InnerType),
-        _ => false,
+        if (Unwrap(parameter.Type) is not IrArrayType)
+            return [write(Call(Id("String"), "valueOf", value))];
+
+        var item = Id("_valioItem");
+        var text = Call(Id("String"), "valueOf", item);
+        if (query && (parameter.Style is null or IrParameterStyle.Form) && parameter.Explode != false)
+            return [new ForEachStatementNode(item.Identifier, value, new BlockNode([write(text)]))];
+
+        var separator = parameter.Style switch
+        {
+            IrParameterStyle.PipeDelimited => "|", IrParameterStyle.SpaceDelimited => " ", _ => ",",
+        };
+        var joiner = Id("_valioValues_" + value.Identifier.Name);
+        return [
+            new VariableDeclarationStatementNode(joiner.Identifier, initializer:
+                new CallExpressionNode(Id("java.util.StringJoiner"), [Text(separator)], isNewExpression: true)),
+            new ForEachStatementNode(item.Identifier, value,
+                new BlockNode([new ExpressionStatementNode(Call(joiner, "add", text))])),
+            write(Call(joiner, "toString"))
+        ];
+    }
+
+    /// <summary>Returns the schema type beneath optional and nullable wrappers.</summary>
+    /// <param name="type">The declared value type.</param>
+    /// <returns>The unwrapped schema type.</returns>
+    private static IrType Unwrap(IrType type) => type switch
+    {
+        IrNullableType nullable => Unwrap(nullable.InnerType),
+        IrOptionalType optional => Unwrap(optional.InnerType),
+        _ => type,
     };
+
+    /// <summary>Builds a reference to a Java variable or type.</summary>
+    /// <param name="name">The Java identifier.</param>
+    /// <returns>The reference expression.</returns>
+    private static IdentifierExpressionNode Id(string name) => new(new IdentifierNode(name));
+
+    /// <summary>Preserves the original wire text for escaping by the renderer.</summary>
+    /// <param name="value">The contract literal.</param>
+    /// <returns>A Java string literal.</returns>
+    private static LiteralExpressionNode Text(string value) => new(value, LiteralKind.String);
+
+    /// <summary>Builds a structured Java call on a native transport or serializer.</summary>
+    /// <param name="receiver">The target instance or class.</param>
+    /// <param name="method">The declared member identifier.</param>
+    /// <param name="arguments">The positional arguments.</param>
+    /// <returns>The native call expression.</returns>
+    private static CallExpressionNode Call(ExpressionNode receiver, string method, params ExpressionNode[] arguments) =>
+        new(new MemberAccessExpressionNode(receiver, new IdentifierNode(method)), arguments);
+
+    /// <summary>Prevents wire arguments from shadowing transport variables or injected fields.</summary>
+    /// <param name="source">The unique IR argument name.</param>
+    /// <returns>The generated Java parameter name, independent of the wire name.</returns>
+    private string ParameterName(string source)
+    {
+        var name = _namingConverter.ToCamelCase(source);
+        return JavaReservedWords.Reserved.Contains(name) || name is "body" or "client" or "baseUrl" or "mapper" or
+            "call" or "callReady" or "response" or "url" or "request" ? name + "_" : name;
+    }
+
+    /// <summary>Resolves the shared package for generated clients and their optional observer.</summary>
+    /// <param name="rootPackage">The configured Java package.</param>
+    /// <returns>The normalized API package.</returns>
+    internal static string ApiPackage(string rootPackage) => NormalizePackage($"{rootPackage}.api");
 
     /// <summary>Normalizes a configured package into Java dotted notation.</summary>
     /// <param name="pkg">The configured package.</param>

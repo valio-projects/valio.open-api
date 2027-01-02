@@ -21,4 +21,8 @@
     <PackageReference Include="Microsoft.OpenApi" />
   </ItemGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="RuntimeSources/ValioCallDiagnostic.kt" LogicalName="ValIO.Kotlin.ValioCallDiagnostic.kt" />
+  </ItemGroup>
+
 </Project>

@@ -505,8 +505,11 @@ public sealed class KotlinAstRenderer : KotlinAstVisitorBase<string>, IKotlinAst
         return sb.ToString();
     }
 
+    /// <summary>Renders a Kotlin loop with its nested statements indented once.</summary>
+    /// <param name="node">The structured loop to emit.</param>
+    /// <returns>The loop declaration and body.</returns>
     public override string VisitForEachStatement(ForEachStatementNode node) =>
-        $"for ({node.Variable.Name} in {Visit(node.Collection)}) {{\n{Visit(node.Body)}\n}}";
+        $"for ({node.Variable.Name} in {Visit(node.Collection)}) {{\n{IndentLines(Visit(node.Body), 1)}\n}}";
 
     public override string VisitExpressionStatement(ExpressionStatementNode node) =>
         Visit(node.Expression);

@@ -341,6 +341,9 @@ public sealed class JavaAstRenderer : JavaAstVisitorBase<string>, IJavaAstRender
         return $"{typeStr} {node.Name.Name}";
     }
 
+    /// <summary>Writes fields, the primary constructor, optional constructor overloads and methods.</summary>
+    /// <param name="node">The class declaration with its ordered members.</param>
+    /// <returns>The Java class source.</returns>
     private string RenderClass(JavaClassDeclarationNode node)
     {
         var sb = new StringBuilder();
@@ -378,7 +381,9 @@ public sealed class JavaAstRenderer : JavaAstVisitorBase<string>, IJavaAstRender
         for (int i = 0; i < node.Members.Count; i++)
         {
             if (!prevWasBlank) sb.Append('\n');
-            sb.Append(RenderMember(node.Members[i], 1));
+            sb.Append(node.Members[i] is MethodDeclarationNode { ReturnType: null } ctor && ctor.Name.Name == node.Name.Name
+                ? RenderConstructor(node.Name.Name, ctor, 1)
+                : RenderMember(node.Members[i], 1));
             prevWasBlank = false;
         }
 

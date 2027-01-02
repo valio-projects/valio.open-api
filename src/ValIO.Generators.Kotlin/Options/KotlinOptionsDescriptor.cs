@@ -3,8 +3,10 @@ using ValIO.Core.Plugins;
 
 namespace ValIO.Generators.Kotlin.Options;
 
+/// <summary>Parses and describes the Kotlin generator's configuration.</summary>
 public sealed class KotlinOptionsDescriptor : IGeneratorOptionsDescriptor
 {
+    /// <summary>Provides the serialization choices advertised by the descriptor.</summary>
     private static readonly OptionChoice[] SerializationChoices =
     [
         new("kotlinx", "kotlinx.serialization", "kotlin.serialization.kotlinx.desc"),
@@ -12,6 +14,7 @@ public sealed class KotlinOptionsDescriptor : IGeneratorOptionsDescriptor
         new("gson",    "Gson",                   "kotlin.serialization.gson.desc"),
     ];
 
+    /// <inheritdoc/>
     public object? ParseOptions(Dictionary<string, JsonElement> rawOptions, out IReadOnlyList<string> errors)
     {
         var errorList = new List<string>();
@@ -38,10 +41,18 @@ public sealed class KotlinOptionsDescriptor : IGeneratorOptionsDescriptor
             else errorList.Add("generateBuildFiles must be boolean");
         }
 
+        if (rawOptions.TryGetValue("transportDiagnostics", out var diagnostics))
+        {
+            if (diagnostics.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                opts.TransportDiagnostics = diagnostics.GetBoolean();
+            else errorList.Add("transportDiagnostics must be boolean");
+        }
+
         errors = errorList.AsReadOnly();
         return opts;
     }
 
+    /// <inheritdoc/>
     public IReadOnlyList<string> ValidateOptions(object options)
     {
         if (options is not KotlinGenerationOptions opts)
@@ -58,6 +69,7 @@ public sealed class KotlinOptionsDescriptor : IGeneratorOptionsDescriptor
         return errors.AsReadOnly();
     }
 
+    /// <inheritdoc/>
     public IReadOnlyList<OptionDescription> GetOptionDescriptions() =>
     [
         new(
@@ -87,8 +99,21 @@ public sealed class KotlinOptionsDescriptor : IGeneratorOptionsDescriptor
             Kind:           OptionKind.Bool,
             DescriptionKey: "kotlin.buildFiles.desc",
             Group:          "Project"),
+
+        new(
+            Name:           "transportDiagnostics",
+            Description:    "Generate typed OkHttp failures retaining their native cause and an optional observer for safe metadata.",
+            DefaultValue:   "false",
+            IsRequired:     false,
+            Kind:           OptionKind.Bool,
+            DescriptionKey: "kotlin.transportDiagnostics.desc",
+            Group:          "Clients"),
     ];
 
+    /// <summary>Resolves a serializer name and records invalid values.</summary>
+    /// <param name="value">The configured serializer.</param>
+    /// <param name="errors">The errors associated with the option.</param>
+    /// <returns>The canonical name, or null when the input is invalid.</returns>
     private static string? NormalizeSerialization(string? value, List<string> errors)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -106,6 +131,10 @@ public sealed class KotlinOptionsDescriptor : IGeneratorOptionsDescriptor
         };
     }
 
+    /// <summary>Records a parser error while returning an absent result.</summary>
+    /// <param name="errors">The configuration errors.</param>
+    /// <param name="message">The error to record.</param>
+    /// <returns>Null for the invalid option.</returns>
     private static string? AddError(List<string> errors, string message)
     {
         errors.Add(message);

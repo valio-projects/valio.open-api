@@ -19,4 +19,8 @@ public sealed class JavaGenerationOptions
     /// If true, emit <c>build.gradle.kts</c> and <c>gradle.properties</c> with required dependencies.
     /// </summary>
     public bool GenerateBuildFiles { get; set; } = false;
+
+    /// <summary>Enables the optional observer and typed exceptions with native causes in generated OkHttp clients.</summary>
+    /// <value>True to generate diagnostic events and their runtime support. Defaults to false.</value>
+    public bool TransportDiagnostics { get; set; }
 }
