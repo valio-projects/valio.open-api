@@ -264,7 +264,7 @@ public class IrBuilder
         var wrapped = resolvedSchema.AllOf is [var member] && properties.Count == 0 &&
             resolvedSchema.OneOf is not { Count: > 0 } && resolvedSchema.AnyOf is not { Count: > 0 } &&
             IsValueSchema(ResolveValueShape(member));
-        var composition = wrapped ? null : ExtractComposition(schema, document, propertyContext);
+        var composition = wrapped ? null : ExtractComposition(name, schema, document, propertyContext);
         var valueType = properties.Count == 0 && composition is null && resolvedSchema.Enum is not { Count: > 0 }
             && (wrapped || IsValueSchema(resolvedSchema))
             ? BuildType(resolvedSchema, document, propertyContext ?? new PropertyContext
@@ -310,7 +310,9 @@ public class IrBuilder
     /// <returns>True for primitive, array and pure dictionary declarations.</returns>
     private static bool IsValueSchema(IOpenApiSchema schema)
     {
-        if (schema.Properties is { Count: > 0 })
+        // A remaining allOf after ResolveValueShape is a cycle or an object/union boundary.
+        // In OpenAPI 3.0 a nullable wrapper alone can leave just the null bit in Type.
+        if (schema.Properties is { Count: > 0 } || schema.AllOf is { Count: > 0 })
             return false;
         var underlying = schema.Type & ~JsonSchemaType.Null;
         return underlying switch
@@ -709,11 +711,12 @@ public class IrBuilder
     /// <summary>
     /// Extracts model composition without duplicating inline-owned properties or discarding nested alternatives.
     /// </summary>
+    /// <param name="modelName">The declaring IR name used to remove only redundant direct self intersections.</param>
     /// <param name="schema">The schema declaring the model composition.</param>
     /// <param name="document">The document containing referenced declarations.</param>
     /// <param name="propertyContext">Optional inline model naming information.</param>
     /// <returns>The model composition, or null when all members are represented by owned properties.</returns>
-    private IrComposition? ExtractComposition(IOpenApiSchema schema, OpenApiDocument document, PropertyContext? propertyContext = null)
+    private IrComposition? ExtractComposition(string modelName, IOpenApiSchema schema, OpenApiDocument document, PropertyContext? propertyContext = null)
     {
         if (schema.AllOf?.Count > 0)
         {
@@ -727,6 +730,10 @@ public class IrBuilder
                     continue;
 
                 var type = BuildType(member, document, propertyContext);
+                // A direct allOf self-reference cannot be an inheritance edge. Do not remove
+                // recursive properties or array items, which describe actual nested values.
+                if (type is IrModelReference reference && reference.ModelName == modelName)
+                    continue;
                 if (!compositionTypes.Any(existing => IrTypeComparer.AreSemanticallyEqual(existing, type, ignorePresence: false)))
                     compositionTypes.Add(type);
             }

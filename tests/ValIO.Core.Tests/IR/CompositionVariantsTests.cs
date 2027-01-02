@@ -65,9 +65,48 @@ public class CompositionVariantsTests
     [Test]
     public async Task SelfWrappingAllOf_DoesNotStackOverflow()
     {
-        var action = async () => await BuildFixtureAsync("self-wrapping-allOf");
-        var ir = await action.Should().NotThrowAsync();
-        ir.Subject.Models.Select(model => model.Name).Should().Contain("Node");
+        var ir = await BuildFixtureAsync("self-wrapping-allOf");
+
+        var node = ir.Models.Should().ContainSingle().Which;
+        node.Name.Should().Be("Node");
+        node.Composition.Should().BeNull();
+        node.ScalarType.Should().BeNull();
+        ir.TypeDependencies.Dependencies["Node"].Should().BeEmpty();
+    }
+
+    /// <summary>Keeps real inherited fields and recursive children when a declaration also names itself as a base.</summary>
+    /// <returns>The asynchronous IR assertion operation.</returns>
+    [Test]
+    public async Task SelfWrappingAllOf_KeepsOtherBasesAndRecursiveProperties()
+    {
+        const string input = """
+            {
+              "openapi":"3.0.3", "info":{"title":"Recursive object","version":"1"}, "paths":{},
+              "components":{"schemas":{
+                "Base":{"type":"object","properties":{"label":{"type":"string"}}},
+                "Node":{"allOf":[
+                  {"$ref":"#/components/schemas/Node"},
+                  {"$ref":"#/components/schemas/Base"},
+                  {"type":"object","required":["children"],"properties":{
+                    "children":{"type":"array","items":{"$ref":"#/components/schemas/Node"}}
+                  }}
+                ]}
+              }}
+            }
+            """;
+
+        var ir = await IrTestHarness.BuildIrAsync(input);
+
+        var node = ir.Models.Single(item => item.Name == "Node");
+        node.ScalarType.Should().BeNull();
+        node.Composition!.Kind.Should().Be(IrCompositionKind.AllOf);
+        node.Composition.Types.Should().ContainSingle().Which.Should().BeOfType<IrModelReference>()
+            .Which.ModelName.Should().Be("Base");
+        var children = node.Properties.Should().ContainSingle().Which;
+        children.OriginalName.Should().Be("children");
+        children.IsRequired.Should().BeTrue();
+        children.Type.Should().BeOfType<IrArrayType>().Which.ElementType.Should()
+            .BeOfType<IrModelReference>().Which.ModelName.Should().Be("Node");
     }
 
     /// <summary>Normalizes a one-reference allOf in response content to the referenced result model.</summary>
