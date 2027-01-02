@@ -166,13 +166,18 @@ public sealed class PipelineTests
         RunProjectAsync(RequireGodot(), "outgoing_test.gd", "VALIO_OUTGOING_OK", [("outgoing", "GDScript/outgoing.json")]);
 
     /// <summary>Exercises the generated operation contracts through HTTPRequest against an ephemeral loopback server.</summary>
-    /// <remarks>Kestrel parses form fields and file parts independently of ValIO's serializers.</remarks>
+    /// <remarks>
+    /// Kestrel exposes the raw escaped target before routing decodes it and parses form fields and file parts
+    /// independently of ValIO's serializers. The client also checks explicit and wildcard bodyless responses.
+    /// </remarks>
+    /// <param name="diagnostics">Whether the same wire assertions run with transport diagnostics enabled.</param>
     /// <returns>A task that completes after validating the received HTTP requests and Godot response objects.</returns>
     /// <exception cref="IgnoreException">No Godot executable is configured or available on PATH.</exception>
     /// <exception cref="IOException">The server cannot bind or a project resource cannot be copied.</exception>
-    [Test]
+    [TestCase(false)]
+    [TestCase(true)]
     [Category("NativeIntegration")]
-    public async Task TypedOperationsSendJsonAndFormsOverLoopback()
+    public async Task TypedOperationsSendJsonAndFormsOverLoopback(bool diagnostics)
     {
         var godot = RequireGodot();
         var builder = WebApplication.CreateSlimBuilder();
@@ -185,7 +190,19 @@ public sealed class PipelineTests
         JsonNode? item = null;
         IFormCollection? encoded = null, multipart = null;
         var uploads = 0;
+        var segmentTargets = new List<string>();
+        var bodylessCalls = 0;
         using var upload = new MemoryStream();
+        app.MapPost("/v1/segments/{owner}/{keys}/by-{repeated}", (HttpContext context) =>
+        {
+            segmentTargets.Add(context.Features.Get<IHttpRequestFeature>()!.RawTarget);
+            return Results.StatusCode(StatusCodes.Status201Created);
+        });
+        app.MapGet("/v1/bodyless", (HttpResponse response) =>
+        {
+            response.Headers["x-RECEIPT"] = "received";
+            return Results.StatusCode(++bodylessCalls == 1 ? StatusCodes.Status204NoContent : StatusCodes.Status205ResetContent);
+        });
         app.MapPost("/v1/items/{id}", async (HttpContext context) =>
         {
             var request = context.Request;
@@ -223,11 +240,16 @@ public sealed class PipelineTests
         });
 
         await app.StartAsync();
-        await RunProjectAsync(godot, "loopback_test.gd", "VALIO_LOOPBACK_OK", [("client", LoopbackContract)], app.Urls.Single());
+        await RunProjectAsync(godot, "loopback_test.gd", "VALIO_LOOPBACK_OK", [("client", LoopbackContract)], app.Urls.Single(),
+            options: new GDScriptGenerationOptions { TransportDiagnostics = diagnostics });
         await app.StopAsync();
 
         omitted.Should().BeTrue("the first valid request leaves the optional boolean and integer unset");
-        target.Should().Be("/v1/items/a%2Fb%20%2B%3F?search.term=blue%20%26%20green&notify=false");
+        target.Should().Be("/v1/items/a%2Fb%20%2B%3F%23%25?search.term=blue%20%26%20green&notify=false");
+        const string keys = "a%2Fb%3F%23%25,x%2Cy,%252F,%E5%8C%97";
+        const string owner = "u%2F%7Bkeys%7D%3F%23%25";
+        segmentTargets.Should().Equal($"/v1/segments/{owner}/{keys}/by-{owner}", $"/v1/segments/v%2B1/{keys}/by-v%2B1");
+        bodylessCalls.Should().Be(2);
         client.Should().Be("editor-42");
         retry.Should().Be("0");
         media.Should().Be("application/json");

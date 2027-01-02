@@ -121,7 +121,7 @@ func _run() -> void:
 	diagnostics[0].phase_timings.clear()
 	_check(result.response.phase_timings.size() == http_phases.size(), "diagnostic timings are detached")
 	_check(result.validation.ok and result.validation.issues.is_empty(), "fresh validation per response")
-	request.path.item_id = "a/b +?"
+	request.path.item_id = "a/b +?#%"
 	request.query.notify = false
 	request.headers.x_retry_attempt = 0
 	result = await api.change_item_request(request)
@@ -193,10 +193,43 @@ func _run() -> void:
 	upload.body.file = PackedByteArray([0, 255, 13, 10, 128, 0])
 	sent = await api.upload_item_request(upload)
 	_check(sent.ok and sent.status == 204 and not sent.has_data, "multipart upload: " + sent.error)
+	await _path_and_bodyless_cases(api)
 	await _status_cases()
 	if not _failed:
 		print("VALIO_LOOPBACK_OK")
 	quit(1 if _failed else 0)
+
+
+## Send reserved characters through the real request stack, including a repeated placeholder.
+func _path_and_bodyless_cases(api: Api) -> void:
+	var events: Array[Dictionary] = []
+	var observer := func(event: Dictionary) -> void: events.append(event)
+	if api.has_signal("transport_diagnostic"):
+		api.connect("transport_diagnostic", observer)
+	var keys: Array[String] = ["a/b?#%", "x,y", "%2F", "北"]
+	var direct := await api.submit_segments("u/{keys}?#%", keys)
+	_check(direct.ok and direct.status == 201 and direct.validation.ok and not direct.has_body(),
+			"an empty 201 matches a bodyless 2XX declaration")
+	var request := Api.SubmitSegmentsRequest.new()
+	request.path.owner_name = "v+1"
+	request.path.keys = keys
+	var grouped := await api.submit_segments_request(request)
+	_check(grouped.ok and grouped.status_case == Api.SubmitSegmentsResponse.Status.HTTP_2XX
+			and not grouped.has_data and not grouped.has_error_data, "grouped simple path array")
+	if api.has_signal("transport_diagnostic"):
+		api.disconnect("transport_diagnostic", observer)
+		_check(events.size() == 4, "one dispatch and one receipt per path request")
+		for event: Dictionary in events:
+			_check(event.operationId == "submitSegments" and event.method == "POST"
+					and event.path == "/segments/{owner-name}/{keys}/by-{owner-name}",
+					"diagnostics preserve the template across repeated substitutions")
+	var empty := await api.read_bodyless()
+	_check(empty.ok and empty.status == 204 and empty.validation.ok and not empty.has_body(),
+			"204 bypasses the 2XX model reader")
+	var reset := await api.read_bodyless_request(Api.ReadBodylessRequest.new())
+	_check(reset.ok and reset.status == 205 and reset.status_case == Api.ReadBodylessResponse.Status.HTTP_2XX
+			and reset.validation.ok and not reset.has_data and not reset.has_error_data,
+			"205 bypasses the 2XX model reader")
 
 
 func _status_cases() -> void:

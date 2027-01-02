@@ -13,9 +13,11 @@ Generated clients depend on the abstract [valio_transport.gd](addons/valio/valio
 | `stack` | `godot` | Selects Godot GDScript. |
 | `transport` | `httprequest` | Selects the supported HTTP adapter. |
 | `transportPath` | `res://addons/valio/valio_transport.gd` | Sets the abstract transport preload in generated clients. |
+| `validationPath` | `res://addons/valio/valio_validation.gd` | Sets the validation resource shared by generated models and the HTTP transport. |
 | `generateContracts` | `true` | Adds per-operation request, parameter and response types alongside direct methods. |
+| `transportDiagnostics` | `false` | Adds the `transport_diagnostic` signal and records typed failures for generated calls. |
 
-If you relocate the runtime, set `transportPath` to the new location of `valio_transport.gd` and update the application preloads below. The two absolute preloads in [valio_optional.gd](addons/valio/valio_optional.gd) must also point to the relocated validation and scalar scripts.
+If you relocate the runtime, point `transportPath` and `validationPath` at the new locations of `valio_transport.gd` and `valio_validation.gd`. Update the application preloads below and the two absolute preloads in [valio_optional.gd](addons/valio/valio_optional.gd) for the validation and scalar scripts.
 
 ## Generated client
 
@@ -170,7 +172,7 @@ The transport sets `HTTPRequest.max_redirects = 0`. Native Godot stops at a redi
 
 ## Response contract
 
-`status` holds the HTTP status when available and zero otherwise. `headers` preserves repeated response headers. `raw` contains the bytes supplied by Godot. Empty responses have null `data`. The transport parses `application/json` and `+json` media types, including HTTP error responses. Other nonempty payloads stay as `PackedByteArray`.
+`status` holds the HTTP status when available and zero otherwise. `headers` preserves repeated response headers. `raw` contains the bytes supplied by Godot. Empty responses have null `data`. HEAD, 204, 205 and 304 skip body decoding. Generated clients still check required response headers by their case-insensitive wire names. The transport parses `application/json` and `+json` media types, including HTTP error responses. Other nonempty payloads stay as `PackedByteArray`.
 
 For a non-2xx response, the generated client leaves the transport payload in `data`. When the matching error schema decodes successfully, the client stores the typed result in `error_data` and sets `has_error_data`. Use that flag to distinguish an accepted JSON null from an absent result.
 
@@ -280,6 +282,10 @@ func check_scalar_examples() -> void:
 ```
 
 ## Opt-in operation diagnostics
+
+Enable `transportDiagnostics` in the [generator options](../src/ValIO.Generators.GDScript/README.md#editor-and-runtime) to receive `api.transport_diagnostic` events for dispatch, receipt and failures. The read-only dictionary contains the operation ID, HTTP method, route template, stage and code. It can also include the status, validated correlation IDs and `retryAfterSeconds`. The transport never schedules a retry.
+
+On failure, `reply.call_failure()` returns a `Transport.CallFailure` even without a signal listener. For a grouped call use `result.response.call_failure()`. Check `failure.code` against `Transport.DiagnosticCode`. Only `failure.diagnostic` is suitable for telemetry. Keep `failure.cause` local because it references the original response with headers and raw content. Successful calls and calls with diagnostics disabled return null from `call_failure()`.
 
 Every generated call emits `operation_started(operation: String)` before its first validation check and one `operation_completed` at the end. Calling a typed request wrapper emits the same pair as a positional call. A batch produces one pair for the entire call. Use `operation_phase(event: Transport.OperationEvent)` for the intermediate stages.
 

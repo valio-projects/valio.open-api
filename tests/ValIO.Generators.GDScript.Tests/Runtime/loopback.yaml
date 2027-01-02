@@ -4,6 +4,25 @@ info:
   version: "1"
   description: Edit items and attach files.
 paths:
+  /segments/{owner-name}/{keys}/by-{owner-name}:
+    post:
+      operationId: submitSegments
+      parameters:
+        - name: keys
+          in: path
+          required: true
+          style: simple
+          explode: false
+          schema:
+            type: array
+            items: { type: string }
+        - name: owner-name
+          in: path
+          required: true
+          style: simple
+          schema: { type: string }
+      responses:
+        "2XX": { description: The segments were accepted without a response body. }
   /note:
     post:
       operationId: setNote
