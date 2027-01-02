@@ -9,11 +9,15 @@ client for iOS/macOS.
 Layout: `*GeneratorPlugin.cs`, `Steps/`, `Ast/`, `Options/`.
 See the [Developer Guide](../../docs/DEVELOPER_GUIDE.md).
 
-Each path argument is encoded as a single segment. The client preserves the base URL prefix and
+Path parameters support `simple`, `label` and `matrix` styles. Arrays of strings, UUIDs, numbers or
+booleans are encoded item by item before joining them with the style's delimiters. Generation rejects
+nested arrays and nullable items without a defined path representation.
+
+The client preserves the base URL prefix and
 declared header names, and omits optional query parameters, headers and bodies when nil.
 It sends and receives binary payloads as raw bytes and plain strings as UTF-8 text. When a
 typed success has a declared bodyless alternative, that status returns nil while the typed
-status still uses the original payload schema.
+status still uses the original payload schema. Exact status declarations take precedence over a `2XX` range.
 
 ## URLSession diagnostics
 

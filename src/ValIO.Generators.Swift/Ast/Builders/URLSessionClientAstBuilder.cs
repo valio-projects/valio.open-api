@@ -29,6 +29,7 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
     /// <summary>Builds a complete Swift client file using the configured runtime options.</summary>
     /// <param name="client">The contract whose operations belong to this client.</param>
     /// <returns>The client declaration with its required imports.</returns>
+    /// <exception cref="NotSupportedException">The operation declares a path encoding that cannot be represented.</exception>
     public SwiftFileNode BuildFile(IrClient client)
     {
         var className = ToClassName(client.Name);
@@ -293,12 +294,20 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
         if (TransportDiagnostics)
             statements.Add(Observe("serializing"));
 
-        var route = OpenApiPathExpressionBuilder.Build(op, parameter => Ref(ParameterName(parameter)));
+        var pathArguments = new Dictionary<ExpressionNode, IrParameter>(ReferenceEqualityComparer.Instance);
+        var route = OpenApiPathExpressionBuilder.Build(op, parameter =>
+        {
+            var value = Ref(ParameterName(parameter));
+            pathArguments.Add(value, parameter);
+            return value;
+        });
         var path = route.Parts.ToList();
+        if (path.OfType<LiteralExpressionNode>().Any(part => part.Value is string text && (text.Contains('{') || text.Contains('}'))))
+            throw new NotSupportedException("Swift path templates require a declaration for each placeholder.");
         if (path.Count > 0 && path[0] is LiteralExpressionNode { Value: string leading })
             path[0] = Text(leading.TrimStart('/'));
 
-        var substitutions = path.Any(part => part is not LiteralExpressionNode);
+        var substitutions = pathArguments.Count > 0;
         ExpressionNode url = substitutions ? Ref("baseURL") :
             Call(Member(Ref("baseURL"), "appendingPathComponent"), new InterpolatedStringExpressionNode(path));
         var createUrl = Call(Ref("URLComponents"), Argument("url", url),
@@ -306,7 +315,7 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
         statements.Add(Bind("components", createUrl, mutable: substitutions || op.QueryParameters.Count > 0));
         var components = Ref("components");
         if (substitutions)
-            AddEncodedPath(statements, path, methodName);
+            AddEncodedPath(statements, path, pathArguments, methodName);
         if (op.QueryParameters.Count > 0)
         {
             var queryItems = Ref("queryItems");
@@ -437,8 +446,11 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
     /// <summary>Encodes each path argument exactly once while preserving route separators and the base URL prefix.</summary>
     /// <param name="statements">The operation body after creating URLComponents.</param>
     /// <param name="path">The route's literal text and parameter references.</param>
+    /// <param name="arguments">The original wire declarations for the substitutions.</param>
     /// <param name="methodName">The emitted method name used in failure messages.</param>
-    private static void AddEncodedPath(List<StatementNode> statements, IReadOnlyList<ExpressionNode> path, string methodName)
+    /// <exception cref="NotSupportedException">The path style or collection element cannot be represented.</exception>
+    private static void AddEncodedPath(List<StatementNode> statements, IReadOnlyList<ExpressionNode> path,
+        Dictionary<ExpressionNode, IrParameter> arguments, string methodName)
     {
         var target = Member(Ref("components"), "percentEncodedPath", optional: true);
         var bindings = new List<ExpressionNode> { new SwiftOptionalBindingNode(new("_basePath"), target) };
@@ -454,19 +466,49 @@ public sealed class URLSessionClientAstBuilder(INamingConverter namingConverter,
                 continue;
             }
 
-            var name = "_path" + bindings.Count;
+            arguments.TryGetValue(part, out var parameter);
+            var prefix = parameter?.Style switch
+            {
+                null or IrParameterStyle.Simple => "",
+                IrParameterStyle.Label => ".",
+                IrParameterStyle.Matrix => ";" + Uri.EscapeDataString(parameter.OriginalName) + "=",
+                _ => throw new NotSupportedException("Swift path parameters require simple, label or matrix style."),
+            };
+            if (prefix.Length > 0)
+                encoded.Add(Text(prefix));
+            if (parameter != null && IrTypeQueries.UnwrapNullableOptional(parameter.Type) is IrArrayType array)
+            {
+                if (!parameter.IsRequired || parameter.Type is not IrArrayType ||
+                    array.ElementType is not IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String or IrPrimitiveKind.Uuid
+                    or IrPrimitiveKind.Integer or IrPrimitiveKind.Long or IrPrimitiveKind.Number or IrPrimitiveKind.Boolean })
+                    throw new NotSupportedException($"Swift path array '{parameter.OriginalName}' must be required and contain non-null strings, UUIDs, numbers or booleans.");
+                var name = "_pathItems" + encoded.Count;
+                statements.Add(Bind(name, new SwiftArrayExpressionNode([]), mutable: true, type: new ArrayTypeNode(Type("String"))));
+                var item = new InterpolatedStringExpressionNode([Ref("_item")]);
+                var encode = Call(Member(item, "addingPercentEncoding"), Argument("withAllowedCharacters", unreserved));
+                statements.Add(new ForEachStatementNode(new("_item"), part, new BlockNode([
+                    new SwiftGuardNode([new SwiftOptionalBindingNode(new("_encoded"), encode)],
+                        UrlError("badURL", $"{methodName}.request could not encode a path item")),
+                    new ExpressionStatementNode(Call(Member(Ref(name), "append"), Ref("_encoded"))),
+                ])));
+                var delimiter = parameter.Explode == true && prefix.Length > 0 ? prefix : ",";
+                encoded.Add(Call(Member(Ref(name), "joined"), Argument("separator", Text(delimiter))));
+                continue;
+            }
+
+            var binding = "_path" + bindings.Count;
             ExpressionNode allowed = part is LiteralExpressionNode ? new SwiftImplicitMemberNode(new("urlPathAllowed")) : unreserved;
             var value = new InterpolatedStringExpressionNode([part]);
             var escape = Call(Member(value, "addingPercentEncoding"), Argument("withAllowedCharacters", allowed));
-            bindings.Add(new SwiftOptionalBindingNode(new(name), escape));
-            encoded.Add(Ref(name));
+            bindings.Add(new SwiftOptionalBindingNode(new(binding), escape));
+            encoded.Add(Ref(binding));
         }
 
         statements.Add(new SwiftGuardNode(bindings, UrlError("badURL", $"{methodName}.request could not encode the path")));
-        var prefix = Ref("_basePath");
+        var basePath = Ref("_basePath");
         var separator = Text("/");
-        statements.Add(Bind("_pathPrefix", new ConditionalExpressionNode(Call(Member(prefix, "hasSuffix"), separator),
-            prefix, new BinaryExpressionNode(prefix, BinaryOperator.Add, separator)), mutable: false));
+        statements.Add(Bind("_pathPrefix", new ConditionalExpressionNode(Call(Member(basePath, "hasSuffix"), separator),
+            basePath, new BinaryExpressionNode(basePath, BinaryOperator.Add, separator)), mutable: false));
         statements.Add(Assign(target, new InterpolatedStringExpressionNode(encoded)));
     }
 

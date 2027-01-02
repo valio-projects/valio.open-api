@@ -40,6 +40,7 @@ public sealed class DartOptionsDescriptor : IGeneratorOptionsDescriptor
         return opts;
     }
 
+    /// <inheritdoc/>
     public IReadOnlyList<string> ValidateOptions(object options)
     {
         if (options is not DartGenerationOptions opts)
@@ -68,6 +69,10 @@ public sealed class DartOptionsDescriptor : IGeneratorOptionsDescriptor
         new("transportDiagnostics", "Emit a Dio call observer with safe transport metadata", "false", false, OptionKind.Bool),
     ];
 
+    /// <summary>Resolves an explicit mapping for unconstrained values.</summary>
+    /// <param name="value">The option as supplied by the configuration.</param>
+    /// <param name="errors">The configuration problems reported by this descriptor.</param>
+    /// <returns>The canonical mapping, or null when the value is invalid.</returns>
     private static string? NormalizeAnyMapping(string? value, List<string> errors)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -85,6 +90,10 @@ public sealed class DartOptionsDescriptor : IGeneratorOptionsDescriptor
         };
     }
 
+    /// <summary>Records a rejected mapping without overriding the existing default.</summary>
+    /// <param name="errors">The configuration problems collected during parsing.</param>
+    /// <param name="msg">The reason the option was rejected.</param>
+    /// <returns>Null to leave the existing value in effect.</returns>
     private static string? Add(List<string> errors, string msg)
     {
         errors.Add(msg);

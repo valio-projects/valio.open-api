@@ -34,10 +34,16 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
             "Retry-After": scenario == "limit" ? "5" : "private-retry",
             "Set-Cookie": "private-cookie"
         ]
-        let empty = scenario == "ping" || (scenario == "maybe" && url.query == nil)
-        let status = scenario == "limit" ? 429 : empty ? 204 : 200
+        let empty = scenario == "ping" || scenario == "batch-end" || (scenario == "maybe" && url.query == nil)
+        var status = scenario == "limit" ? 429 : empty ? 204 : 200
         var bytes = Data()
         switch scenario {
+        case "batch-end":
+            precondition(url.absoluteString ==
+                "https://private-host.invalid/batch/a%2Fb/part-a%2Cb,%2F%3F%23%25,%C3%A9/x.blue.red/y;codes=2;codes=5/batch-end")
+        case "range", "typed-range":
+            status = Int(url.query!.dropFirst("code=".count))!
+            if status == 200 || status == 201 { bytes = Data("42".utf8) }
         case "upload":
             precondition(request.value(forHTTPHeaderField: "X-Upload-ID") == "private-upload")
             precondition(request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
@@ -66,7 +72,7 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
         switch scenario {
         case "broken": body = "{private-body"
         case "wrong": body = #"{"id":"private-id","nested":{"responseId":"99999999-9999-9999-9999-999999999999"}}"#
-        case "empty", "ping", "maybe", "upload", "plain": body = ""
+        case "empty", "ping", "maybe", "upload", "plain", "batch-end", "range", "typed-range": body = ""
         default:
             body = #"{"id":1,"label":"private-label","score":1,"active":true,"tags":[],"responseId":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}"#
         }
@@ -125,6 +131,15 @@ struct DiagnosticContract {
         _ = try await prefixed.getEntry(entryId: "a/b%2F? #é", xRequestId: explicit)
         let encoded = events.take()
         precondition(encoded.count == 2 && encoded.allSatisfy { $0.requestId == explicit && $0.path == "/entries/{entry-id}" })
+        try await client.batch(owner: "a/b", items: ["a,b", "/?#%", "é"], labels: ["blue", "red"], codes: [2, 5])
+        precondition(events.take().map(\.status) == [nil, 204])
+        for code in [200, 201, 202, 204, 205] {
+            let expected: Int? = code == 200 || code == 201 ? 42 : nil
+            let explicitType = try await client.range(code: code)
+            let fallbackType = try await client.typedRange(code: code)
+            precondition(explicitType == expected && fallbackType == expected)
+            precondition(events.take().map(\.status) == [nil, code, nil, code])
+        }
         let uploaded = try await client.upload(body: Data([0, 65, 255]), xUploadId: "private-upload")
         precondition(uploaded == Data([255, 0, 65]))
         precondition(events.take().map(\.code) == ["request_sent", "response_received"])

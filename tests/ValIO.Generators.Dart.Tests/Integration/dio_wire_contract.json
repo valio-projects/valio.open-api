@@ -35,6 +35,27 @@
         "202": { "description": "Accepted without content" }
       } }
     },
+    "/batch/{owner}/part-{items}/x{labels}/y{codes}/batch-end": {
+      "get": { "tags": ["Review"], "operationId": "batch", "parameters": [
+        { "in": "path", "name": "owner", "required": true, "schema": { "type": "string" } },
+        { "in": "path", "name": "items", "required": true, "style": "simple", "schema": { "type": "array", "items": { "type": "string" } } },
+        { "in": "path", "name": "labels", "required": true, "style": "label", "explode": true, "schema": { "type": "array", "items": { "type": "string" } } },
+        { "in": "path", "name": "codes", "required": true, "style": "matrix", "explode": true, "schema": { "type": "array", "items": { "type": "integer" } } }
+      ], "responses": { "204": { "description": "No content" } } }
+    },
+    "/range": {
+      "get": { "tags": ["Review"], "operationId": "range", "responses": {
+        "2XX": { "description": "Other success without content" },
+        "200": { "description": "Integer", "content": { "application/json": { "schema": { "type": "integer" } } } },
+        "201": { "description": "Integer", "content": { "application/json": { "schema": { "type": "integer" } } } }
+      } }
+    },
+    "/typed-range": {
+      "get": { "tags": ["Review"], "operationId": "typedRange", "responses": {
+        "2XX": { "description": "Integer", "content": { "application/json": { "schema": { "type": "integer" } } } },
+        "202": { "description": "Accepted without content" }
+      } }
+    },
     "/parameter/{key}": {
       "get": { "tags": ["Review"], "operationId": "echoParameter", "parameters": [
         { "in": "path", "name": "key", "required": true, "schema": { "type": "string" } },

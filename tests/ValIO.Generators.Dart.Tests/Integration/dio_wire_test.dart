@@ -49,9 +49,17 @@ class WireAdapter implements HttpClientAdapter {
         check(outgoing != null && sameBytes(outgoing, utf8.encode('Olá')), 'Text was not sent as raw UTF-8');
         return ResponseBody.fromString('', 204);
       case '/maybe':
-        return ResponseBody.fromString(nextStatus == 200 && !emptyJson ? '42' : '', nextStatus,
+      case '/range':
+      case '/typed-range':
+        return ResponseBody.fromString((nextStatus == 200 || nextStatus == 201) && !emptyJson ? '42' : '', nextStatus,
             headers: {'content-type': ['application/json']});
       default:
+        if (options.path.startsWith('/batch/')) {
+          check(options.uri.toString() ==
+              'https://example.invalid/batch/a%2Fb/part-a%2Cb,%2F%3F%23%25,%C3%A9/x.blue.red/y;codes=2;codes=5/batch-end',
+              'Array values or OpenAPI separators were encoded incorrectly: ' + options.uri.toString());
+          return ResponseBody.fromString('', 204);
+        }
         final segments = options.uri.pathSegments;
         check(segments.length == 2 && segments.first == 'parameter', 'Path argument split into multiple segments');
         return ResponseBody.fromString('', 204);
@@ -78,12 +86,20 @@ Future<void> main(List<String> arguments) async {
     check(await service.plain() == 'Olá', 'Wrong plain-text reply');
     await service.writeData(body: adapter.payload);
     await service.writeText(body: 'Olá');
+    await service.batch(owner: 'a/b', items: ['a,b', '/?#%', 'é'], labels: ['blue', 'red'], codes: [2, 5]);
 
     final int? value = await service.maybe();
     check(value == 42, 'Wrong typed success');
     for (final status in [202, 204, 205]) {
       adapter.nextStatus = status;
       check(await service.maybe() == null, 'Bodyless $status did not return null');
+      check(await service.range() == null, 'Bodyless 2XX did not apply to $status');
+      check(await service.typedRange() == null, 'Typed 2XX overrode a bodyless status $status');
+    }
+    for (final status in [200, 201]) {
+      adapter.nextStatus = status;
+      check(await service.range() == 42, 'Bodyless 2XX hid a typed $status');
+      check(await service.typedRange() == 42, 'Typed 2XX missed a typed $status');
     }
     adapter.nextStatus = 200;
     adapter.emptyJson = true;

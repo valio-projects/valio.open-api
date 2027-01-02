@@ -75,6 +75,21 @@ public sealed class DioTransportDiagnosticsTests
         await CheckNativePackage(context, "dio_diagnostics_test.dart");
     }
 
+    /// <summary>Rejects nested path arrays before a native collection description could be sent on the wire.</summary>
+    /// <returns>The generation failure assertion for an unsupported collection shape.</returns>
+    [Test]
+    public async Task RejectsNestedPathArrays()
+    {
+        using var harness = new DartPipelineTestHarness();
+        var document = await OpenApiFixture.LoadAsync("NativeClients/requests-3.1.json");
+        var parameters = document.Paths!["/entries/{entry-id}"].Operations![HttpMethod.Get].Parameters!;
+        var schema = (OpenApiSchema)parameters.Single(parameter => parameter.Name == "entry-id").Schema!;
+        schema.Type = JsonSchemaType.Array;
+        schema.Items = new OpenApiSchema { Type = JsonSchemaType.Array, Items = new OpenApiSchema { Type = JsonSchemaType.String } };
+        Func<Task> generate = () => harness.RunAsync(document);
+        await generate.Should().ThrowAsync<NotSupportedException>().WithMessage("*path array 'entry-id'*");
+    }
+
     /// <summary>Verifies the generated types and options for raw media and documented bodyless statuses.</summary>
     /// <param name="diagnostics">Whether the client decorates native Dio options with transport diagnostics.</param>
     /// <returns>A task that completes after checking the generated service declaration.</returns>
@@ -93,6 +108,10 @@ public sealed class DioTransportDiagnosticsTests
             .And.Contain("contentType: 'text/plain; charset=utf-8'");
         source.Should().Contain("Future<int?> maybe()").And.Contain("statusCode == 202")
             .And.Contain("statusCode == 204").And.Contain("statusCode == 205");
+        source.Should().Contain("Uri.encodeComponent(_valioItem.toString())")
+            .And.Contain("join(',')").And.Contain("join('.')").And.Contain("join(';codes=')");
+        source.Should().Contain("Future<int?> range()").And.Contain("Future<int?> typedRange()")
+            .And.Contain("_valioStatus != 200").And.Contain("_valioStatus != 201");
         source.Should().Contain("'X-Request-ID': xRequestId").And.Contain("if (xOptional != null) 'X-Optional': xOptional")
             .And.Contain("if (q != null) 'q': q");
         source.Should().Contain("/parameter/${Uri.encodeComponent(key.toString())}");

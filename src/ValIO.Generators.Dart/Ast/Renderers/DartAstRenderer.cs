@@ -16,12 +16,15 @@ namespace ValIO.Generators.Dart.Ast.Renderers;
 /// </summary>
 public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRenderer
 {
+    /// <summary>Whitespace used for each Dart indentation level.</summary>
     private const string Indent = "  "; // 2 spaces, Dart standard
 
+    /// <inheritdoc/>
     public string Render(DartFileNode file) => VisitDartFile(file);
 
     // ------------- File / imports -------------
 
+    /// <inheritdoc/>
     public override string VisitDartFile(DartFileNode node)
     {
         var sb = new StringBuilder();
@@ -48,6 +51,7 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitDartImport(DartImportNode node) =>
         node.Alias == null
             ? $"import '{node.Uri}';"
@@ -55,9 +59,14 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
 
     // ------------- Classes / enums -------------
 
+    /// <inheritdoc/>
     public override string VisitDartClass(DartClassDeclarationNode node) =>
         RenderClass(node, indent: 0);
 
+    /// <summary>Formats the class signature, its properties and its members.</summary>
+    /// <param name="node">The declaration to print.</param>
+    /// <param name="indent">The indentation level of the declaration.</param>
+    /// <returns>The formatted Dart declaration.</returns>
     private string RenderClass(DartClassDeclarationNode node, int indent)
     {
         var sb = new StringBuilder();
@@ -89,9 +98,14 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitDartEnum(DartEnumDeclarationNode node) =>
         RenderEnum(node, indent: 0);
 
+    /// <summary>Formats the enumeration and its ordered cases.</summary>
+    /// <param name="node">The declaration to print.</param>
+    /// <param name="indent">The indentation level of the declaration.</param>
+    /// <returns>The formatted Dart declaration.</returns>
     private string RenderEnum(DartEnumDeclarationNode node, int indent)
     {
         var sb = new StringBuilder();
@@ -124,13 +138,19 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitDartEnumMember(DartEnumMemberNode node) =>
         node.Value is null ? node.Name.Name : $"{node.Name.Name}({Visit(node.Value)})";
 
     // ------------- Fields / methods / parameters -------------
 
+    /// <inheritdoc/>
     public override string VisitDartField(DartFieldNode node) => RenderField(node, 1);
 
+    /// <summary>Formats the field, including modifiers and any initializer.</summary>
+    /// <param name="node">The declaration to print.</param>
+    /// <param name="indent">The indentation level of the declaration.</param>
+    /// <returns>The formatted Dart declaration.</returns>
     private string RenderField(DartFieldNode node, int indent)
     {
         var sb = new StringBuilder();
@@ -150,6 +170,7 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitDartMethod(DartMethodNode node) => RenderMethod(node, 1);
 
     /// <summary>Prints a Dart method and its structured statements.</summary>
@@ -197,8 +218,12 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitDartParameter(DartParameterNode node) => RenderParameter(node);
 
+    /// <summary>Formats one Dart parameter, including field formals and defaults.</summary>
+    /// <param name="node">The parameter declaration.</param>
+    /// <returns>The parameter text within the signature.</returns>
     private string RenderParameter(DartParameterNode node)
     {
         var sb = new StringBuilder();
@@ -212,6 +237,9 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
         return sb.ToString();
     }
 
+    /// <summary>Groups positional and named arguments in a Dart signature.</summary>
+    /// <param name="parameters">The formal parameters in declaration order.</param>
+    /// <returns>The signature's parameter list.</returns>
     private string RenderParameterList(IReadOnlyList<DartParameterNode> parameters)
     {
         if (parameters.Count == 0) return "()";
@@ -291,6 +319,10 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
     }
 
     /// <inheritdoc/>
+    public override string VisitForEachStatement(ForEachStatementNode node) =>
+        $"for (final {node.Variable.Name} in {Visit(node.Collection)}) {VisitBlock(node.Body)}";
+
+    /// <inheritdoc/>
     public override string VisitIfStatement(IfStatementNode node) =>
         $"if ({Visit(node.Condition)}) {VisitBlock(node.ThenBlock)}" +
         (node.ElseBlock is null ? "" : $" else {VisitBlock(node.ElseBlock)}");
@@ -320,6 +352,9 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
         var op = node.Operator switch
         {
             BinaryOperator.Assign => "=",
+            BinaryOperator.Add => "+",
+            BinaryOperator.LogicalAnd => "&&",
+            BinaryOperator.GreaterThanOrEqual => ">=",
             BinaryOperator.Equal => "==",
             BinaryOperator.NotEqual => "!=",
             BinaryOperator.LessThan => "<",
@@ -363,48 +398,73 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
 
     // ------------- Types -------------
 
+    /// <inheritdoc/>
     public override string VisitSimpleType(SimpleTypeNode node) => node.Name.Name;
 
+    /// <inheritdoc/>
     public override string VisitGenericType(GenericTypeNode node)
     {
         var args = string.Join(", ", node.TypeArguments.Select(RenderType));
         return $"{node.Name.Name}<{args}>";
     }
 
+    /// <inheritdoc/>
     public override string VisitNullableType(NullableTypeNode node)
     {
         var inner = RenderType(node.InnerType);
         return inner.EndsWith("?", StringComparison.Ordinal) ? inner : inner + "?";
     }
 
+    /// <inheritdoc/>
     public override string VisitOptionalType(OptionalTypeNode node) => RenderType(node.InnerType);
 
+    /// <inheritdoc/>
     public override string VisitArrayType(ArrayTypeNode node) =>
         $"List<{RenderType(node.ElementType)}>";
 
+    /// <inheritdoc/>
     public override string VisitUnionType(UnionTypeNode node) => "dynamic";
+    /// <inheritdoc/>
     public override string VisitIntersectionType(IntersectionTypeNode node) => "dynamic";
+    /// <inheritdoc/>
     public override string VisitDictionaryType(DictionaryTypeNode node) =>
         $"Map<{RenderType(node.KeyType)}, {RenderType(node.ValueType)}>";
+    /// <inheritdoc/>
     public override string VisitRawType(RawTypeNode node) => node.RawTypeString;
 
+    /// <summary>Dispatches a type expression to its Dart visitor.</summary>
+    /// <param name="type">The type expression to print.</param>
+    /// <returns>The Dart type spelling.</returns>
     private string RenderType(TypeNode type) => type.Accept(this);
 
     // ------------- Misc visitors -------------
 
+    /// <inheritdoc/>
     public override string VisitIdentifier(IdentifierNode node) => node.Name;
+    /// <inheritdoc/>
     public override string VisitComment(CommentNode node) => $"// {node.Text}";
+    /// <inheritdoc/>
     public override string VisitAttribute(AttributeNode node) => $"@{node.Name.Name}";
+    /// <inheritdoc/>
     public override string VisitImport(ImportNode node) => string.Empty;
+    /// <inheritdoc/>
     public override string VisitExport(ExportNode node) => RenderDeclaration(node.Declaration);
+    /// <inheritdoc/>
     public override string VisitTypeDeclaration(TypeDeclarationNode node) => VisitDefault(node);
+    /// <inheritdoc/>
     public override string VisitEnumMemberDeclaration(EnumMemberDeclarationNode node) =>
         node.Name.Name;
+    /// <inheritdoc/>
     public override string VisitEnumDeclaration(EnumDeclarationNode node) => VisitDefault(node);
+    /// <inheritdoc/>
     public override string VisitInterfaceDeclaration(InterfaceDeclarationNode node) => VisitDefault(node);
 
     // ------------- Helpers -------------
 
+    /// <summary>Dispatches a declaration to its Dart printer.</summary>
+    /// <param name="declaration">The declaration to render.</param>
+    /// <returns>The complete Dart declaration.</returns>
+    /// <exception cref="NotSupportedException">The declaration is unsupported by the Dart renderer.</exception>
     private string RenderDeclaration(DeclarationNode declaration) => declaration switch
     {
         DartClassDeclarationNode cls => RenderClass(cls, indent: 0),
@@ -415,8 +475,15 @@ public sealed class DartAstRenderer : DartAstVisitorBase<string>, IDartAstRender
             $"Cannot render declaration of type {declaration.GetType().Name} in Dart file")
     };
 
+    /// <summary>Computes the whitespace prefix for a nested declaration.</summary>
+    /// <param name="level">The number of enclosing scopes.</param>
+    /// <returns>The indentation prefix.</returns>
     private static string Pad(int level) => string.Concat(Enumerable.Repeat(Indent, level));
 
+    /// <summary>Writes Dart documentation with a separate prefix for each line.</summary>
+    /// <param name="sb">The destination source buffer.</param>
+    /// <param name="doc">The optional documentation attached to the declaration.</param>
+    /// <param name="indent">The indentation level of the documented symbol.</param>
     private static void AppendDoc(StringBuilder sb, CommentNode? doc, int indent)
     {
         if (doc == null || string.IsNullOrWhiteSpace(doc.Text)) return;

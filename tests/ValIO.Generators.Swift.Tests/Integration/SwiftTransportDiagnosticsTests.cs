@@ -108,6 +108,21 @@ public sealed class SwiftTransportDiagnosticsTests
             .And.NotContain("_valioCall.decoding()");
     }
 
+    /// <summary>Rejects nested path arrays before a native collection description could be sent on the wire.</summary>
+    /// <returns>The generation failure assertion for an unsupported collection shape.</returns>
+    [Test]
+    public async Task RejectsNestedPathArrays()
+    {
+        using var harness = new SwiftPipelineTestHarness();
+        var document = await OpenApiFixture.LoadAsync("NativeClients/requests-3.1.json");
+        var parameters = document.Paths!["/entries/{entry-id}"].Operations![HttpMethod.Get].Parameters!;
+        var schema = (OpenApiSchema)parameters.Single(parameter => parameter.Name == "entry-id").Schema!;
+        schema.Type = JsonSchemaType.Array;
+        schema.Items = new OpenApiSchema { Type = JsonSchemaType.Array, Items = new OpenApiSchema { Type = JsonSchemaType.String } };
+        Func<Task> generate = () => harness.RunAsync(document);
+        await generate.Should().ThrowAsync<NotSupportedException>().WithMessage("*path array 'entry-id'*");
+    }
+
     /// <summary>Checks the same wire contract with and without the diagnostic observer.</summary>
     /// <param name="enabled">Whether to emit transport diagnostic calls.</param>
     /// <returns>The asynchronous generation and source checks.</returns>
@@ -133,6 +148,10 @@ public sealed class SwiftTransportDiagnosticsTests
             "guard let _text = String(data: data, encoding: .utf8)", "return _text");
         AssertInOrder(source, "func maybe(", "async throws -> Int?", "if httpResponse.statusCode == 204",
             "return nil", "guard !data.isEmpty", "return try decoder.decode(Int.self, from: data)");
+        source.Should().Contain("for _item in items").And.Contain("joined(separator: \",\")")
+            .And.Contain("joined(separator: \".\")").And.Contain("joined(separator: \";codes=\")");
+        source.Should().Contain("![200, 201].contains(httpResponse.statusCode)")
+            .And.Contain("[202, 204, 205].contains(httpResponse.statusCode)");
     }
 
     /// <summary>Runs the generated client against an in-process URLProtocol with real Codable and URLSession.</summary>
@@ -176,6 +195,54 @@ public sealed class SwiftTransportDiagnosticsTests
         var parameters = document.Paths!["/entries/{entry-id}"].Operations![HttpMethod.Get].Parameters!;
         ((OpenApiSchema)parameters.Single(parameter => parameter.Name == "entry-id").Schema!).MinLength = 3;
         var tags = document.Paths["/ping"].Operations![HttpMethod.Post].Tags;
+        document.Paths["/batch/{owner}/part-{items}/x{labels}/y{codes}/batch-end"] = new OpenApiPathItem
+        {
+            Operations = new Dictionary<HttpMethod, OpenApiOperation>
+            {
+                [HttpMethod.Get] = new()
+                {
+                    OperationId = "batch", Tags = tags,
+                    Parameters = [
+                        new OpenApiParameter
+                        {
+                            Name = "owner", In = ParameterLocation.Path, Required = true,
+                            Schema = new OpenApiSchema { Type = JsonSchemaType.String },
+                        },
+                        PathArray("items", ParameterStyle.Simple, JsonSchemaType.String),
+                        PathArray("labels", ParameterStyle.Label, JsonSchemaType.String),
+                        PathArray("codes", ParameterStyle.Matrix, JsonSchemaType.Integer),
+                    ],
+                    Responses = new OpenApiResponses { ["204"] = new OpenApiResponse { Description = "No content" } },
+                },
+            },
+        };
+        foreach (var typedRange in new[] { false, true })
+        {
+            var number = new OpenApiResponse
+            {
+                Description = "Number",
+                Content = Media("application/json", new OpenApiSchema { Type = JsonSchemaType.Integer }),
+            };
+            var empty = new OpenApiResponse { Description = "No content" };
+            document.Paths[typedRange ? "/typed-range" : "/range"] = new OpenApiPathItem
+            {
+                Operations = new Dictionary<HttpMethod, OpenApiOperation>
+                {
+                    [HttpMethod.Get] = new()
+                    {
+                        OperationId = typedRange ? "typedRange" : "range", Tags = tags,
+                        Parameters = [new OpenApiParameter
+                        {
+                            Name = "code", In = ParameterLocation.Query, Required = true,
+                            Schema = new OpenApiSchema { Type = JsonSchemaType.Integer },
+                        }],
+                        Responses = typedRange
+                            ? new OpenApiResponses { ["2XX"] = number, ["202"] = empty }
+                            : new OpenApiResponses { ["2XX"] = empty, ["200"] = number, ["201"] = number },
+                    },
+                },
+            };
+        }
         document.Paths["/upload"] = new OpenApiPathItem
         {
             Operations = new Dictionary<HttpMethod, OpenApiOperation>
@@ -237,6 +304,17 @@ public sealed class SwiftTransportDiagnosticsTests
         };
         return await harness.RunAsync(document, new SwiftGenerationOptions { TransportDiagnostics = enabled });
     }
+
+    /// <summary>Declares a collection whose separators are determined by the OpenAPI path style.</summary>
+    /// <param name="name">The placeholder and generated parameter name.</param>
+    /// <param name="style">The path serialization style.</param>
+    /// <param name="element">The primitive type of a single item.</param>
+    /// <returns>The required collection declaration.</returns>
+    private static OpenApiParameter PathArray(string name, ParameterStyle style, JsonSchemaType element) => new()
+    {
+        Name = name, In = ParameterLocation.Path, Required = true, Style = style, Explode = style != ParameterStyle.Simple,
+        Schema = new OpenApiSchema { Type = JsonSchemaType.Array, Items = new OpenApiSchema { Type = element } },
+    };
 
     /// <summary>Creates a media entry with an optional schema for the native transport fixtures.</summary>
     /// <param name="name">The original media type.</param>

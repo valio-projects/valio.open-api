@@ -3,8 +3,13 @@
 The **Dart** generator plugin (`LanguageId = "dart"`) generates null-safe models and a Dio client.
 
 Octet-stream responses use `Uint8List`. Octet-stream and plain-text requests use the declared media type.
-Operations that declare both a payload and a bodyless success status return a nullable result. Path values
-are encoded as URI components, and null optional query parameters and headers are omitted.
+Operations that declare both a payload and a bodyless success status return a nullable result. Exact
+status declarations take precedence over a `2XX` range. Optional query parameters and headers are
+omitted when null.
+
+Path parameters support `simple`, `label` and `matrix` styles. Arrays of strings, UUIDs, numbers or
+booleans are encoded item by item before joining them with the style's delimiters. Generation rejects
+nested arrays and nullable items without a defined path representation.
 
 Set `transportDiagnostics` to `true` in the Dart generator options to enable `onValioDiagnostic` on
 service constructors. For example, `EntriesService(dio, onValioDiagnostic: (event) => record(event))`

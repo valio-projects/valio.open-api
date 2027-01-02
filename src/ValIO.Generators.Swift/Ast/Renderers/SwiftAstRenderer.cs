@@ -15,10 +15,13 @@ namespace ValIO.Generators.Swift.Ast.Renderers;
 /// </summary>
 public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRenderer
 {
+    /// <summary>Number of spaces used for each Swift indentation level.</summary>
     private const int IndentSize = 4;
 
+    /// <inheritdoc/>
     public string Render(SwiftFileNode file) => VisitSwiftFile(file);
 
+    /// <inheritdoc/>
     public override string VisitSwiftFile(SwiftFileNode node)
     {
         var sb = new StringBuilder();
@@ -58,14 +61,20 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
             ? "#if canImport(FoundationNetworking)\nimport FoundationNetworking\n#endif"
             : $"import {node.ModuleName}";
 
+    /// <inheritdoc/>
     public override string VisitSwiftAttribute(SwiftAttributeNode node) =>
         node.Arguments.Count == 0
             ? $"@{node.Name}"
             : $"@{node.Name}({string.Join(", ", node.Arguments)})";
 
+    /// <inheritdoc/>
     public override string VisitSwiftStruct(SwiftStructDeclarationNode node) =>
         RenderStruct(node, indent: 0);
 
+    /// <summary>Formats the struct declaration and its stored properties.</summary>
+    /// <param name="node">The declaration to print.</param>
+    /// <param name="indent">The indentation level of the declaration.</param>
+    /// <returns>The formatted Swift declaration.</returns>
     private string RenderStruct(SwiftStructDeclarationNode node, int indent)
     {
         var sb = new StringBuilder();
@@ -102,9 +111,14 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitSwiftClassDeclaration(SwiftClassDeclarationNode node) =>
         RenderClass(node, indent: 0);
 
+    /// <summary>Formats the class signature, its properties and its members.</summary>
+    /// <param name="node">The declaration to print.</param>
+    /// <param name="indent">The indentation level of the declaration.</param>
+    /// <returns>The formatted Swift declaration.</returns>
     private string RenderClass(SwiftClassDeclarationNode node, int indent)
     {
         var sb = new StringBuilder();
@@ -151,9 +165,14 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitSwiftProperty(SwiftPropertyNode node) =>
         RenderProperty(node, indent: 0);
 
+    /// <summary>Formats the property and any initial value.</summary>
+    /// <param name="node">The declaration to print.</param>
+    /// <param name="indent">The indentation level of the declaration.</param>
+    /// <returns>The formatted Swift declaration.</returns>
     private string RenderProperty(SwiftPropertyNode node, int indent)
     {
         var sb = new StringBuilder();
@@ -175,9 +194,14 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitSwiftEnumDeclaration(SwiftEnumDeclarationNode node) =>
         RenderEnum(node, indent: 0);
 
+    /// <summary>Formats the enumeration and its ordered cases.</summary>
+    /// <param name="node">The declaration to print.</param>
+    /// <param name="indent">The indentation level of the declaration.</param>
+    /// <returns>The formatted Swift declaration.</returns>
     private string RenderEnum(SwiftEnumDeclarationNode node, int indent)
     {
         var sb = new StringBuilder();
@@ -207,9 +231,14 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitSwiftEnumMember(SwiftEnumMemberNode node) =>
         RenderEnumMember(node, indent: 0);
 
+    /// <summary>Formats the enum case and any explicit raw value.</summary>
+    /// <param name="node">The declaration to print.</param>
+    /// <param name="indent">The indentation level of the declaration.</param>
+    /// <returns>The formatted Swift declaration.</returns>
     private string RenderEnumMember(SwiftEnumMemberNode node, int indent)
     {
         var sb = new StringBuilder();
@@ -221,9 +250,14 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitSwiftFunctionDeclaration(SwiftFunctionDeclarationNode node) =>
         RenderFunction(node, indent: 0);
 
+    /// <summary>Formats the function signature, effects and statement block.</summary>
+    /// <param name="node">The declaration to print.</param>
+    /// <param name="indent">The indentation level of the declaration.</param>
+    /// <returns>The formatted Swift declaration.</returns>
     private string RenderFunction(SwiftFunctionDeclarationNode node, int indent)
     {
         var sb = new StringBuilder();
@@ -275,6 +309,7 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitSwiftParameter(SwiftParameterNode node) => RenderParameter(node);
 
     /// <summary>Prints a parameter label, type and optional default value.</summary>
@@ -290,6 +325,11 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return $"{labelPrefix}{node.Name.Name}: {typeText}{defaultClause}";
     }
 
+    /// <summary>Dispatches a declaration to its Swift printer.</summary>
+    /// <param name="declaration">The declaration to render.</param>
+    /// <param name="indent">The enclosing indentation level.</param>
+    /// <returns>The complete Swift declaration.</returns>
+    /// <exception cref="NotSupportedException">The declaration is unsupported by the Swift renderer.</exception>
     private string RenderDeclaration(DeclarationNode declaration, int indent) =>
         declaration switch
         {
@@ -304,6 +344,7 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
 
     // ------------- Type rendering -------------
 
+    /// <inheritdoc/>
     public override string VisitSimpleType(SimpleTypeNode node)
     {
         if (node.LiteralValue != null)
@@ -311,6 +352,7 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return node.Name.Name + (node.IsNullable ? "?" : string.Empty);
     }
 
+    /// <inheritdoc/>
     public override string VisitGenericType(GenericTypeNode node)
     {
         var args = string.Join(", ", node.TypeArguments.Select(RenderType));
@@ -318,15 +360,18 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return $"{node.Name.Name}<{args}>{suffix}";
     }
 
+    /// <inheritdoc/>
     public override string VisitNullableType(NullableTypeNode node)
     {
         var inner = RenderType(node.InnerType);
         return inner.EndsWith("?", StringComparison.Ordinal) ? inner : inner + "?";
     }
 
+    /// <inheritdoc/>
     public override string VisitOptionalType(OptionalTypeNode node) =>
         RenderType(node.InnerType);
 
+    /// <inheritdoc/>
     public override string VisitArrayType(ArrayTypeNode node)
     {
         var element = RenderType(node.ElementType);
@@ -334,13 +379,16 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return $"[{element}]{suffix}";
     }
 
+    /// <inheritdoc/>
     public override string VisitUnionType(UnionTypeNode node) =>
         // Swift has no native unions — fall back to AnyCodable.
         "AnyCodable";
 
+    /// <inheritdoc/>
     public override string VisitIntersectionType(IntersectionTypeNode node) =>
         "AnyCodable";
 
+    /// <inheritdoc/>
     public override string VisitDictionaryType(DictionaryTypeNode node)
     {
         var key = RenderType(node.KeyType);
@@ -349,33 +397,46 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return $"[{key}: {value}]{suffix}";
     }
 
+    /// <inheritdoc/>
     public override string VisitRawType(RawTypeNode node) => node.RawTypeString;
 
+    /// <summary>Dispatches a type expression to its Swift visitor.</summary>
+    /// <param name="type">The type expression to print.</param>
+    /// <returns>The Swift type spelling.</returns>
     private string RenderType(TypeNode type) => type.Accept(this);
 
     // ------------- Misc visitors -------------
 
+    /// <inheritdoc/>
     public override string VisitIdentifier(IdentifierNode node) => node.Name;
 
+    /// <inheritdoc/>
     public override string VisitComment(CommentNode node) => node.Text;
 
+    /// <inheritdoc/>
     public override string VisitAttribute(AttributeNode node) =>
         node.Arguments.Count > 0
             ? $"@{node.Name.Name}({string.Join(", ", node.Arguments.Select(Visit))})"
             : $"@{node.Name.Name}";
 
+    /// <inheritdoc/>
     public override string VisitBlock(BlockNode node) =>
         string.Join("\n", node.Statements.Select(Visit));
 
+    /// <inheritdoc/>
     public override string VisitImport(ImportNode node) => string.Empty;
+    /// <inheritdoc/>
     public override string VisitExport(ExportNode node) => string.Empty;
 
+    /// <inheritdoc/>
     public override string VisitLiteralExpression(LiteralExpressionNode node) =>
         RenderLiteralValue(node.Value, node.LiteralKind);
 
+    /// <inheritdoc/>
     public override string VisitIdentifierExpression(IdentifierExpressionNode node) =>
         node.Identifier.Name;
 
+    /// <inheritdoc/>
     public override string VisitCallExpression(CallExpressionNode node)
     {
         var target = Visit(node.Target);
@@ -387,6 +448,7 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
     public override string VisitMemberAccessExpression(MemberAccessExpressionNode node) =>
         $"{Visit(node.Object)}{(node.UseOptionalChaining ? "?." : ".")}{node.Member.Name}";
 
+    /// <inheritdoc/>
     public override string VisitUnaryExpression(UnaryExpressionNode node)
     {
         var op = node.Operator switch
@@ -426,9 +488,11 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return $"{left} {op} {right}";
     }
 
+    /// <inheritdoc/>
     public override string VisitConditionalExpression(ConditionalExpressionNode node) =>
         $"{Visit(node.Condition)} ? {Visit(node.TrueExpression)} : {Visit(node.FalseExpression)}";
 
+    /// <inheritdoc/>
     public override string VisitAwaitExpression(AwaitExpressionNode node) =>
         $"await {Visit(node.Expression)}";
 
@@ -487,6 +551,7 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
     private static string IndentLines(string source, int level) =>
         string.Join(Environment.NewLine, source.Split('\n').Select(line => Indent(level) + line.TrimEnd('\r')));
 
+    /// <inheritdoc/>
     public override string VisitReturnStatement(ReturnStatementNode node) =>
         node.Value == null ? "return" : $"return {Visit(node.Value)}";
 
@@ -506,21 +571,26 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return sb.ToString();
     }
 
+    /// <inheritdoc/>
     public override string VisitForEachStatement(ForEachStatementNode node) =>
-        $"for {node.Variable.Name} in {Visit(node.Collection)} {{\n{Visit(node.Body)}\n}}";
+        $"for {node.Variable.Name} in {Visit(node.Collection)} {{\n{IndentLines(VisitBlock(node.Body), 1)}\n}}";
 
+    /// <inheritdoc/>
     public override string VisitExpressionStatement(ExpressionStatementNode node) =>
         Visit(node.Expression);
 
+    /// <inheritdoc/>
     public override string VisitVariableDeclarationStatement(VariableDeclarationStatementNode node)
     {
         var initializer = node.Initializer != null ? $" = {Visit(node.Initializer)}" : "";
         return $"let {node.Name.Name}{initializer}";
     }
 
+    /// <inheritdoc/>
     public override string VisitThrowStatement(ThrowStatementNode node) =>
         node.Expression == null ? "throw NSError()" : $"throw {Visit(node.Expression)}";
 
+    /// <inheritdoc/>
     public override string VisitUsingStatement(UsingStatementNode node) =>
         // Swift has no exact equivalent — emit a defer-block stand-in.
         $"defer {{ {Visit(node.Resource)} }}\n{Visit(node.Body)}";
@@ -550,21 +620,36 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         return $"catch let {exVar} {{\n{IndentLines(Visit(node.Body), 1)}\n}}";
     }
 
+    /// <inheritdoc/>
+    /// <exception cref="NotSupportedException">This renderer requires a Swift-specific type declaration.</exception>
     public override string VisitTypeDeclaration(TypeDeclarationNode node) =>
         throw new NotSupportedException("TypeDeclarationNode not supported by Swift renderer");
 
+    /// <inheritdoc/>
     public override string VisitPropertyDeclaration(PropertyDeclarationNode node) => VisitDefault(node);
+    /// <inheritdoc/>
     public override string VisitMethodDeclaration(MethodDeclarationNode node) => VisitDefault(node);
+    /// <inheritdoc/>
     public override string VisitParameterDeclaration(ParameterDeclarationNode node) => VisitDefault(node);
+    /// <inheritdoc/>
     public override string VisitEnumMemberDeclaration(EnumMemberDeclarationNode node) => VisitDefault(node);
+    /// <inheritdoc/>
     public override string VisitEnumDeclaration(EnumDeclarationNode node) => VisitDefault(node);
+    /// <inheritdoc/>
     public override string VisitInterfaceDeclaration(InterfaceDeclarationNode node) => VisitDefault(node);
 
     // ------------- Helpers -------------
 
+    /// <summary>Computes the whitespace prefix for a nested declaration.</summary>
+    /// <param name="level">The number of enclosing scopes.</param>
+    /// <returns>The indentation prefix.</returns>
     private static string Indent(int level) =>
         level <= 0 ? string.Empty : new string(' ', level * IndentSize);
 
+    /// <summary>Writes Swift documentation with a separate prefix for each line.</summary>
+    /// <param name="sb">The destination source buffer.</param>
+    /// <param name="indent">The indentation level of the documented symbol.</param>
+    /// <param name="text">The documentation text.</param>
     private static void AppendDocComment(StringBuilder sb, int indent, string text)
     {
         var prefix = Indent(indent);
@@ -585,6 +670,10 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         }
     }
 
+    /// <summary>Converts a literal value into Swift source syntax.</summary>
+    /// <param name="value">The value represented by the expression.</param>
+    /// <param name="kind">The literal category, when known.</param>
+    /// <returns>The printed literal including any string delimiters.</returns>
     private static string RenderLiteralValue(object? value, LiteralKind? kind = null)
     {
         if (value == null) return "nil";
@@ -597,6 +686,9 @@ public sealed class SwiftAstRenderer : SwiftAstVisitorBase<string>, ISwiftAstRen
         };
     }
 
+    /// <summary>Escapes source characters in the literal portions of Swift strings.</summary>
+    /// <param name="s">The original text.</param>
+    /// <returns>The escaped text without delimiters.</returns>
     private static string EscapeStringLiteral(string s) =>
         s.Replace("\\", "\\\\", StringComparison.Ordinal)
          .Replace("\"", "\\\"", StringComparison.Ordinal)

@@ -20,9 +20,14 @@ namespace ValIO.Generators.Dart.Ast.Builders;
 /// </summary>
 public sealed class DioClientAstBuilder
 {
+    /// <summary>Converts operation and parameter names to Dart identifiers.</summary>
     private readonly INamingConverter _namingConverter;
+    /// <summary>Maps the selected request and response representations to Dart types.</summary>
     private readonly DartIrTypeMapper _typeMapper;
 
+    /// <summary>Creates the service builder with the same naming and type policies as the generated models.</summary>
+    /// <param name="namingConverter">The naming rules used by the Dart plugin.</param>
+    /// <param name="typeMapper">The shared IR type mapper.</param>
     public DioClientAstBuilder(INamingConverter namingConverter, DartIrTypeMapper typeMapper)
     {
         _namingConverter = namingConverter;
@@ -34,6 +39,7 @@ public sealed class DioClientAstBuilder
     /// <param name="context">The original model and enum names in the document.</param>
     /// <param name="diagnostics">Whether to generate the Dio diagnostic observer.</param>
     /// <returns>The service source declaration and its imports.</returns>
+    /// <exception cref="NotSupportedException">The operation declares a path encoding that cannot be represented.</exception>
     public DartFileNode BuildFile(IrClient client, IrDocumentContext context, bool diagnostics = false)
     {
         var serviceName = _namingConverter.ToPascalCase(client.Name) + "Service";
@@ -102,12 +108,11 @@ public sealed class DioClientAstBuilder
         var success = successes.Select(response => (Response: response, Body: ResponseBodyType(response)))
             .FirstOrDefault(candidate => candidate.Body is not null);
         var payloadType = success.Body is { } type ? _typeMapper.MapType(type) : null;
-        var bodylessStatuses = successes.Where(IsBodylessResponse)
-            .Select(response => ParseStatus(response.StatusCode)).OfType<int>().Distinct().ToArray();
-        var result = payloadType is null ? Type("void") : bodylessStatuses.Length > 0 && payloadType is not NullableTypeNode
+        var emptyBranches = BodylessBranches(successes, diagnostics ? "_valioResponse" : "response");
+        var result = payloadType is null ? Type("void") : emptyBranches.Count > 0 && payloadType is not NullableTypeNode
             ? new NullableTypeNode(payloadType) : payloadType;
         var returnType = new GenericTypeNode(new("Future"), [result]);
-        var body = BuildBody(operation, payloadType, ResponseMode(success.Response), bodylessStatuses, safeMethodName, diagnostics);
+        var body = BuildBody(operation, payloadType, ResponseMode(success.Response), emptyBranches, safeMethodName, diagnostics);
 
         return new DartMethodNode(
             new IdentifierNode(safeMethodName),
@@ -133,6 +138,7 @@ public sealed class DioClientAstBuilder
     /// <summary>Maps an omittable Dart argument to a type that can hold its implicit null default.</summary>
     /// <param name="wireType">The declared OpenAPI type.</param>
     /// <param name="required">Whether the argument must be provided.</param>
+    /// <returns>The Dart parameter type including its presence semantics.</returns>
     private TypeNode BuildParameterType(IrType wireType, bool required)
     {
         var type = _typeMapper.MapType(wireType);
@@ -151,6 +157,39 @@ public sealed class DioClientAstBuilder
     private static bool IsBodylessResponse(IrResponse response) => response.StatusCode is "204" or "205" ||
         (response.ContentTypes.Count == 0 && response.MediaTypes.Count == 0 &&
             response.Type is null or IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.Void });
+
+    /// <summary>Resolves exact success statuses before a 2XX range without weakening validation of typed bodies.</summary>
+    /// <param name="successes">The declared successful responses.</param>
+    /// <param name="responseName">The binding receiving Dio's response.</param>
+    /// <returns>The status checks to execute before validating response data.</returns>
+    private static IReadOnlyList<StatementNode> BodylessBranches(IReadOnlyList<IrResponse> successes, string responseName)
+    {
+        var range = successes.FirstOrDefault(response => response.StatusCode.Equals("2XX", StringComparison.OrdinalIgnoreCase));
+        var emptyRange = range != null && IsBodylessResponse(range);
+        var codes = successes.Where(response => IsBodylessResponse(response) != emptyRange)
+            .Select(response => ParseStatus(response.StatusCode)).OfType<int>().ToHashSet();
+        var status = new MemberAccessExpressionNode(Ref(responseName), new("statusCode"));
+        var nil = new LiteralExpressionNode(null, LiteralKind.Null);
+        var empty = new BlockNode([new ReturnStatementNode(nil)]);
+        if (emptyRange)
+        {
+            var value = Ref("_valioStatus");
+            ExpressionNode condition = new BinaryExpressionNode(value, BinaryOperator.NotEqual, nil);
+            condition = new BinaryExpressionNode(condition, BinaryOperator.LogicalAnd,
+                new BinaryExpressionNode(value, BinaryOperator.GreaterThanOrEqual, new LiteralExpressionNode(200, LiteralKind.Number)));
+            condition = new BinaryExpressionNode(condition, BinaryOperator.LogicalAnd,
+                new BinaryExpressionNode(value, BinaryOperator.LessThan, new LiteralExpressionNode(300, LiteralKind.Number)));
+            foreach (var code in codes.Order())
+                condition = new BinaryExpressionNode(condition, BinaryOperator.LogicalAnd,
+                    new BinaryExpressionNode(value, BinaryOperator.NotEqual, new LiteralExpressionNode(code, LiteralKind.Number)));
+            return [new VariableDeclarationStatementNode(value.Identifier, initializer: status), new IfStatementNode(condition, empty)];
+        }
+
+        if (range != null)
+            codes.UnionWith([204, 205]);
+        return codes.Order().Select(code => (StatementNode)new IfStatementNode(
+            new BinaryExpressionNode(status, BinaryOperator.Equal, new LiteralExpressionNode(code, LiteralKind.Number)), empty)).ToArray();
+    }
 
     /// <summary>Gets the primary declared representation without changing media selection order.</summary>
     /// <param name="response">The response whose primary media type is needed.</param>
@@ -224,12 +263,12 @@ public sealed class DioClientAstBuilder
     /// <param name="operation">The HTTP operation.</param>
     /// <param name="payloadType">The expected Dio data type, if a response body is declared.</param>
     /// <param name="responseMode">The native Dio decoder for the selected response, if required.</param>
-    /// <param name="bodylessStatuses">The declared concrete statuses that return before payload validation.</param>
+    /// <param name="emptyBranches">The success status checks that precede payload validation.</param>
     /// <param name="methodName">The emitted method name used in diagnostics.</param>
     /// <param name="diagnostics">Whether to observe diagnostic stages around the Dio invocation.</param>
     /// <returns>The typed method body.</returns>
     private BlockNode BuildBody(IrOperation operation, TypeNode? payloadType, string? responseMode,
-        IReadOnlyList<int> bodylessStatuses, string methodName, bool diagnostics)
+        IReadOnlyList<StatementNode> emptyBranches, string methodName, bool diagnostics)
     {
         var statements = new List<StatementNode>();
         foreach (var parameter in operation.PathParameters)
@@ -239,7 +278,10 @@ public sealed class DioClientAstBuilder
         if (diagnostics)
             statements.Add(Observe("serializing"));
 
-        var arguments = new List<ExpressionNode> { OpenApiPathExpressionBuilder.Build(operation, EncodePathParameter) };
+        var path = OpenApiPathExpressionBuilder.Build(operation, parameter => EncodePathParameter(parameter, statements));
+        if (path.Parts.OfType<LiteralExpressionNode>().Any(part => part.Value is string text && (text.Contains('{') || text.Contains('}'))))
+            throw new NotSupportedException("Dart path templates require a declaration for each placeholder.");
+        var arguments = new List<ExpressionNode> { path };
         var method = operation.HttpMethod.ToLowerInvariant();
 
         var member = method;
@@ -289,12 +331,7 @@ public sealed class DioClientAstBuilder
 
         if (hasPayload)
         {
-            foreach (var statusCode in bodylessStatuses)
-            {
-                var status = new MemberAccessExpressionNode(Ref(responseName), new("statusCode"));
-                var matches = new BinaryExpressionNode(status, BinaryOperator.Equal, new LiteralExpressionNode(statusCode, LiteralKind.Number));
-                statements.Add(new IfStatementNode(matches, new BlockNode([new ReturnStatementNode(new LiteralExpressionNode(null, LiteralKind.Null))])));
-            }
+            statements.AddRange(emptyBranches);
 
             ExpressionNode data = new MemberAccessExpressionNode(Ref(responseName), new("data"));
             if (diagnostics)
@@ -337,13 +374,52 @@ public sealed class DioClientAstBuilder
         return new DartMapLiteralNode(Type("String"), Type("dynamic"), entries);
     }
 
-    /// <summary>Encodes one path argument without escaping separators in the route template.</summary>
+    /// <summary>Encodes path values individually before joining them with the declared style's delimiters.</summary>
     /// <param name="parameter">The source parameter substituted for one placeholder.</param>
-    /// <returns>A call encoding the string form as one URI component.</returns>
-    private CallExpressionNode EncodePathParameter(IrParameter parameter)
+    /// <param name="statements">The operation body receiving any array encoding loop.</param>
+    /// <returns>The encoded scalar or joined collection at the placeholder position.</returns>
+    /// <exception cref="NotSupportedException">The style or collection element cannot be serialized as a path value.</exception>
+    private ExpressionNode EncodePathParameter(IrParameter parameter, List<StatementNode> statements)
     {
+        var prefix = parameter.Style switch
+        {
+            null or IrParameterStyle.Simple => "",
+            IrParameterStyle.Label => ".",
+            IrParameterStyle.Matrix => ";" + Uri.EscapeDataString(parameter.OriginalName) + "=",
+            _ => throw new NotSupportedException("Dart path parameters require simple, label or matrix style."),
+        };
         var argument = Ref(ParameterName(parameter));
-        var text = new CallExpressionNode(new MemberAccessExpressionNode(argument, new("toString")));
+        ExpressionNode value;
+        if (IrTypeQueries.UnwrapNullableOptional(parameter.Type) is IrArrayType array)
+        {
+            if (!parameter.IsRequired || parameter.Type is not IrArrayType ||
+                array.ElementType is not IrPrimitiveType { PrimitiveKind: IrPrimitiveKind.String or IrPrimitiveKind.Uuid
+                or IrPrimitiveKind.Integer or IrPrimitiveKind.Long or IrPrimitiveKind.Number or IrPrimitiveKind.Boolean })
+                throw new NotSupportedException($"Dart path array '{parameter.OriginalName}' must be required and contain non-null strings, UUIDs, numbers or booleans.");
+            var parts = Ref("_valioPath" + statements.Count);
+            var list = new DartTypeExpressionNode(new GenericTypeNode(new("List"), [Type("String")]));
+            var create = new CallExpressionNode(new MemberAccessExpressionNode(list, new("empty")),
+                [Named("growable", new LiteralExpressionNode(true, LiteralKind.Boolean))]);
+            statements.Add(new VariableDeclarationStatementNode(parts.Identifier, initializer: create));
+            var item = Ref("_valioItem");
+            var append = new CallExpressionNode(new MemberAccessExpressionNode(parts, new("add")), [EncodePathValue(item)]);
+            statements.Add(new ForEachStatementNode(item.Identifier, argument, new BlockNode([new ExpressionStatementNode(append)])));
+            var separator = parameter.Explode == true && prefix.Length > 0 ? prefix : ",";
+            value = new CallExpressionNode(new MemberAccessExpressionNode(parts, new("join")), [Text(separator)]);
+        }
+        else
+        {
+            value = EncodePathValue(argument);
+        }
+        return prefix.Length == 0 ? value : new BinaryExpressionNode(Text(prefix), BinaryOperator.Add, value);
+    }
+
+    /// <summary>Escapes a scalar as a URI component without allowing it to introduce path delimiters.</summary>
+    /// <param name="value">The scalar or current collection item.</param>
+    /// <returns>A Dart URI component encoding call.</returns>
+    private static CallExpressionNode EncodePathValue(ExpressionNode value)
+    {
+        var text = new CallExpressionNode(new MemberAccessExpressionNode(value, new("toString")));
         return new CallExpressionNode(new MemberAccessExpressionNode(Ref("Uri"), new("encodeComponent")), [text]);
     }
 
