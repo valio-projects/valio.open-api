@@ -80,6 +80,30 @@ public sealed class DateTimeProviderTests
                 const changed = instant.setZone("UTC-05:00").plus({ milliseconds: 1 });
                 assert.equal(z.encode(codec, changed), "2024-02-28T19:32:03.124Z");
                 assert.equal(z.safeEncode(codec, DateTime.invalid("invalid")).success, false);
+                const tooLarge = Object.create(instant, { toMillis: { value: () => 8640000000000001 } });
+                assert.ok(DateTime.isDateTime(tooLarge));
+                assert.equal(isValioInstant(tooLarge), false);
+                assert.equal(z.safeEncode(codec, tooLarge).success, false);
+                let reads = 0;
+                const changedAfterCheck = Object.create(instant, { toMillis: { value: () => {
+                    if (++reads === 1) return instant.toMillis();
+                    throw new Error("private provider detail");
+                } } });
+                const nested = z.object({ when: codec });
+                const failed = z.safeEncode(nested, { when: changedAfterCheck });
+                assert.equal(failed.success, false);
+                assert.deepEqual(failed.error.issues[0].path, ["when"]);
+                assert.equal(failed.error.issues[0].message, "Expected a valid RFC 3339 date-time.");
+                const original = DateTime.fromMillis;
+                try {
+                    DateTime.fromMillis = () => { throw new RangeError("private provider detail"); };
+                    const rejected = nested.safeParse({ when: text });
+                    assert.equal(rejected.success, false);
+                    assert.deepEqual(rejected.error.issues[0].path, ["when"]);
+                    assert.equal(rejected.error.issues[0].message, "Expected a valid RFC 3339 date-time.");
+                } finally {
+                    DateTime.fromMillis = original;
+                }
             }
             for (const invalid of ["2024-02-30T00:00:00Z", "2024-01-01T00:00:00", "2016-12-31T23:59:60Z",
                 "2024-01-01T00:00:00+05:30:01", "2024-01-01T00:00:00+24:00", text + "[Asia/Kolkata]", null]) {

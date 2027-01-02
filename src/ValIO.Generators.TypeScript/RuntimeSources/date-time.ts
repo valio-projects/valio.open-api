@@ -3,6 +3,14 @@
 const dateTimePattern = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[Tt]([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.(\d+))?(?:[Zz]|([+-])([01]\d|2[0-3]):([0-5]\d))$/;
 const wireValues = new WeakMap<object, { value: string; timestamp: number }>();
 
+// All millisecond providers serialize new instants with Date.toISOString, subject to ECMAScript TimeClip.
+const timestampLimit = 8_640_000_000_000_000;
+
+/** Reject stale or unsupported provider values before the native date conversion can throw. */
+export function isValioTimestamp(timestamp: number): boolean {
+    return Number.isInteger(timestamp) && Math.abs(timestamp) <= timestampLimit;
+}
+
 /** Parses calendar fields and the explicit offset into epoch milliseconds. */
 function parseTimestamp(value: string): number | undefined {
     if (typeof value !== "string") return undefined;

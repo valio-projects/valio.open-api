@@ -12,13 +12,24 @@ export const valioDateTimeCodec = z.codec(
     z.custom<ValioInstant>(isValioInstant, "Expected a valid date-time instant."),
     {
         decode(value, context) {
-            const instant = parseValioDateTime(value);
-            if (instant !== undefined) return instant;
-
+            try {
+                const instant = parseValioDateTime(value);
+                if (instant !== undefined) return instant;
+            } catch {
+                // A provider can reject an otherwise valid wire value under its application settings.
+            }
             context.issues.push({ code: "custom", input: value, message: dateTimeError });
             return z.NEVER;
         },
-        encode: formatValioDateTime,
+        encode(value, context) {
+            try {
+                return formatValioDateTime(value);
+            } catch {
+                // The provider may have changed since validation. Preserve Zod's nested issue path.
+                context.issues.push({ code: "custom", input: value, message: dateTimeError });
+                return z.NEVER;
+            }
+        },
     },
 );
 

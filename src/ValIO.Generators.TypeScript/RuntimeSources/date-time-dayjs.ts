@@ -3,14 +3,12 @@
 import * as dayjsModule from "dayjs";
 import type { Dayjs } from "dayjs";
 import * as utcModule from "dayjs/plugin/utc.js";
-import { formatDateTime, parseDateTime } from "./date-time";
+import { formatDateTime, isValioTimestamp, parseDateTime } from "./date-time";
 
 // Node ESM wraps CommonJS exports in a namespace. A CommonJS build may receive the exports directly.
 const dayjs = ("default" in dayjsModule ? dayjsModule.default : dayjsModule) as typeof import("dayjs");
 const utc = ("default" in utcModule ? utcModule.default : utcModule) as typeof import("dayjs/plugin/utc.js");
 dayjs.extend(utc);
-
-const dateTimestampLimit = 8_640_000_000_000_000;
 
 /** A Day.js instant obtained from an RFC 3339 date-time or supplied by the caller. */
 export type ValioInstant = Dayjs;
@@ -19,8 +17,7 @@ export type ValioInstant = Dayjs;
 export function isValioInstant(value: unknown): value is ValioInstant {
     try {
         if (!dayjs.isDayjs(value) || !value.isValid()) return false;
-        const timestamp = value.valueOf();
-        return Number.isInteger(timestamp) && Math.abs(timestamp) <= dateTimestampLimit;
+        return isValioTimestamp(value.valueOf());
     } catch {
         return false;
     }
