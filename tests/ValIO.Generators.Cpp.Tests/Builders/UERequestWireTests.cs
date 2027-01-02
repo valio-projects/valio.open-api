@@ -38,6 +38,22 @@ public sealed class UERequestWireTests
         undeclared.Should().Throw<NotSupportedException>();
     }
 
+    /// <summary>Escapes simple arrays once per element before reusing the joined value for each placeholder.</summary>
+    [Test]
+    public void RepeatedSimpleArrayPreservesDelimitersOutsideTheEncodedItems()
+    {
+        var source = Render("/assets/{keys}/{keys}", path: [new()
+        {
+            Name = "keys", OriginalName = "keys", Type = new IrArrayType { ElementType = Text },
+            IsRequired = true, Style = IrParameterStyle.Simple, Explode = true
+        }]).Source;
+
+        source.Should().Contain("Parts0.Add(FValIOQueryStringBuilder::EncodeComponent(Item))", Exactly.Once())
+            .And.Contain("const FString Segment0 = FString::Join(Parts0, TEXT(\",\"));", Exactly.Once())
+            .And.Contain("FString(TEXT(\"/assets/\")) + Segment0 + TEXT(\"/\") + Segment0")
+            .And.NotContain("EncodeComponent(Segment0)");
+    }
+
     /// <summary>Separates the punctuation of an OpenAPI path style from the raw values it delimits.</summary>
     /// <param name="style">The serialization style on the path declaration.</param>
     /// <param name="explode">Whether a collection repeats the prefix between elements.</param>

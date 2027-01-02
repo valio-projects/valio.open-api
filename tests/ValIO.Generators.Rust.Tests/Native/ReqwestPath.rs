@@ -25,6 +25,16 @@ fn style_punctuation_is_added_after_each_value_is_encoded() {
 }
 
 #[test]
+fn repeated_simple_arrays_keep_the_commas_outside_the_escaped_items() {
+    let encoded = segment(["a/b", "?", "#", "%", "literal,comma"], "", ",");
+    let path = format!("assets/{encoded}/{encoded}");
+    assert_eq!(
+        url("https://example.test", path),
+        "https://example.test/assets/a%2Fb,%3F,%23,%25,literal%2Ccomma/a%2Fb,%3F,%23,%25,literal%2Ccomma"
+    );
+}
+
+#[test]
 fn a_dot_only_component_cannot_select_another_resource() {
     for path in ["items/.", "items/../info"] {
         assert!(url("https://example.test", path.to_owned()).is_empty());

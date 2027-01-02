@@ -39,21 +39,22 @@ public sealed class ReqwestClientAstBuilder(INamingConverter namingConverter, Ru
     /// <exception cref="NotSupportedException">An operation uses an unsupported path style or unresolved placeholder.</exception>
     public RustFileNode BuildFile(IrClient client, IrDocumentContext context, bool transportDiagnostics)
     {
-        var functions = client.Operations.Select(operation => BuildOperationFunction(operation)).ToList();
+        var operations = client.Operations.Select(operation => (Operation: operation, Plan: new ReqwestResponsePlan(operation))).ToArray();
+        var functions = operations.Select(item => BuildOperationFunction(item.Operation, item.Plan)).ToList();
         if (transportDiagnostics)
         {
             var names = functions.Select(function => function.Name.Name).ToHashSet(StringComparer.Ordinal);
-            foreach (var operation in client.Operations)
+            foreach (var (operation, plan) in operations)
             {
                 var name = UniqueName(namingConverter.ToSnakeCase(operation.MethodName) + "_with_diagnostics", names);
-                functions.Add(BuildOperationFunction(operation, name));
+                functions.Add(BuildOperationFunction(operation, plan, name));
             }
         }
 
-        var types = client.Operations.SelectMany(operation => operation.PathParameters.Concat(operation.QueryParameters)
+        var types = operations.SelectMany(item => item.Operation.PathParameters.Concat(item.Operation.QueryParameters)
             .Select(parameter => parameter.Type)
-            .Concat(operation.Responses.Select(response => response.Type).OfType<IrType>())
-            .Concat(operation.RequestBody is { } request ? [request.Type] : []));
+            .Concat(item.Plan.Payload is { } payload ? [payload] : [])
+            .Concat(item.Operation.RequestBody is { } request ? [request.Type] : []));
         IReadOnlyList<ImportNode> uses = [new([new("Client")], "reqwest"), .. RustImports.Models(context, namingConverter, types)];
         IReadOnlyList<DeclarationNode> declarations = client.Operations.Any(operation => operation.PathParameters.Count > 0)
             ? [new RustExternalModuleNode(new("__valio_path"), "../valio_path.rs"), .. functions]
@@ -63,10 +64,11 @@ public sealed class ReqwestClientAstBuilder(INamingConverter namingConverter, Ru
 
     /// <summary>Builds the declared function and its request body for one HTTP operation.</summary>
     /// <param name="op">The source operation.</param>
+    /// <param name="plan">The success status and representation policy shared by all entry points.</param>
     /// <param name="diagnosticMethod">The name of the observer entry point, if this function takes an observer.</param>
     /// <returns>The typed function declaration.</returns>
     /// <exception cref="NotSupportedException">The operation uses an unsupported path style or unresolved placeholder.</exception>
-    private RustFunctionNode BuildOperationFunction(IrOperation op, string? diagnosticMethod = null)
+    private RustFunctionNode BuildOperationFunction(IrOperation op, ReqwestResponsePlan plan, string? diagnosticMethod = null)
     {
         var methodName = RustReservedNames.Avoid(namingConverter.ToSnakeCase(op.MethodName));
         var parameters = new List<RustParameter>
@@ -111,30 +113,17 @@ public sealed class ReqwestClientAstBuilder(INamingConverter namingConverter, Ru
             parameters.Add(new RustParameter(observerName, EnsureOption(observer)));
         }
 
-        // Pick first 2xx response as success.
-        var successResponse = op.Responses.FirstOrDefault(r => r.StatusCode.StartsWith("2", StringComparison.Ordinal));
-        TypeNode? successType = null;
-        bool isVoidReturn = successResponse?.Type == null;
-        bool isBinaryReturn = false;
-        if (successResponse?.Type != null)
-        {
-            successType = typeMapper.MapType(successResponse.Type);
-            isBinaryReturn = successResponse.Type is IrPrimitiveType
-            {
-                PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File,
-            };
-        }
-
-        // Wrap success in Result<T, reqwest::Error>.
-        var unitType = new RustUnitTypeNode();
-        var returnInner = successType ?? unitType;
+        // HTTP absence and a present JSON null occupy independent Option layers.
+        TypeNode returnInner = plan.Payload is null ? new RustUnitTypeNode() : typeMapper.MapType(plan.Payload);
+        if (plan.Optional)
+            returnInner = new GenericTypeNode(new("Option"), [returnInner]);
         var returnType = new GenericTypeNode(
             new IdentifierNode("Result"),
             ImmutableList.Create<TypeNode>(
                 returnInner,
                 new SimpleTypeNode(new IdentifierNode("reqwest::Error"), isPrimitive: true)));
 
-        var (body, result) = BuildBody(op, arguments, isVoidReturn, isBinaryReturn, callName, observerName);
+        var (body, result) = BuildBody(op, arguments, plan, callName, observerName);
 
         return new RustFunctionNode(
             new IdentifierNode(diagnosticMethod ?? methodName),
@@ -149,15 +138,14 @@ public sealed class ReqwestClientAstBuilder(INamingConverter namingConverter, Ru
     /// <summary>Builds the typed request, response bindings, and function result.</summary>
     /// <param name="op">The source HTTP operation.</param>
     /// <param name="arguments">Unique argument names retained across the signature, path and query serialization.</param>
-    /// <param name="isVoidReturn">Whether the response has no payload.</param>
-    /// <param name="isBinaryReturn">Whether the response body is buffered as bytes.</param>
+    /// <param name="plan">The status policy and selected body schema for this operation.</param>
     /// <param name="callName">The diagnostic context binding for an observer entry point.</param>
     /// <param name="observerName">The observer parameter for an observer entry point.</param>
     /// <returns>The body statements and the tail expression returned by the function.</returns>
     /// <exception cref="NotSupportedException">The operation uses an unsupported path style or unresolved placeholder.</exception>
-    private (BlockNode Body, ExpressionNode Result) BuildBody(
-        IrOperation op, IReadOnlyDictionary<IrParameter, string> arguments,
-        bool isVoidReturn, bool isBinaryReturn, string? callName, string? observerName)
+    private static (BlockNode Body, ExpressionNode Result) BuildBody(
+        IrOperation op, Dictionary<IrParameter, string> arguments,
+        ReqwestResponsePlan plan, string? callName, string? observerName)
     {
         var method = op.HttpMethod.ToLowerInvariant();
         var client = Ref("client");
@@ -209,21 +197,50 @@ public sealed class ReqwestClientAstBuilder(INamingConverter namingConverter, Ru
         var checkedStatus = diagnostic is null
             ? TryWithoutUrl(Call(Member(response, "error_for_status")))
             : new RustTryNode(Call(Member(diagnostic, "check_status"), response));
-        if (isVoidReturn)
+        if (plan.Payload is null)
         {
             statements.Add(new ExpressionStatementNode(checkedStatus));
             return (new BlockNode(statements), Call(Ref("Ok"), new RustTupleNode([])));
         }
 
         statements.Add(new RustLetNode(new("checked_response"), checkedStatus, null, false));
+        if (plan.Optional)
+            AddEmptyResponseGuard(statements, plan);
+        var isBinaryReturn = plan.Payload is IrPrimitiveType
+        {
+            PrimitiveKind: IrPrimitiveKind.Binary or IrPrimitiveKind.ByteArray or IrPrimitiveKind.File
+        };
         var receive = Call(Member(Ref("checked_response"), isBinaryReturn ? "bytes" : "json"));
         if (diagnostic is not null)
             receive = Call(Member(diagnostic, "read"), receive, new LiteralExpressionNode(!isBinaryReturn, LiteralKind.Boolean));
         var decode = new AwaitExpressionNode(receive);
         var resultName = isBinaryReturn ? "bytes" : "parsed";
         statements.Add(new RustLetNode(new(resultName), diagnostic is null ? TryWithoutUrl(decode) : new RustTryNode(decode), null, false));
-        var result = Ref(resultName);
-        return (new BlockNode(statements), Call(Ref("Ok"), isBinaryReturn ? Call(Member(result, "to_vec")) : result));
+        ExpressionNode result = Ref(resultName);
+        if (isBinaryReturn)
+            result = Call(Member(result, "to_vec"));
+        if (plan.Optional)
+            result = Call(Ref("Some"), result);
+        return (new BlockNode(statements), Call(Ref("Ok"), result));
+    }
+
+    /// <summary>Returns None for a documented empty response before selecting the JSON or byte reader.</summary>
+    /// <param name="statements">The operation body after Reqwest's native status check.</param>
+    /// <param name="plan">The explicit status codes overriding the declared success range.</param>
+    private static void AddEmptyResponseGuard(List<StatementNode> statements, ReqwestResponsePlan plan)
+    {
+        var responseStatus = Call(Member(Ref("checked_response"), "status"));
+        var status = Ref("status");
+        statements.Add(new RustLetNode(status.Identifier, Call(Member(responseStatus, "as_u16")), null, false));
+        var comparison = plan.EmptyRange ? BinaryOperator.NotEqual : BinaryOperator.Equal;
+        var combine = plan.EmptyRange ? BinaryOperator.LogicalAnd : BinaryOperator.LogicalOr;
+        ExpressionNode? guard = plan.EmptyRange ? Call(Member(responseStatus, "is_success")) : null;
+        foreach (var code in plan.Overrides)
+        {
+            var matches = new BinaryExpressionNode(status, comparison, new LiteralExpressionNode(code, LiteralKind.Number));
+            guard = guard is null ? matches : new BinaryExpressionNode(guard, combine, matches);
+        }
+        statements.Add(new IfStatementNode(guard!, new BlockNode([new ReturnStatementNode(Call(Ref("Ok"), Ref("None")))])));
     }
 
     /// <summary>Builds the request URL from static path fragments and individually escaped argument bindings.</summary>
@@ -232,7 +249,7 @@ public sealed class ReqwestClientAstBuilder(INamingConverter namingConverter, Ru
     /// <param name="statements">The body that owns reusable escaped path segments.</param>
     /// <returns>The URL expression used by the Reqwest builder.</returns>
     /// <exception cref="NotSupportedException">The route contains an unsupported serialization style or unresolved placeholder.</exception>
-    private static ExpressionNode BuildUrl(IrOperation operation, IReadOnlyDictionary<IrParameter, string> arguments,
+    private static ExpressionNode BuildUrl(IrOperation operation, Dictionary<IrParameter, string> arguments,
         List<StatementNode> statements)
     {
         var names = arguments.Values.ToHashSet(StringComparer.Ordinal);

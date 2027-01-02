@@ -147,6 +147,24 @@ public sealed class UEClientResultTests
         parse.Should().Contain("Out.BodyDefault = ", Exactly.Once()).And.NotContain("response.unexpected_status");
     }
 
+    /// <summary>Confirms an empty success range cannot mask an exact JSON payload or borrow a default error schema.</summary>
+    [Test]
+    public void EmptyRangeDoesNotConsumeTheExactPayloadOrTheDefaultError()
+    {
+        var (_, result, parse, _) = Render([
+            new() { StatusCode = "2XX" },
+            new() { StatusCode = "205", Type = Bytes, ContentTypes = ["application/octet-stream"] },
+            new() { StatusCode = "200", Type = Bytes, ContentTypes = ["application/json"] },
+            new() { StatusCode = "default", Type = Bytes, ContentTypes = ["application/octet-stream"] }
+        ]);
+        result.Should().Contain("FString SuccessBody;").And.Contain("TArray<uint8> BodyDefault;")
+            .And.NotContain(" Body205;").And.NotContain(" Body2XX;");
+        InOrder(parse, "if (bIsResponseSuccess)", "if (Response.StatusCode == 200)", "Out.SuccessBody = MoveTemp(DecodedBody);",
+            "return Out;", "if (Response.StatusCode == 205)", "return Out;", "if (Response.StatusCode / 100 == 2)", "return Out;",
+            "if (bHasHttpError)", "Out.BodyDefault = Response.BodyBytes;");
+        parse.Should().Contain("Out.BodyDefault = ", Exactly.Once()).And.NotContain("response.unexpected_status");
+    }
+
     /// <summary>Checks that a status range or default tests whether the matched status permits content.</summary>
     /// <param name="selector">A declaration that includes both body-bearing and bodyless statuses.</param>
     /// <param name="outcome">The completed exchange branch that uses the declaration.</param>

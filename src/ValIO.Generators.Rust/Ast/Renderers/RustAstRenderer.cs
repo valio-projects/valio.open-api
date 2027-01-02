@@ -407,8 +407,12 @@ public sealed class RustAstRenderer : RustAstVisitorBase<string>, IRustAstRender
     public override string VisitReturnStatement(ReturnStatementNode node) =>
         node.Value == null ? "return;" : $"return {Visit(node.Value)};";
 
+    /// <inheritdoc />
     public override string VisitIfStatement(IfStatementNode node)
     {
+        if (node.ElseBlock is null && node.ThenBlock.Statements is [ReturnStatementNode earlyReturn])
+            return $"if {Visit(node.Condition)} {{ {Visit(earlyReturn)} }}";
+
         var sb = new StringBuilder();
         sb.AppendLine($"if {Visit(node.Condition)} {{");
         sb.AppendLine(Visit(node.ThenBlock));

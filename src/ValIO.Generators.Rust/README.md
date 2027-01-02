@@ -14,6 +14,14 @@ Pass raw path arguments. The generated client percent-encodes each UTF-8 value o
 
 Keep the generated `src/valio_path.rs` alongside the `src/api` directory. Clients with path parameters load this private module automatically. A complete segment of `.` or `..` causes a Reqwest URL error before dispatch because URL parsing would change the selected resource.
 
+## Successful responses
+
+The client checks the HTTP status with Reqwest before reading the body. HEAD and exclusively bodyless operations return `Result<(), reqwest::Error>`. A declared schema on status 204 or 205 has no effect on the payload type.
+
+Operations with both typed and empty successes return `Result<Option<T>, reqwest::Error>`. A `200` with a declared JSON body returns `Some(value)` after decoding. An empty `2XX` range covering other successes returns `None`. Conversely, a typed `2XX` range skips exact empty statuses as well as 204 and 205. A present JSON null stays distinct from a missing body when the schema is nullable.
+
+The generated function selects one success payload type. It uses a `default` schema only when no explicit success code or range is declared.
+
 ## Reqwest transport diagnostics
 
 Set the Rust plugin option `"transportDiagnostics": true` to generate an observer entry point for each operation. The option defaults to `false`.

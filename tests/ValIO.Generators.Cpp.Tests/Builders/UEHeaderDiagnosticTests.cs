@@ -14,6 +14,9 @@ namespace ValIO.Generators.Cpp.Tests.Builders;
 [TestFixture]
 public sealed class UEHeaderDiagnosticTests
 {
+    /// <summary>Two distinct generated operations that can share the same header reader.</summary>
+    private static readonly string[] OperationNames = ["Read", "Fetch"];
+
     /// <summary>Keeps the header reader's resettable output local and uses it only on failure.</summary>
     /// <param name="share">Whether two endpoints share a native header reader.</param>
     [TestCase(false)]
@@ -25,7 +28,7 @@ public sealed class UEHeaderDiagnosticTests
             Name = "X-Note",
             Type = new IrPrimitiveType { PrimitiveKind = IrPrimitiveKind.String },
         };
-        var operations = new[] { "Read", "Fetch" }.Select(name => new IrOperation
+        var operations = OperationNames.Select(name => new IrOperation
         {
             MethodName = name, HttpMethod = "GET", Path = "/" + name,
             PathParameters = [], QueryParameters = [], HeaderParameters = [],
