@@ -144,9 +144,12 @@ public sealed class TypeScriptResultsAstBuilder : AstBuilderBase
             var includeHeaders = IncludeResponseHeaders || StreamBinaryResponses
                 && operation.Responses.Any(response => TypeScriptBinaryResponse.IsBinarySuccess(operation, response));
 
-            foreach (var response in operation.Responses)
+            var variants = TypeScriptResponseBody.Variants(operation, includeOther: true).ToArray();
+            foreach (var response in variants)
             {
-                var statusLiteral = ParseStatusCodeLiteral(response.StatusCode);
+                var statusLiteral = TypeScriptResponseBody.IsSuccessRange(response.StatusCode)
+                    ? RemainingSuccessStatuses(variants)
+                    : ParseStatusCodeLiteral(response.StatusCode);
                 var alternatives = TypeScriptResponseMedia.Alternatives(operation, response);
                 var isStream = StreamBinaryResponses && TypeScriptBinaryResponse.IsBinarySuccess(operation, response);
                 var bodyType = isStream
@@ -156,7 +159,7 @@ public sealed class TypeScriptResultsAstBuilder : AstBuilderBase
                     : response.Type == null
                         ? new SimpleTypeNode(new IdentifierNode("undefined"), isPrimitive: true)
                         : _typeBuilder(response.Type);
-                var isSuccess = IsSuccessStatusCode(response.StatusCode);
+                var isSuccess = TypeScriptResponseBody.IsSuccess(response.StatusCode);
 
                 var variantInterfaceName = ResultVariantInterfaceName(currentOperationName, response.StatusCode);
                 var members = new List<DeclarationNode>
@@ -251,7 +254,7 @@ public sealed class TypeScriptResultsAstBuilder : AstBuilderBase
             declarations.Add(resultTypeAlias);
 
             var modelRefs = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var response in responsesWithType)
+            foreach (var response in variants.Where(response => response.Type != null))
             {
                 var alternatives = TypeScriptResponseMedia.Alternatives(operation, response);
                 if (alternatives.Count == 0)
@@ -287,13 +290,17 @@ public sealed class TypeScriptResultsAstBuilder : AstBuilderBase
                 $"Discriminated-union result types for the {currentOperationName} operation."));
     }
 
-    /// <summary>
-    /// Определяет, является ли status code успешным (2xx)
-    /// </summary>
-    private static bool IsSuccessStatusCode(string statusCode)
+    /// <summary>Excludes exact statuses so narrowing a success to a literal such as 200 selects only its declared body.</summary>
+    /// <param name="variants">The projected responses including any protocol-level no-content overrides.</param>
+    /// <returns>The remaining numeric literals, or never if every status was declared explicitly.</returns>
+    private static TypeNode RemainingSuccessStatuses(IEnumerable<IrResponse> variants)
     {
-        if (statusCode == "default") return false;
-        return int.TryParse(statusCode, out var code) && code >= 200 && code < 300;
+        var exact = variants.Where(response => int.TryParse(response.StatusCode, out _))
+            .Select(response => int.Parse(response.StatusCode)).ToHashSet();
+        var remaining = Enumerable.Range(200, 100).Where(status => !exact.Contains(status))
+            .Select(status => (TypeNode)new SimpleTypeNode(new IdentifierNode("number"), isPrimitive: true, literalValue: status))
+            .ToArray();
+        return remaining.Length == 0 ? new SimpleTypeNode(new IdentifierNode("never"), isPrimitive: true) : new UnionTypeNode(remaining);
     }
 
     /// <summary>

@@ -134,7 +134,7 @@ internal static class TypeScriptRawBody
                     ? Call(Member(Id("JSON"), "parse"), text) : text;
             else
                 continue;
-            ExpressionNode matches = TypeScriptResponseMedia.StatusMatches(status, item.Status);
+            ExpressionNode matches = TypeScriptResponseBody.MatchRepresentation(operation, status, item.Status);
             if (item.Negotiated)
                 matches = new BinaryExpressionNode(matches, BinaryOperator.LogicalAnd, TypeScriptResponseMedia.Matches(item.Name));
             result = new ConditionalExpressionNode(matches, decoder, result);
@@ -149,10 +149,8 @@ internal static class TypeScriptRawBody
     {
         if (operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase))
             yield break;
-        foreach (var response in operation.Responses)
+        foreach (var response in TypeScriptResponseBody.Variants(operation))
         {
-            if (!int.TryParse(response.StatusCode, out var status) || status is 204 or 205 or 304)
-                continue;
             var variants = TypeScriptResponseMedia.Alternatives(operation, response);
             if (variants.Count == 0 && response.Type is { } type)
                 yield return (response.StatusCode, response.MediaTypes.FirstOrDefault()?.Name ?? response.ContentTypes.FirstOrDefault() ?? "", type, false);

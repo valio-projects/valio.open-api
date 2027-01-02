@@ -260,17 +260,14 @@ public partial class TypeScriptAstBuilder
             var responseDataRef = new IdentifierExpressionNode(new IdentifierNode("responseData"));
             var hasResponseData = TypeScriptResponseBody.AddResponseDataAvailability(operation, responseDataRef,
                 statements, preserveFailureMetadata);
-            var responsesWithType = operation.Responses
-                .Where(r => int.TryParse(r.StatusCode, out _))
-                .ToList();
-
-            foreach (var resp in responsesWithType)
+            var resultType = TypeScriptResultsAstBuilder.ComposeResultTypeName(
+                _namingConverter, operation.MethodName, _options?.ResultTypePrefix, _options?.ResultTypeSuffix);
+            foreach (var resp in TypeScriptResponseBody.Variants(operation))
             {
-                var statusCode = int.Parse(resp.StatusCode);
-                var isSuccessful = statusCode >= 200 && statusCode < 300;
+                var isSuccessful = TypeScriptResponseBody.IsSuccess(resp.StatusCode);
                 var parseCall = TypeScriptResponseMedia.SelectBody(operation, resp, variant => BuildStatusResultBody(operation, variant, responseDataRef));
                 var responseBranch = new List<StatementNode>();
-                if (_validation.IsEnabled && !ReferenceEquals(parseCall, responseDataRef))
+                if (_validation.IsEnabled && resp.Type != null && !ReferenceEquals(parseCall, responseDataRef))
                 {
                     if (diagnostics && resp.Type != null)
                         responseBranch.Add(TypeScriptCallDiagnostics.Mark("validating"));
@@ -284,7 +281,7 @@ public partial class TypeScriptAstBuilder
                 var returnObj = new ObjectLiteralExpressionNode(new[]
                 {
                     new PropertyAssignmentNode(new IdentifierNode("status"),
-                        new LiteralExpressionNode(statusCode, LiteralKind.Number)),
+                        TypeScriptResponseBody.ResultStatus(resp, responseStatusRef)),
                     new PropertyAssignmentNode(new IdentifierNode("body"), parseCall),
                     new PropertyAssignmentNode(new IdentifierNode("isSuccessful"),
                         new LiteralExpressionNode(isSuccessful, LiteralKind.Boolean)),
@@ -294,7 +291,8 @@ public partial class TypeScriptAstBuilder
 
                 var condition = TypeScriptResponseBody.MatchStatus(resp, responseStatusRef, hasResponseData);
 
-                responseBranch.Add(new ReturnStatementNode(TypeScriptResponseHeaders.Attach(returnObj, includeResponseHeaders)));
+                responseBranch.Add(new ReturnStatementNode(TypeScriptResponseBody.Result(resp,
+                    TypeScriptResponseHeaders.Attach(returnObj, includeResponseHeaders), resultType)));
                 statements.Add(new IfStatementNode(
                     condition,
                     new BlockNode(responseBranch),

@@ -1449,7 +1449,9 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                 TypeScriptResponseParsing.AddAxiosParser(operation, _options!, statements);
             var bodyStart = statements.Count;
 
-            ExpressionNode responseBody = Member(Id("response"), "data");
+            ExpressionNode responseBody = operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
+                ? Id("undefined")
+                : Member(Id("response"), "data");
             statements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseStatus"),
                 initializer: Member(Id("response"), "status")));
             var responseStatusRef = Id("responseStatus");
@@ -1495,19 +1497,16 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                 statements.Add(new ExpressionStatementNode(new CallExpressionNode(Member(Id("valioCall"), "decoded"), [responseDataRef])));
             var hasResponseData = TypeScriptResponseBody.AddResponseDataAvailability(operation, responseDataRef,
                 statements, preserveFailureMetadata);
-            var responsesWithType = operation.Responses
-                .Where(r => int.TryParse(r.StatusCode, out _))
-                .ToList();
-
-            foreach (var resp in responsesWithType)
+            var resultType = TypeScriptResultsAstBuilder.ComposeResultTypeName(
+                _namingConverter, operation.MethodName, _options?.ResultTypePrefix, _options?.ResultTypeSuffix);
+            foreach (var resp in TypeScriptResponseBody.Variants(operation))
             {
-                var statusCode = int.Parse(resp.StatusCode);
-                var isSuccessful = statusCode >= 200 && statusCode < 300;
+                var isSuccessful = TypeScriptResponseBody.IsSuccess(resp.StatusCode);
                 var parseCall = TypeScriptResponseMedia.SelectBody(operation, resp,
                     variant => BuildStatusResultBody(operation, variant, responseDataRef));
                 if (readsAxiosText && !_validation.IsEnabled && resp.Type is not null)
                     parseCall = DeclaredResultBody(operation, resp, parseCall);
-                if (_validation.IsEnabled && !ReferenceEquals(parseCall, responseDataRef))
+                if (_validation.IsEnabled && resp.Type != null && !ReferenceEquals(parseCall, responseDataRef))
                 {
                     if (parsingPolicy)
                         parseCall = TypeScriptResponseParsing.Parse("schema", parseCall);
@@ -1520,7 +1519,7 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
                 var returnObj = new ObjectLiteralExpressionNode(new[]
                 {
                     new PropertyAssignmentNode(new IdentifierNode("status"),
-                        new LiteralExpressionNode(statusCode, LiteralKind.Number)),
+                        TypeScriptResponseBody.ResultStatus(resp, responseStatusRef)),
                     new PropertyAssignmentNode(new IdentifierNode("body"), parseCall),
                     new PropertyAssignmentNode(new IdentifierNode("isSuccessful"),
                         new LiteralExpressionNode(isSuccessful, LiteralKind.Boolean)),
@@ -1530,7 +1529,8 @@ public partial class TypeScriptAstBuilder : AstBuilderBase, ITypeScriptAstBuilde
 
                 var condition = TypeScriptResponseBody.MatchStatus(resp, responseStatusRef, hasResponseData);
 
-                responseBranch.Add(new ReturnStatementNode(TypeScriptResponseHeaders.Attach(returnObj, includeResponseHeaders)));
+                responseBranch.Add(new ReturnStatementNode(TypeScriptResponseBody.Result(resp,
+                    TypeScriptResponseHeaders.Attach(returnObj, includeResponseHeaders), resultType)));
                 statements.Add(new IfStatementNode(
                     condition,
                     new BlockNode(responseBranch),

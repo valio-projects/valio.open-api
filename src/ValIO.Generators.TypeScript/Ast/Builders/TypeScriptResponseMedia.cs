@@ -18,7 +18,8 @@ internal static class TypeScriptResponseMedia
     internal static IReadOnlyList<IrResponseMediaType> Alternatives(IrOperation operation, IrResponse response)
     {
         if (operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
-            || !int.TryParse(response.StatusCode, out var status) || status is 204 or 205 or 304
+            || (!int.TryParse(response.StatusCode, out var status) && !TypeScriptResponseBody.IsSuccessRange(response.StatusCode))
+            || status is 204 or 205 or 304
             || response.MediaTypes.Count < 2 || response.MediaTypes.Any(media => !IsSupported(media))
             || response.MediaTypes.Select(media => TypeScriptRawBody.Media(media.Name)).Distinct(StringComparer.Ordinal).Count() != response.MediaTypes.Count)
             return [];
@@ -47,7 +48,7 @@ internal static class TypeScriptResponseMedia
     /// <returns>The existing schema inputs followed by the media-specific inputs.</returns>
     internal static IEnumerable<IrResponse> SchemaInputs(IrOperation operation, bool includeAlternatives, bool preservePrimary = false)
     {
-        foreach (var response in operation.Responses.Where(response => int.TryParse(response.StatusCode, out _)))
+        foreach (var response in TypeScriptResponseBody.Variants(operation))
         {
             IReadOnlyList<IrResponseMediaType> alternatives = includeAlternatives ? Alternatives(operation, response) : [];
             if (alternatives.Count == 0 || preservePrimary)
@@ -85,7 +86,8 @@ internal static class TypeScriptResponseMedia
                 new TemplateLiteralPart($"HTTP {variant.StatusCode} unexpected Content-Type: "), new TemplateLiteralPart(Id("responseMediaType"))
             ]);
             statements.Add(new IfStatementNode(
-                new BinaryExpressionNode(StatusMatches(Member(response, statusMember), variant.StatusCode), BinaryOperator.LogicalAnd, unsupported),
+                new BinaryExpressionNode(TypeScriptResponseBody.MatchRepresentation(operation, Member(response, statusMember), variant.StatusCode),
+                    BinaryOperator.LogicalAnd, unsupported),
                 new BlockNode([new ThrowStatementNode(new CallExpressionNode(Id("Error"), [message], isNewExpression: true))])));
         }
     }
@@ -142,12 +144,17 @@ internal static class TypeScriptResponseMedia
         return new ConditionalExpressionNode(new BinaryExpressionNode(hasRawText, BinaryOperator.LogicalAnd, jsonMedia), Call(parser, data), data);
     }
 
-    /// <summary>Matches the received numeric status against a documented status.</summary>
+    /// <summary>Matches a received status after the preceding exact result branches have returned.</summary>
     /// <param name="status">The received HTTP status expression.</param>
-    /// <param name="code">The documented numeric code.</param>
-    /// <returns>The generated status match expression.</returns>
+    /// <param name="code">The documented numeric code or successful range.</param>
+    /// <returns>A numeric equality or the inclusive 2XX interval test.</returns>
     internal static ExpressionNode StatusMatches(ExpressionNode status, string code) =>
-        new BinaryExpressionNode(status, BinaryOperator.Equal, new LiteralExpressionNode(int.Parse(code), LiteralKind.Number));
+        TypeScriptResponseBody.IsSuccessRange(code)
+            ? new BinaryExpressionNode(
+                new BinaryExpressionNode(status, BinaryOperator.GreaterThanOrEqual, new LiteralExpressionNode(200, LiteralKind.Number)),
+                BinaryOperator.LogicalAnd,
+                new BinaryExpressionNode(status, BinaryOperator.LessThan, new LiteralExpressionNode(300, LiteralKind.Number)))
+            : new BinaryExpressionNode(status, BinaryOperator.Equal, new LiteralExpressionNode(int.Parse(code), LiteralKind.Number));
 
     /// <summary>Identifies supported text candidates independently of the first media schema.</summary>
     /// <param name="media">A declared response representation.</param>

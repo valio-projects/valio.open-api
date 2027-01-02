@@ -576,7 +576,7 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
                 new BlockNode([new ThrowStatementNode(new CallExpressionNode(Id("Error"),
                     [String($"HTTP {response.StatusCode} response has no binary stream.")], isNewExpression: true))]));
             statements.Add(new IfStatementNode(TypeScriptResponseMedia.StatusMatches(status, response.StatusCode),
-                new BlockNode([missingStream, BuildStatusResult(operation, int.Parse(response.StatusCode), stream, includeHeaders: true)])));
+                new BlockNode([missingStream, BuildStatusResult(operation, response, stream, includeHeaders: true)])));
         }
     }
 
@@ -594,12 +594,11 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
         var hasResponseData = TypeScriptResponseBody.AddResponseDataAvailability(operation, responseData,
             statements, _includeResponseHeaders || parsingPolicy);
 
-        foreach (var response in operation.Responses.Where(r => int.TryParse(r.StatusCode, out _) && !IsStreamingResponse(operation, r)))
+        foreach (var response in TypeScriptResponseBody.Variants(operation).Where(r => !IsStreamingResponse(operation, r)))
         {
-            var statusCode = int.Parse(response.StatusCode);
             var body = TypeScriptResponseMedia.SelectBody(operation, response, variant => BuildResponseBody(operation, variant, responseData));
             var responseBranch = new List<StatementNode>();
-            if (_validation.IsEnabled && !ReferenceEquals(body, responseData))
+            if (_validation.IsEnabled && response.Type != null && !ReferenceEquals(body, responseData))
             {
                 if (_diagnostics && response.Type != null)
                     responseBranch.Add(TypeScriptCallDiagnostics.Mark("validating"));
@@ -610,7 +609,7 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
             }
 
             body = TypeScriptResponseBody.BindResultBody(body, responseBranch);
-            responseBranch.Add(BuildStatusResult(operation, statusCode, body, includeHeaders));
+            responseBranch.Add(BuildStatusResult(operation, response, body, includeHeaders));
             statements.Add(new IfStatementNode(
                 TypeScriptResponseBody.MatchStatus(response, responseStatus, hasResponseData),
                 new BlockNode(responseBranch)));
@@ -619,14 +618,15 @@ public sealed class NextjsClientAstBuilder : AstBuilderBase
 
     /// <summary>Returns the documented result with the status, body, and optional received headers.</summary>
     /// <param name="operation">The operation providing the result type.</param>
-    /// <param name="statusCode">The received status that matched the declaration.</param>
+    /// <param name="response">The matching exact or range contract.</param>
     /// <param name="body">The unread or decoded body of the response.</param>
     /// <param name="includeHeaders">Whether this operation exposes the received headers.</param>
     /// <returns>A return statement preserving the result discriminants.</returns>
-    private ReturnStatementNode BuildStatusResult(IrOperation operation, int statusCode, ExpressionNode body, bool includeHeaders)
+    private ReturnStatementNode BuildStatusResult(IrOperation operation, IrResponse response, ExpressionNode body, bool includeHeaders)
     {
-        var isSuccessful = statusCode is >= 200 and < 300;
-        var result = TypeScriptResponseHeaders.Attach(Object(("status", Number(statusCode)), ("body", body),
+        var isSuccessful = TypeScriptResponseBody.IsSuccess(response.StatusCode);
+        var status = TypeScriptResponseBody.ResultStatus(response, Id("responseStatus"));
+        var result = TypeScriptResponseHeaders.Attach(Object(("status", status), ("body", body),
             ("isSuccessful", Bool(isSuccessful)), ("isFailed", Bool(!isSuccessful))), includeHeaders);
         return new ReturnStatementNode(new CastExpressionNode(Simple(_resultsBuilder.ResultTypeName(operation.MethodName)),
             result, useAsOperator: true));

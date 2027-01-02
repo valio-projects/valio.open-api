@@ -449,15 +449,14 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
         if (TypeScriptNativePayload.IsRaw(operation))
             responseStatements.Add(new VariableDeclarationStatementNode(new IdentifierNode("responseData"), type: null,
                 initializer: new CastExpressionNode(new SimpleTypeNode(new IdentifierNode("unknown"), isPrimitive: true), decoded, useAsOperator: true)));
-        ExpressionNode payload = TypeScriptNativePayload.IsRaw(operation) ? Id("responseData") : data;
+        ExpressionNode payload = TypeScriptNativePayload.IsRaw(operation) ? Id("responseData")
+            : operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase) ? Id("undefined") : data;
         if (_diagnostics)
             TypeScriptNativeCall.Decoded(responseStatements, payload, _validation.IsEnabled);
-        foreach (var response in operation.Responses.Where(response => int.TryParse(response.StatusCode, out _)))
+        foreach (var response in TypeScriptResponseBody.Variants(operation))
         {
-            var statusCode = int.Parse(response.StatusCode);
-            var successful = statusCode >= 200 && statusCode < 300;
-            ExpressionNode body = response.Type == null || statusCode is 204 or 205 or 304 ||
-                string.Equals(operation.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase)
+            var successful = TypeScriptResponseBody.IsSuccess(response.StatusCode);
+            ExpressionNode body = response.Type == null
                 ? Id("undefined")
                 : TypeScriptResponseMedia.SelectBody(operation, response, variant =>
                 {
@@ -468,12 +467,12 @@ public sealed class AngularServiceAstBuilder : AstBuilderBase
                     }
                     return new CastExpressionNode(_typeBuilder(variant.Type!), payload, useAsOperator: true);
                 });
+            var result = BuildResultObject(TypeScriptResponseBody.ResultStatus(response, status), body, successful);
             responseStatements.Add(new IfStatementNode(
-                new BinaryExpressionNode(status, BinaryOperator.Equal, new LiteralExpressionNode(statusCode, LiteralKind.Number)),
-                new BlockNode(ImmutableList.Create<StatementNode>(new ReturnStatementNode(BuildResultObject(
-                    new LiteralExpressionNode(statusCode, LiteralKind.Number), body, successful))))));
+                TypeScriptResponseMedia.StatusMatches(status, response.StatusCode),
+                new BlockNode([new ReturnStatementNode(TypeScriptResponseBody.Result(response, result, resultTypeName))])));
         }
-        responseStatements.Add(new ReturnStatementNode(BuildResultObject(status, Member(Id("response"), "body"), successful: false)));
+        responseStatements.Add(new ReturnStatementNode(BuildResultObject(status, payload, successful: false)));
         return new ArrowFunctionExpressionNode(
             [parameter],
             new BlockNode(responseStatements.ToImmutableList()),

@@ -101,13 +101,13 @@ internal static class TypeScriptNativePayload
                 ? Call(Member(new CallExpressionNode(Id("TextDecoder"), [], isNewExpression: true), "decode"), bytes)
                 : source;
             json = data;
-            foreach (var item in operation.Responses.Where(item => item.Type != null && int.TryParse(item.StatusCode, out _)))
+            foreach (var item in TypeScriptResponseBody.Variants(operation).Where(item => item.Type != null))
             {
                 if (TypeScriptResponseMedia.Alternatives(operation, item).Count == 0 &&
                     (TypeScriptRawBody.Media(item.ContentTypes.FirstOrDefault()) == "text/plain" ||
                      TypeScriptRawBody.IsBinaryMedia(item.ContentTypes.FirstOrDefault(), item.Type)))
                     continue;
-                json = new ConditionalExpressionNode(TypeScriptResponseMedia.StatusMatches(status, item.StatusCode),
+                json = new ConditionalExpressionNode(TypeScriptResponseBody.MatchRepresentation(operation, status, item.StatusCode),
                     Call(Member(Id("JSON"), "parse"), text), json);
             }
         }

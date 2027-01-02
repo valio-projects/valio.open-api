@@ -360,24 +360,23 @@ public sealed class OFetchClientAstBuilder : AstBuilderBase
         var responseStatus = Member(Id("response"), "status");
         var responseData = Id("responseData");
 
-        foreach (var response in operation.Responses.Where(r => int.TryParse(r.StatusCode, out _)))
+        foreach (var response in TypeScriptResponseBody.Variants(operation))
         {
-            var statusCode = int.Parse(response.StatusCode);
-            var isSuccessful = statusCode >= 200 && statusCode < 300;
+            var isSuccessful = TypeScriptResponseBody.IsSuccess(response.StatusCode);
             var body = TypeScriptResponseMedia.SelectBody(operation, response,
                 variant => BuildResponseBody(operation, variant, responseData));
 
             var returnObject = new CastExpressionNode(
                 Simple(resultTypeName),
                 Object(
-                    ("status", Number(statusCode)),
+                    ("status", TypeScriptResponseBody.ResultStatus(response, responseStatus)),
                     ("body", body),
                     ("isSuccessful", Bool(isSuccessful)),
                     ("isFailed", Bool(!isSuccessful))),
                 useAsOperator: true);
 
             statements.Add(new IfStatementNode(
-                new BinaryExpressionNode(responseStatus, BinaryOperator.Equal, Number(statusCode)),
+                TypeScriptResponseMedia.StatusMatches(responseStatus, response.StatusCode),
                 new BlockNode(ImmutableList.Create<StatementNode>(new ReturnStatementNode(returnObject)))));
         }
     }

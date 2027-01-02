@@ -2,6 +2,7 @@ using ValIO.Core.Ast.Enums;
 using ValIO.Core.Ast.Nodes;
 using ValIO.Core.Ast.Nodes.Expressions;
 using ValIO.Core.Ast.Nodes.Statements;
+using ValIO.Core.Ast.Nodes.Types;
 using ValIO.Core.IR;
 using ValIO.Generators.TypeScript.Ast.Nodes.Expressions;
 using static ValIO.Generators.TypeScript.Validation.ValidationAst;
@@ -11,6 +12,90 @@ namespace ValIO.Generators.TypeScript.Ast.Builders;
 /// <summary>Builds response decoding that respects protocol and documented no-body responses.</summary>
 public static class TypeScriptResponseBody
 {
+    /// <summary>Recognizes the successful response range independently of the spelling preserved by the OpenAPI reader.</summary>
+    /// <param name="code">The documented response key.</param>
+    /// <returns>True for the 2XX range.</returns>
+    internal static bool IsSuccessRange(string code) => code.Equals("2XX", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Classifies numeric successes and the successful range for result discriminants.</summary>
+    /// <param name="code">The documented response key.</param>
+    /// <returns>Whether a matching response represents a documented success.</returns>
+    internal static bool IsSuccess(string code) =>
+        IsSuccessRange(code) || int.TryParse(code, out var value) && value is >= 200 and < 300;
+
+    /// <summary>Projects response contracts for result types, status dispatch and schema selection without modifying the IR.</summary>
+    /// <remarks>Exact matches precede the range irrespective of declaration order. A schema cannot override a protocol-level prohibition on content.</remarks>
+    /// <param name="operation">The endpoint that owns the response declarations.</param>
+    /// <param name="includeOther">Whether to retain existing non-numeric declarations in the public result union.</param>
+    /// <returns>Exact variants and, when declared, the remaining successful range.</returns>
+    internal static IEnumerable<IrResponse> Variants(IrOperation operation, bool includeOther = false)
+    {
+        var head = operation.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase);
+        IrResponse? range = null;
+        foreach (var response in operation.Responses)
+        {
+            if (IsSuccessRange(response.StatusCode))
+            {
+                range = response;
+                continue;
+            }
+            if (!int.TryParse(response.StatusCode, out var status) && !includeOther)
+                continue;
+            yield return head || status is 204 or 205 or 304 ? WithoutBody(response, response.StatusCode) : response;
+        }
+
+        if (range == null)
+            yield break;
+
+        // The range's schema applies to the remaining statuses, except those that prohibit content.
+        if (!head && range.Type != null)
+            foreach (var code in new[] { "204", "205" })
+                if (!operation.Responses.Any(response => response.StatusCode == code))
+                    yield return WithoutBody(range, code);
+        yield return head ? WithoutBody(range, range.StatusCode) : range;
+    }
+
+    /// <summary>Keeps status metadata without exposing or validating a forbidden payload.</summary>
+    /// <param name="response">The original exact or range contract.</param>
+    /// <param name="code">The status covered by the bodyless variant.</param>
+    /// <returns>A projection with no consumable representation.</returns>
+    private static IrResponse WithoutBody(IrResponse response, string code) =>
+        new(response) { StatusCode = code, Type = null, ContentTypes = [], MediaTypes = [] };
+
+    /// <summary>Retains the actual status for a range while keeping numeric branches literal.</summary>
+    /// <param name="response">The status contract selected by the current branch.</param>
+    /// <param name="status">The status returned by the native transport.</param>
+    /// <returns>A numeric literal or a reference to the received status.</returns>
+    internal static ExpressionNode ResultStatus(IrResponse response, ExpressionNode status) =>
+        int.TryParse(response.StatusCode, out var code) ? new LiteralExpressionNode(code, LiteralKind.Number) : status;
+
+    /// <summary>Preserves the result union when TypeScript cannot narrow a range check to its remaining numeric literals.</summary>
+    /// <param name="response">The status contract selected by the current branch.</param>
+    /// <param name="result">The result built after matching an exact code or the remaining range.</param>
+    /// <param name="typeName">The operation's public result type.</param>
+    /// <returns>The original literal result or its range-specific assertion.</returns>
+    internal static ExpressionNode Result(IrResponse response, ExpressionNode result, string typeName) =>
+        IsSuccessRange(response.StatusCode)
+            ? new CastExpressionNode(new SimpleTypeNode(new IdentifierNode(typeName)), result, useAsOperator: true)
+            : result;
+
+    /// <summary>Matches range-specific decoders only when no explicit declaration takes precedence.</summary>
+    /// <param name="operation">The endpoint whose exact statuses reserve their own representations.</param>
+    /// <param name="status">The actual HTTP status.</param>
+    /// <param name="code">The numeric or 2XX response key.</param>
+    /// <returns>The decoder selection condition before any response branch returns.</returns>
+    internal static ExpressionNode MatchRepresentation(IrOperation operation, ExpressionNode status, string code)
+    {
+        var match = TypeScriptResponseMedia.StatusMatches(status, code);
+        if (!IsSuccessRange(code))
+            return match;
+        var reserved = operation.Responses.Select(response => response.StatusCode)
+            .Where(value => int.TryParse(value, out var numeric) && numeric is >= 200 and < 300)
+            .Select(int.Parse).Append(204).Append(205).Distinct().Order().ToArray();
+        return new BinaryExpressionNode(match, BinaryOperator.LogicalAnd,
+            new UnaryExpressionNode(UnaryOperator.LogicalNot, MatchesAnyStatus(status, reserved)));
+    }
+
     /// <summary>Decodes declared responses and preserves HTTP failures without a matching representation.</summary>
     /// <remarks>An unreadable failure body cannot confirm a status-specific schema. Successful payloads and cancellation retain their original errors.</remarks>
     /// <param name="operation">The operation whose documented statuses determine how the body is read.</param>
@@ -167,7 +252,7 @@ public static class TypeScriptResponseBody
     internal static ExpressionNode? AddResponseDataAvailability(IrOperation operation, ExpressionNode data,
         List<StatementNode> statements, bool preserveFailureMetadata)
     {
-        if (!preserveFailureMetadata || !operation.Responses.Any(IsTypedHttpFailure))
+        if (!preserveFailureMetadata || !Variants(operation).Any(IsTypedHttpFailure))
             return null;
 
         const string name = "hasResponseData";
@@ -321,7 +406,7 @@ public static class TypeScriptResponseBody
     private static ExpressionNode Or(ExpressionNode? condition, ExpressionNode match) =>
         condition is null ? match : new BinaryExpressionNode(condition, BinaryOperator.LogicalOr, match);
 
-    /// <summary>Skips a response body decoder for HEAD, 204/205, and explicitly bodyless response variants.</summary>
+    /// <summary>Skips decoding for HEAD, no-content statuses, and explicitly bodyless numeric or range variants.</summary>
     /// <param name="operation">The operation whose response contract determines decoding.</param>
     /// <param name="status">The received response status expression.</param>
     /// <param name="decoder">The body decoder expression, evaluated only when content is permitted.</param>
@@ -333,7 +418,7 @@ public static class TypeScriptResponseBody
             return undefined;
 
         var bodylessStatuses = new HashSet<int> { 204, 205 };
-        foreach (var response in operation.Responses)
+        foreach (var response in Variants(operation))
         {
             if (response.Type == null && int.TryParse(response.StatusCode, out var statusCode))
                 bodylessStatuses.Add(statusCode);
@@ -346,6 +431,8 @@ public static class TypeScriptResponseBody
             condition = condition == null ? matches : new BinaryExpressionNode(condition, BinaryOperator.LogicalOr, matches);
         }
 
+        if (operation.Responses.Any(response => response.Type == null && IsSuccessRange(response.StatusCode)))
+            condition = Or(condition, MatchRepresentation(operation, status, "2XX"));
         return new ConditionalExpressionNode(condition!, undefined, decoder);
     }
 }

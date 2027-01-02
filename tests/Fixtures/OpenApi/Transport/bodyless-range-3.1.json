@@ -1,0 +1,72 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Mixed success representations", "version": "1" },
+  "paths": {
+    "/mixed": {
+      "get": {
+        "operationId": "readMixed",
+        "tags": ["Replies"],
+        "responses": {
+          "2XX": { "description": "Remaining successes carry no representation" },
+          "200": { "$ref": "#/components/responses/Text" },
+          "204": { "$ref": "#/components/responses/Text" },
+          "205": { "$ref": "#/components/responses/Text" },
+          "304": { "$ref": "#/components/responses/Text" },
+          "404": { "$ref": "#/components/responses/Text" }
+        }
+      },
+      "head": {
+        "operationId": "inspectMixed",
+        "tags": ["Replies"],
+        "responses": {
+          "200": { "$ref": "#/components/responses/Text" },
+          "2XX": { "$ref": "#/components/responses/Text" },
+          "404": { "$ref": "#/components/responses/Text" }
+        }
+      }
+    },
+    "/range": {
+      "get": {
+        "operationId": "readRange",
+        "tags": ["Replies"],
+        "responses": {
+          "2XX": {
+            "description": "Numeric JSON, except for explicit or no-content statuses",
+            "content": { "application/json": { "schema": { "type": "integer" } } }
+          },
+          "200": { "$ref": "#/components/responses/Text" },
+          "202": { "description": "Accepted without a receipt" }
+        }
+      }
+    },
+    "/fallback": {
+      "get": {
+        "operationId": "readFallback",
+        "tags": ["Replies"],
+        "responses": {
+          "2XX": { "description": "All successful responses are empty" },
+          "404": { "$ref": "#/components/responses/Text" }
+        }
+      }
+    },
+    "/exact": {
+      "get": {
+        "operationId": "readExact",
+        "tags": ["Replies"],
+        "responses": {
+          "200": { "$ref": "#/components/responses/Text" },
+          "204": { "description": "No content" },
+          "205": { "description": "Reset content" }
+        }
+      }
+    }
+  },
+  "components": {
+    "responses": {
+      "Text": {
+        "description": "Text encoded as JSON",
+        "content": { "application/json": { "schema": { "type": "string" } } }
+      }
+    }
+  }
+}
